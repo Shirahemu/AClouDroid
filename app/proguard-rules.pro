@@ -18,7 +18,7 @@
 -keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
 
 
-// Privacy: app-owned raw log messages and throwable payloads must not reach release logcat.
+# Privacy: app-owned raw log messages and throwable payloads must not reach release logcat.
 -assumenosideeffects class android.util.Log {
     public static int v(...);
     public static int d(...);
