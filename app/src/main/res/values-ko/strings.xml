@@ -254,7 +254,7 @@
     <string name="settings_item_about_title">정보</string>
     <string name="settings_item_about_desc">AClouDroid 정보</string>
     <string name="settings_cloud_media_dialog_title">시스템 클라우드 미디어 설정</string>
-    <string name="settings_cloud_media_dialog_desc">Android 시스템은 클라우드 미디어 제공업체에 화이트리스트 보호를 적용합니다. 다음 방법 중 하나로 활성화할 수 있습니다:</string>
+    <string name="settings_cloud_media_dialog_desc">Android에서 이미 허용한 제공자만 활성화할 수 있으며 시스템 허용 목록은 변경하지 않습니다.</string>
     <string name="settings_cloud_media_shizuku_auth">✅ Shizuku 연결 및 권한 부여됨</string>
     <string name="settings_cloud_media_shizuku_req">⚠️ Shizuku 실행 중, 권한을 요청하려면 탭하세요</string>
     <string name="settings_cloud_media_shizuku_missing">ℹ️ Shizuku가 실행되지 않았습니다. PC에서 ADB 명령어로도 활성화할 수 있습니다.</string>
@@ -282,11 +282,11 @@
     <string name="settings_diag_title">진단 및 문제 해결</string>
     <string name="settings_diag_export_failed">진단 로그 내보내기 실패: %1$s</string>
     <string name="settings_diag_export_btn">진단 로그 내보내기</string>
-    <string name="settings_diag_export_desc">앱 동작 로그 및 Logcat을 패키징하여 내보냅니다</string>
+    <string name="settings_diag_export_desc">앱 및 Android 버전 정보만 내보내기 (로그 없음)</string>
     <string name="settings_diag_export_icon">진단 로그 내보내기</string>
     <string name="settings_diag_clear_toast">진단 로그가 삭제되었습니다</string>
     <string name="settings_diag_clear_btn">진단 로그 삭제</string>
-    <string name="settings_diag_clear_desc">로컬에 저장된 동작 로그 및 Logcat 버퍼 삭제</string>
+    <string name="settings_diag_clear_desc">기존 로컬 진단 파일 삭제</string>
     <string name="settings_diag_clear_icon">진단 로그 삭제</string>
     
     <!-- Download Dialog -->
@@ -629,7 +629,7 @@
     <string name="settings_item_native_upload">대용량 파일 업로드</string>
     <string name="settings_item_native_upload_desc_off">GCBD 계정으로 1 GB를 초과하는 파일을 업로드하기 전에 먼저 여기서 로그인해야 합니다</string>
     <string name="settings_item_native_upload_desc_on">로그인됨: %1$s</string>
-    <string name="native_upload_intro">GCBD 웹 채널은 파일당 최대 1 GB만 허용합니다. 로그인 후 1 GB 초과 파일은 Apple 기기 업로드 방식을 사용합니다. 비밀번호는 로그인용으로만 사용되며 저장되지 않습니다.</string>
+    <string name="native_upload_intro">공개 지문 서버는 비활성화되어 있습니다. 루프백 URL(예: http://127.0.0.1:6969) 또는 HTTPS 사설 LAN IP를 입력하세요.</string>
     <string name="native_upload_anisette">기기 지문 주소</string>
     <string name="native_upload_apple_id">Apple ID</string>
     <string name="native_upload_password">비밀번호</string>
@@ -644,7 +644,7 @@
     <string name="native_upload_logout">로그아웃</string>
     <string name="native_upload_logged_in">로그인됨: %1$s</string>
     <string name="native_upload_save_url">주소 저장</string>
-    <string name="native_upload_reset_url">기본 주소 복원</string>
+    <string name="native_upload_reset_url">URL 지우기</string>
     <string name="native_upload_self_host_link">자신의 Mac 또는 Windows PC에서 지문 생성 (가이드)</string>
     <string name="native_upload_error_503_hint">Apple 서버가 일시적으로 혼잡합니다 (503). 자동 재시도 후에도 실패하면 이전 페이지로 돌아갔다 다시 로그인해 보세요.</string>
     <string name="native_upload_public_title">제3자 공개 지문 서버 사용 중</string>
@@ -1420,7 +1420,7 @@
     <!-- Photo Map -->
     <string name="photos_map_title">지도</string>
     <string name="photos_map_back">뒤로</string>
-    <string name="photos_map_mode_map">지도</string>
+    <string name="photos_map_mode_map">오프라인 그리드</string>
     <string name="photos_map_mode_satellite">위성</string>
     <string name="photos_map_mode_grid">그리드</string>
     <string name="photos_map_search_hint">방문한 장소 검색…</string>
@@ -1609,4 +1609,5 @@
     <string name="undo_msg_backup_task_removed">백업 작업 1개를 제거했습니다</string>
     <string name="undo_msg_backup_tasks_cleared">백업 작업 %1$d개를 비웠습니다</string>
     <string name="undo_err_failed">실행 취소 실패: %1$s</string>
+    <string name="privacy_cleanup_failed">로컬 계정 데이터 삭제가 완료되지 않았습니다. 앱을 다시 시작하거나 Android 설정에서 앱 저장소를 삭제하세요. 먼저 업로드 대기 중인 로컬 파일을 백업하세요.</string>
 </resources>

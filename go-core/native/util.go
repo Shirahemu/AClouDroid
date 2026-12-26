@@ -16,13 +16,11 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
-	"log"
 	"strings"
 )
 
-func logf(format string, a ...interface{}) {
-	log.Printf("[native] "+format, a...)
-}
+// Native auth/upload diagnostics can contain account and media metadata. Never emit them.
+func logf(format string, a ...interface{}) {}
 
 func b64(b []byte) string { return base64.StdEncoding.EncodeToString(b) }
 

@@ -56,12 +56,19 @@ class SessionManager(
         )
     }
 
+    // A durable marker survives process termination during account-data deletion.
+    fun isCleanupPending(): Boolean = prefs.getBoolean(KEY_CLEANUP_PENDING, false)
+
+    fun setCleanupPending(pending: Boolean): Boolean =
+        prefs.edit().putBoolean(KEY_CLEANUP_PENDING, pending).commit()
+
     fun saveSession(
         cookieStr: String,
         isChinaMainland: Boolean,
         dsid: String? = null,
         ckDatabaseUrl: String? = null
     ) {
+        check(!isCleanupPending()) { "Local account cleanup is pending" }
         val currentOwner = getDataOwnerDsid()
         prefs.edit().apply {
             putString(KEY_COOKIE_STR, cookieStr)
@@ -110,14 +117,16 @@ class SessionManager(
         } else {
             null
         }
-        prefs.edit().clear().apply()
-        setChinaMainland(currentRegion)
+        val pending = isCleanupPending()
+        check(prefs.edit().clear()
+            .putBoolean(KEY_CLEANUP_PENDING, pending)
+            .putBoolean(KEY_IS_CHINA, currentRegion)
+            .putString(KEY_NATIVE_ANISETTE_URL, anisetteUrl)
+            .apply {
+                if (!preservedOwner.isNullOrBlank()) putString(KEY_DATA_OWNER_DSID, preservedOwner)
+            }.commit()) { "Unable to clear encrypted session" }
         // A device setting, not an account credential: keep it so a re-login does not have to
         // retype it. The native credentials themselves are gone with the clear() above.
-        setNativeAnisetteUrl(anisetteUrl)
-        if (!preservedOwner.isNullOrBlank()) {
-            prefs.edit().putString(KEY_DATA_OWNER_DSID, preservedOwner).apply()
-        }
         // ...and the Go core's in-memory copy must go too, or a large upload queued for the new
         // account would still be sent with the old Apple ID (AGENTS §5.5).
         runCatching { com.getup.icloudcore.Icloudcore.nativeLogout() }
@@ -148,15 +157,19 @@ class SessionManager(
         prefs.edit().putBoolean(KEY_NATIVE_PUBLIC_CONSENT, accepted).apply()
     }
 
-    /** Where device fingerprints come from (public server by default, or scripts/anisette_server). */
+    /** Where device fingerprints come from (explicitly configured self-hosted provider). */
     fun getNativeAnisetteUrl(): String =
-        prefs.getString(KEY_NATIVE_ANISETTE_URL, null)?.takeIf { it.isNotBlank() } ?: DEFAULT_ANISETTE_URL
+        prefs.getString(KEY_NATIVE_ANISETTE_URL, null)?.takeUnless { isPublicAnisetteUrl(it) } ?: DEFAULT_ANISETTE_URL
 
     fun setNativeAnisetteUrl(url: String) {
-        prefs.edit().putString(KEY_NATIVE_ANISETTE_URL, url.trim()).apply()
+        prefs.edit().putString(KEY_NATIVE_ANISETTE_URL, url.trim().takeUnless { isPublicAnisetteUrl(it) }.orEmpty()).apply()
     }
 
-    fun getCookieString(): String? = prefs.getString(KEY_COOKIE_STR, null)
+    fun getCookieString(): String? =
+        if (isCleanupPending()) null else prefs.getString(KEY_COOKIE_STR, null)
+
+    // The only exception to the cleanup guard is server-side session revocation.
+    internal fun getCookieStringForLogout(): String? = prefs.getString(KEY_COOKIE_STR, null)
 
     @Volatile
     private var invalidatedTokens: Set<String> = emptySet()
@@ -364,7 +377,7 @@ class SessionManager(
 
     fun getCkDatabaseUrl(): String? = prefs.getString(KEY_CK_DB_URL, null)
 
-    fun isLoggedIn(): Boolean = prefs.getBoolean(KEY_IS_LOGGED_IN, false) && !getCookieString().isNullOrBlank()
+    fun isLoggedIn(): Boolean = !isCleanupPending() && prefs.getBoolean(KEY_IS_LOGGED_IN, false) && !getCookieString().isNullOrBlank()
 
     @Volatile
     private var cachedSessionGeneration: Int? = null
@@ -397,6 +410,7 @@ class SessionManager(
         private const val KEY_COOKIE_STR = "cookie_string"
         private const val KEY_IS_CHINA = "is_china_mainland"
         private const val KEY_DSID = "dsid"
+        private const val KEY_CLEANUP_PENDING = "privacy_cleanup_pending"
         private const val KEY_DATA_OWNER_DSID = "data_owner_dsid"
         private const val KEY_CK_DB_URL = "ck_database_url"
         private const val KEY_IS_LOGGED_IN = "is_logged_in"
@@ -409,12 +423,8 @@ class SessionManager(
 
         private const val KEY_NATIVE_PUBLIC_CONSENT = "native_public_anisette_consent"
 
-        /**
-         * Default fingerprint provider: SideStore's public anisette server, verified on
-         * 2026-11-25 for native login + a 1.38 GiB upload. Users can point the App at their own
-         * Mac / Windows PC instead (scripts/anisette_server).
-         */
-        const val DEFAULT_ANISETTE_URL = "https://new.ani.sidestore.io/"
+        /** No fingerprint server is contacted until configured explicitly. */
+        const val DEFAULT_ANISETTE_URL = ""
 
         /** Third-party servers: using one needs the user's explicit consent (disclaimer). */
         private val PUBLIC_ANISETTE_HOSTS = setOf(

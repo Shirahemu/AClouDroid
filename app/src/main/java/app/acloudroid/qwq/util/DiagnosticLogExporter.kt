@@ -7,7 +7,6 @@ import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -19,7 +18,6 @@ object DiagnosticLogExporter {
 
     suspend fun createDiagnosticZip(context: Context): File = withContext(Dispatchers.IO) {
         val dateFormat = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US)
-        val fullDateFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
         val now = Date()
         val timestampStr = dateFormat.format(now)
 
@@ -44,43 +42,18 @@ object DiagnosticLogExporter {
             appendLine("================================================================")
             appendLine("AClouDroid Diagnostic Information")
             appendLine("================================================================")
-            appendLine("Export Timestamp : ${fullDateFormat.format(now)}")
             appendLine("Package Name     : ${context.packageName}")
             appendLine("Version Name     : $versionName")
             appendLine("Version Code     : $versionCode")
             appendLine("Android OS       : Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
-            appendLine("Device Model     : ${Build.MANUFACTURER} ${Build.MODEL} (${Build.DEVICE})")
-            appendLine("Brand            : ${Build.BRAND}")
-            appendLine("Build Fingerprint: ${Build.FINGERPRINT}")
             appendLine("================================================================")
         }
-
-        // 2. Behavior Log File
-        val behaviorFile = AppLogger.getAppBehaviorFile(context)
-
-        // 3. Logcat Content
-        val logcatContent = LogcatCapture.captureLogcat()
 
         // Create Zip Output Stream
         ZipOutputStream(FileOutputStream(zipFile)).use { zipOut ->
             // Add device_info.txt
             zipOut.putNextEntry(ZipEntry("device_info.txt"))
             zipOut.write(deviceInfoText.toByteArray(Charsets.UTF_8))
-            zipOut.closeEntry()
-
-            // Add app_behavior.log (sanitized)
-            zipOut.putNextEntry(ZipEntry("app_behavior.log"))
-            if (behaviorFile.exists()) {
-                val sanitizedBehavior = LogSanitizer.sanitize(behaviorFile.readText(Charsets.UTF_8))
-                zipOut.write(sanitizedBehavior.toByteArray(Charsets.UTF_8))
-            } else {
-                zipOut.write("No behavior logs available.\n".toByteArray(Charsets.UTF_8))
-            }
-            zipOut.closeEntry()
-
-            // Add logcat.log
-            zipOut.putNextEntry(ZipEntry("logcat.log"))
-            zipOut.write(logcatContent.toByteArray(Charsets.UTF_8))
             zipOut.closeEntry()
         }
 
@@ -123,7 +96,6 @@ object DiagnosticLogExporter {
 
     fun clearAllLogs(context: Context) {
         AppLogger.clearLogs(context)
-        LogcatCapture.clearLogcat()
         // Clean up cache log folder
         File(context.cacheDir, "logs").let { dir ->
             if (dir.exists()) {

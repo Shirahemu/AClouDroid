@@ -254,7 +254,7 @@
     <string name="settings_item_about_title">关于</string>
     <string name="settings_item_about_desc">关于 AClouDroid</string>
     <string name="settings_cloud_media_dialog_title">系统云端媒体设置</string>
-    <string name="settings_cloud_media_dialog_desc">Android 系统对云端媒体提供方开启了白名单保护。您可以通过以下方式之一完成激活：</string>
+    <string name="settings_cloud_media_dialog_desc">仅当 Android 系统已允许此提供程序时才可激活；不会修改系统白名单。</string>
     <string name="settings_cloud_media_shizuku_auth">✅ Shizuku 已连接并授权</string>
     <string name="settings_cloud_media_shizuku_req">⚠️ Shizuku 已运行，点击可请求授权</string>
     <string name="settings_cloud_media_shizuku_missing">ℹ️ 未检测到 Shizuku 运行。您也可通过电脑执行 ADB 命令完成激活。</string>
@@ -282,11 +282,11 @@
     <string name="settings_diag_title">故障调试与诊断</string>
     <string name="settings_diag_export_failed">导出诊断日志失败: %1$s</string>
     <string name="settings_diag_export_btn">导出诊断日志</string>
-    <string name="settings_diag_export_desc">打包导出 App 行为日志与 Logcat</string>
+    <string name="settings_diag_export_desc">仅导出应用版本与 Android 版本（不包含日志）</string>
     <string name="settings_diag_export_icon">导出诊断日志</string>
     <string name="settings_diag_clear_toast">诊断日志已清空</string>
     <string name="settings_diag_clear_btn">清空诊断日志</string>
-    <string name="settings_diag_clear_desc">清空本地保存的行为日志与 Logcat 缓冲区</string>
+    <string name="settings_diag_clear_desc">删除本地旧诊断文件</string>
     <string name="settings_diag_clear_icon">清空诊断日志</string>
     
     <!-- Download Dialog -->
@@ -629,7 +629,7 @@
     <string name="settings_item_native_upload">大文件上传</string>
     <string name="settings_item_native_upload_desc_off">云上贵州账号上传超过 1 GB 的文件前，需要先在这里登录</string>
     <string name="settings_item_native_upload_desc_on">已登录：%1$s</string>
-    <string name="native_upload_intro">云上贵州的网页通道单个文件最多 1 GB。登录后，超过 1 GB 的文件改用苹果设备的上传方式。密码只用来登录，不会保存。</string>
+    <string name="native_upload_intro">不使用公共指纹服务器。请输入本机地址（例如 http://127.0.0.1:6969）或使用 HTTPS 的私有局域网 IP。</string>
     <string name="native_upload_anisette">设备指纹地址</string>
     <string name="native_upload_apple_id">Apple ID</string>
     <string name="native_upload_password">密码</string>
@@ -644,7 +644,7 @@
     <string name="native_upload_logout">退出登录</string>
     <string name="native_upload_logged_in">已登录：%1$s</string>
     <string name="native_upload_save_url">保存地址</string>
-    <string name="native_upload_reset_url">恢复默认地址</string>
+    <string name="native_upload_reset_url">清除地址</string>
     <string name="native_upload_self_host_link">用自己的 Mac 或 Windows 电脑生成指纹（教程）</string>
     <string name="native_upload_error_503_hint">Apple 服务器暂时繁忙 (503)，多次自动重试后仍未成功，请尝试返回上一页重新进入后再登录。</string>
     <string name="native_upload_public_title">正在使用第三方公开指纹服务器</string>
@@ -1443,7 +1443,7 @@
     <!-- Photo Map -->
     <string name="photos_map_title">地图</string>
     <string name="photos_map_back">返回</string>
-    <string name="photos_map_mode_map">地图</string>
+    <string name="photos_map_mode_map">离线坐标网格</string>
     <string name="photos_map_mode_satellite">卫星</string>
     <string name="photos_map_mode_grid">网格</string>
     <string name="photos_map_search_hint">搜索去过的省、市或区县…</string>
@@ -1632,4 +1632,5 @@
     <string name="undo_msg_backup_task_removed">已移除 1 项备份任务</string>
     <string name="undo_msg_backup_tasks_cleared">已清空 %1$d 项备份任务</string>
     <string name="undo_err_failed">撤销失败：%1$s</string>
+    <string name="privacy_cleanup_failed">清除本地账户数据未完成。请重启应用重试，或在 Android 设置中清除应用存储。请先备份本地待上传文件。</string>
 </resources>

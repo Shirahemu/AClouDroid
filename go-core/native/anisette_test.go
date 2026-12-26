@@ -10,15 +10,13 @@ import (
 
 func TestValidateAnisetteURL(t *testing.T) {
 	allowed := []string{
-		"https://new.ani.sidestore.io/",
-		"https://anisette.example.com:8443/v1",
 		"http://127.0.0.1:6969",
 		"http://localhost:6969",
 		"http://[::1]:6969",
-		"http://192.168.31.10:6969",
-		"http://10.0.0.5:6969",
-		"http://172.16.5.20:6969",
-		"http://macbook.local:6969",
+		"https://192.168.31.10:6969",
+		"https://10.0.0.5:6969",
+		"https://172.16.5.20:6969",
+		"https://[fd00::1]:6969",
 	}
 	for _, u := range allowed {
 		if err := ValidateAnisetteURL(u); err != nil {
@@ -27,6 +25,15 @@ func TestValidateAnisetteURL(t *testing.T) {
 	}
 
 	rejected := []string{
+		"https://new.ani.sidestore.io/",
+		"https://anisette.example.com:8443/v1",
+		"http://macbook.local:6969",
+		"http://192.168.31.10:6969",
+		"https://8.8.8.8/",
+		"http://user:pass@127.0.0.1/",
+		"http://127.0.0.1/?secret=x",
+		"http://127.0.0.1/#fragment",
+
 		"",
 		"http://example.com/anisette",
 		"http://8.8.8.8:6969",
@@ -72,5 +79,34 @@ func TestMaybeGunzipNeutralizesGzipBomb(t *testing.T) {
 	}
 	if !bytes.Equal(out, bomb) {
 		t.Fatalf("expected oversized gzip bomb to be rejected safely without truncated partial payload")
+	}
+}
+
+func TestFetchAnisetteBlocksLocalRedirect(t *testing.T) {
+	var reached bool
+	dest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reached = true
+	}))
+	defer dest.Close()
+	src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, dest.URL, http.StatusFound)
+	}))
+	defer src.Close()
+	if _, err := FetchAnisette(src.URL); err == nil || reached {
+		t.Fatal("redirect to another server must never be followed")
+	}
+}
+
+func TestFetchAnisetteLocalProvider(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" {
+			t.Error("request must not include credentials")
+		}
+		w.Write([]byte(`{"X-Apple-I-MD":"code","X-Apple-I-MD-M":"machine","X-Mme-Device-Id":"device"}`))
+	}))
+	defer srv.Close()
+	a, err := FetchAnisette(srv.URL)
+	if err != nil || a["X-Apple-I-MD"] != "code" {
+		t.Fatalf("local provider failed: %v", err)
 	}
 }

@@ -254,7 +254,7 @@
     <string name="settings_item_about_title">アプリについて</string>
     <string name="settings_item_about_desc">AClouDroidについて</string>
     <string name="settings_cloud_media_dialog_title">システムのクラウドメディア設定</string>
-    <string name="settings_cloud_media_dialog_desc">Androidシステムはクラウドメディアプロバイダーに対してホワイトリスト保護を適用しています。以下のいずれかの方法で有効化してください:</string>
+    <string name="settings_cloud_media_dialog_desc">Android が既に許可したプロバイダーのみ有効化できます。システムの許可リストは変更しません。</string>
     <string name="settings_cloud_media_shizuku_auth">✅ Shizukuが接続され、許可されました</string>
     <string name="settings_cloud_media_shizuku_req">⚠️ Shizukuが実行中です。タップして権限をリクエストしてください</string>
     <string name="settings_cloud_media_shizuku_missing">ℹ️ Shizukuの実行が検出されません。パソコンからADBコマンドを実行して有効化することもできます。</string>
@@ -282,11 +282,11 @@
     <string name="settings_diag_title">トラブルシューティングと診断</string>
     <string name="settings_diag_export_failed">診断ログの出力に失敗しました: %1$s</string>
     <string name="settings_diag_export_btn">診断ログを出力</string>
-    <string name="settings_diag_export_desc">アプリの動作ログとLogcatをパッケージ化して出力</string>
+    <string name="settings_diag_export_desc">アプリと Android のバージョン情報のみを出力（ログなし）</string>
     <string name="settings_diag_export_icon">診断ログを出力</string>
     <string name="settings_diag_clear_toast">診断ログを消去しました</string>
     <string name="settings_diag_clear_btn">診断ログを消去</string>
-    <string name="settings_diag_clear_desc">ローカルに保存された動作ログとLogcatバッファを消去</string>
+    <string name="settings_diag_clear_desc">ローカルの旧診断ファイルを削除</string>
     <string name="settings_diag_clear_icon">診断ログを消去</string>
 
     <!-- Download Dialog -->
@@ -629,7 +629,7 @@
     <string name="settings_item_native_upload">大容量ファイルのアップロード</string>
     <string name="settings_item_native_upload_desc_off">中国本土アカウントで1 GBを超えるファイルをアップロードする前に、ここでサインインする必要があります</string>
     <string name="settings_item_native_upload_desc_on">サインイン済み: %1$s</string>
-    <string name="native_upload_intro">中国本土のWebチャンネルは1ファイル最大1 GBです。サインイン後、1 GBを超えるファイルはAppleデバイスのアップロード方式を使用します。パスワードはサインインのみに使用され、保存されません。</string>
+    <string name="native_upload_intro">公開指紋サーバーは無効です。ループバック URL（例: http://127.0.0.1:6969）または HTTPS のプライベート LAN IP を指定してください。</string>
     <string name="native_upload_anisette">デバイスフィンガープリントURL</string>
     <string name="native_upload_apple_id">Apple ID</string>
     <string name="native_upload_password">パスワード</string>
@@ -644,7 +644,7 @@
     <string name="native_upload_logout">サインアウト</string>
     <string name="native_upload_logged_in">サインイン済み: %1$s</string>
     <string name="native_upload_save_url">URLを保存</string>
-    <string name="native_upload_reset_url">デフォルトURLに戻す</string>
+    <string name="native_upload_reset_url">URL を消去</string>
     <string name="native_upload_self_host_link">自分のMacまたはWindowsでフィンガープリントを生成（チュートリアル）</string>
     <string name="native_upload_error_503_hint">Appleサーバーが一時的に混雑しています (503)。自動再試行後も失敗する場合は、前のページに戻って再度サインインしてください。</string>
     <string name="native_upload_public_title">サードパーティの公開フィンガープリントサーバーを使用中</string>
@@ -1420,7 +1420,7 @@
     <!-- Photo Map -->
     <string name="photos_map_title">マップ</string>
     <string name="photos_map_back">戻る</string>
-    <string name="photos_map_mode_map">地図</string>
+    <string name="photos_map_mode_map">オフライングリッド</string>
     <string name="photos_map_mode_satellite">衛星</string>
     <string name="photos_map_mode_grid">グリッド</string>
     <string name="photos_map_search_hint">訪れた場所を検索…</string>
@@ -1609,4 +1609,5 @@
     <string name="undo_msg_backup_task_removed">バックアップタスク 1 件を削除しました</string>
     <string name="undo_msg_backup_tasks_cleared">バックアップタスク %1$d 件をクリアしました</string>
     <string name="undo_err_failed">元に戻せませんでした：%1$s</string>
+    <string name="privacy_cleanup_failed">ローカルアカウントの消去が完了していません。アプリを再起動して再試行するか、Android 設定からアプリのストレージを消去してください。先に未アップロードのファイルをバックアップしてください。</string>
 </resources>

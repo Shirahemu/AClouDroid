@@ -829,7 +829,7 @@ class AppSettings(context: Context) {
     // ---------------------------------------------------------------------------------------
 
     private val _autoCheckUpdate = MutableStateFlow(
-        prefs.getBoolean(KEY_AUTO_CHECK_UPDATE, true)
+        prefs.getBoolean(KEY_AUTO_CHECK_UPDATE, false)
     )
     val autoCheckUpdate: StateFlow<Boolean> = _autoCheckUpdate.asStateFlow()
 

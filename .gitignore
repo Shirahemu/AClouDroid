@@ -19,3 +19,8 @@ local.properties
 /docs/images/
 /docs/promo_video/
 /probes/
+
+# Generated Go bindings; never commit prebuilt native binaries.
+/app/libs/icloudcore.aar
+/app/libs/icloudcore-sources.jar
+/app/build/

@@ -72,8 +72,19 @@ android {
     }
 }
 
+// Do not consume the upstream prebuilt AAR: it lacks this fork's privacy fixes.
+val generatedGoCore = layout.buildDirectory.file("generated/icloudcore/icloudcore.aar")
+val buildGoCore by tasks.registering(Exec::class) {
+    inputs.dir(rootProject.file("go-core"))
+    inputs.file(rootProject.file("scripts/build_aar.sh"))
+    outputs.file(generatedGoCore)
+    workingDir(rootProject.projectDir)
+    commandLine("bash", rootProject.file("scripts/build_aar.sh").absolutePath,
+        generatedGoCore.get().asFile.absolutePath)
+}
+
 dependencies {
-    implementation(files("libs/icloudcore.aar"))
+    implementation(files(generatedGoCore).builtBy(buildGoCore))
 
     implementation(libs.androidx.appcompat)
     implementation(libs.material)

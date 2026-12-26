@@ -16,3 +16,15 @@
 }
 # 保留反射/序列化所需属性
 -keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
+
+
+// Privacy: app-owned raw log messages and throwable payloads must not reach release logcat.
+-assumenosideeffects class android.util.Log {
+    public static int v(...);
+    public static int d(...);
+    public static int i(...);
+    public static int w(...);
+    public static int e(...);
+    public static int wtf(...);
+    public static int println(...);
+}

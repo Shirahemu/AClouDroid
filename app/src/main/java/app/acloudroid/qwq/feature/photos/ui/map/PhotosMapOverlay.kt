@@ -1233,7 +1233,7 @@ internal fun PhotosMapOverlay(
                                         onSearch = {
                                             val first = filteredSuggestions.firstOrNull()
                                             if (first != null) {
-                                                if (viewMode == MapViewMode.GRID) viewMode = MapViewMode.SATELLITE
+                                                if (viewMode == MapViewMode.GRID) viewMode = MapViewMode.MAP
                                                 fitPhotos(first.photos, animate = true)
                                                 searchExpanded = false
                                                 keyboard?.hide()
@@ -1272,7 +1272,7 @@ internal fun PhotosMapOverlay(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .clickable {
-                                                if (viewMode == MapViewMode.GRID) viewMode = MapViewMode.SATELLITE
+                                                if (viewMode == MapViewMode.GRID) viewMode = MapViewMode.MAP
                                                 fitPhotos(item.photos, animate = true)
                                                 searchExpanded = false
                                                 keyboard?.hide()
@@ -1985,7 +1985,6 @@ private fun MapModeSegmentedPill(
 ) {
     val items = listOf(
         MapViewMode.MAP to stringResource(R.string.photos_map_mode_map),
-        MapViewMode.SATELLITE to stringResource(R.string.photos_map_mode_satellite),
         MapViewMode.GRID to if (selected == MapViewMode.GRID && viewportCount > 0) {
             "${stringResource(R.string.photos_map_mode_grid)} · $viewportCount"
         } else {

@@ -22,35 +22,24 @@ type Anisette map[string]string
 
 var mdKeys = []string{"X-Apple-I-MD-LU", "X-Apple-I-MD-RINFO", "X-Apple-I-MD-M", "X-Apple-I-MD", "X-Mme-Device-Id"}
 
-// ValidateAnisetteURL enforces HTTPS for public endpoints while permitting plain HTTP for
-// loopback (localhost / 127.0.0.1 / ::1) and private LAN addresses (e.g., 192.168.x.x, 10.x.x.x).
+// ValidateAnisetteURL allows only self-hosted loopback IPs or HTTPS private LAN
+// IPs. Public providers and DNS names (including mDNS) are intentionally excluded.
 func ValidateAnisetteURL(rawURL string) error {
-	trimmed := strings.TrimSpace(rawURL)
-	if trimmed == "" {
-		return fmt.Errorf("no anisette provider configured")
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Host == "" || u.User != nil || u.Fragment != "" || u.RawQuery != "" {
+		return fmt.Errorf("invalid or absent private anisette provider URL")
 	}
-	u, err := url.Parse(trimmed)
-	if err != nil || u.Host == "" || u.Hostname() == "" {
-		return fmt.Errorf("invalid anisette provider URL")
+	ip := net.ParseIP(u.Hostname())
+	if strings.EqualFold(u.Hostname(), "localhost") {
+		ip = net.ParseIP("127.0.0.1")
 	}
-	scheme := strings.ToLower(u.Scheme)
-	switch scheme {
-	case "https":
+	if ip == nil || (!ip.IsLoopback() && !ip.IsPrivate()) {
+		return fmt.Errorf("anisette provider must be a loopback or private LAN IP")
+	}
+	if u.Scheme == "https" || (u.Scheme == "http" && ip.IsLoopback()) {
 		return nil
-	case "http":
-		host := strings.ToLower(u.Hostname())
-		if host == "localhost" || strings.HasSuffix(host, ".local") {
-			return nil
-		}
-		if ip := net.ParseIP(host); ip != nil {
-			if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() {
-				return nil
-			}
-		}
-		return fmt.Errorf("plaintext http:// is only allowed for localhost or private LAN IP addresses (use https:// for %s)", host)
-	default:
-		return fmt.Errorf("unsupported anisette URL scheme %q (must be https or local http)", u.Scheme)
 	}
+	return fmt.Errorf("plain HTTP anisette is permitted only on loopback; use HTTPS for LAN")
 }
 
 // FetchAnisette asks the provider for a fresh header set. The one-time code inside is
@@ -59,21 +48,29 @@ func FetchAnisette(providerURL string) (Anisette, error) {
 	if err := ValidateAnisetteURL(providerURL); err != nil {
 		return nil, err
 	}
+	u, _ := url.Parse(strings.TrimSpace(providerURL))
+	// Resolve localhost explicitly, and do not inherit an environment HTTP proxy.
+	if strings.EqualFold(u.Hostname(), "localhost") {
+		if u.Port() != "" {
+			u.Host = net.JoinHostPort("127.0.0.1", u.Port())
+		} else {
+			u.Host = "127.0.0.1"
+		}
+	}
+	transport := &http.Transport{
+		Proxy:               nil,
+		DialContext:         (&net.Dialer{Timeout: 10 * time.Second}).DialContext,
+		TLSHandshakeTimeout: 10 * time.Second,
+	}
+	defer transport.CloseIdleConnections()
 	c := &http.Client{
-		Timeout: 15 * time.Second,
+		Transport: transport,
+		Timeout:   15 * time.Second,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 3 {
-				return fmt.Errorf("too many anisette redirects")
-			}
-			if len(via) > 0 &&
-				strings.EqualFold(via[len(via)-1].URL.Scheme, "https") &&
-				!strings.EqualFold(req.URL.Scheme, "https") {
-				return fmt.Errorf("blocked https->http downgrade redirect")
-			}
-			return ValidateAnisetteURL(req.URL.String())
+			return fmt.Errorf("anisette redirects are disabled")
 		},
 	}
-	resp, err := c.Get(providerURL)
+	resp, err := c.Get(u.String())
 	if err != nil {
 		return nil, fmt.Errorf("anisette provider unreachable: %w", err)
 	}

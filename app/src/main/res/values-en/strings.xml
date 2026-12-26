@@ -252,7 +252,7 @@
     <string name="settings_item_about_title">About</string>
     <string name="settings_item_about_desc">About AClouDroid</string>
     <string name="settings_cloud_media_dialog_title">System Cloud Media Settings</string>
-    <string name="settings_cloud_media_dialog_desc">The Android system enforces a whitelist for cloud media providers. You can activate it using one of the following methods:</string>
+    <string name="settings_cloud_media_dialog_desc">Activation requires the provider to already be allowed by Android; system allowlists will not be modified.</string>
     <string name="settings_cloud_media_shizuku_auth">✅ Shizuku connected and authorized</string>
     <string name="settings_cloud_media_shizuku_req">⚠️ Shizuku is running, tap to request authorization</string>
     <string name="settings_cloud_media_shizuku_missing">ℹ️ Shizuku is not running. You can also activate via ADB command from your computer.</string>
@@ -280,11 +280,11 @@
     <string name="settings_diag_title">Diagnostics &amp; Troubleshooting</string>
     <string name="settings_diag_export_failed">Failed to export diagnostic logs: %1$s</string>
     <string name="settings_diag_export_btn">Export Diagnostic Logs</string>
-    <string name="settings_diag_export_desc">Package and export App behavior logs and Logcat</string>
+    <string name="settings_diag_export_desc">Export only app and Android version information (no logs)</string>
     <string name="settings_diag_export_icon">Export Diagnostics</string>
     <string name="settings_diag_clear_toast">Diagnostic logs cleared</string>
     <string name="settings_diag_clear_btn">Clear Diagnostic Logs</string>
-    <string name="settings_diag_clear_desc">Clear locally saved behavior logs and Logcat buffers</string>
+    <string name="settings_diag_clear_desc">Delete local legacy diagnostic files</string>
     <string name="settings_diag_clear_icon">Clear Diagnostics</string>
 
     <!-- Download Dialog -->
@@ -627,7 +627,7 @@
     <string name="settings_item_native_upload">Large file upload</string>
     <string name="settings_item_native_upload_desc_off">Guizhou-Cloud accounts need to sign in here before uploading files over 1 GB</string>
     <string name="settings_item_native_upload_desc_on">Signed in: %1$s</string>
-    <string name="native_upload_intro">The Guizhou-Cloud web channel accepts at most 1 GB per file. After signing in, files over 1 GB are sent the way Apple devices send them. The password is only used to sign in and is never stored.</string>
+    <string name="native_upload_intro">Public fingerprint servers are disabled. Enter a loopback URL (e.g. http://127.0.0.1:6969) or an HTTPS private LAN IP.</string>
     <string name="native_upload_anisette">Device fingerprint URL</string>
     <string name="native_upload_apple_id">Apple ID</string>
     <string name="native_upload_password">Password</string>
@@ -642,7 +642,7 @@
     <string name="native_upload_logout">Sign out</string>
     <string name="native_upload_logged_in">Signed in: %1$s</string>
     <string name="native_upload_save_url">Save URL</string>
-    <string name="native_upload_reset_url">Restore default URL</string>
+    <string name="native_upload_reset_url">Clear URL</string>
     <string name="native_upload_self_host_link">Generate fingerprints on your own Mac or Windows PC (guide)</string>
     <string name="native_upload_error_503_hint">Apple servers returned HTTP 503 after automatic retries. Please try returning to the previous page and signing in again.</string>
     <string name="native_upload_public_title">Using a third-party public fingerprint server</string>
@@ -1441,7 +1441,7 @@
     <!-- Photo Map -->
     <string name="photos_map_title">Places</string>
     <string name="photos_map_back">Back</string>
-    <string name="photos_map_mode_map">Map</string>
+    <string name="photos_map_mode_map">Offline grid</string>
     <string name="photos_map_mode_satellite">Satellite</string>
     <string name="photos_map_mode_grid">Grid</string>
     <string name="photos_map_search_hint">Search visited places…</string>
@@ -1630,4 +1630,5 @@
     <string name="undo_msg_backup_task_removed">Removed 1 backup task</string>
     <string name="undo_msg_backup_tasks_cleared">Cleared %1$d backup task(s)</string>
     <string name="undo_err_failed">Undo failed: %1$s</string>
+    <string name="privacy_cleanup_failed">Local account cleanup did not finish. Restart the app to retry, or clear app storage in Android settings. Back up pending local files first.</string>
 </resources>

@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -336,13 +335,13 @@ func (s *Session) Logout() error {
 	}
 	resp, err := logoutClient.Do(req)
 	if err != nil {
-		log.Printf("[Session] POST /setup/ws/1/logout failed: %v", err)
+		privateLogf("[Session] POST /setup/ws/1/logout failed: %v", err)
 		return err
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, resp.Body)
 
-	log.Printf("[Session] POST /setup/ws/1/logout -> HTTP %d", resp.StatusCode)
+	privateLogf("[Session] POST /setup/ws/1/logout -> HTTP %d", resp.StatusCode)
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
 		return fmt.Errorf("logout HTTP %d", resp.StatusCode)
 	}

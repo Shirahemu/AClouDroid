@@ -38,7 +38,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -78,10 +78,10 @@ fun DirectLoginForm(
     onSwitchToWebLogin: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    var appleId by rememberSaveable { mutableStateOf("") }
-    var password by rememberSaveable { mutableStateOf("") }
-    var passwordVisible by rememberSaveable { mutableStateOf(false) }
-    var code by rememberSaveable { mutableStateOf("") }
+    var appleId by remember { mutableStateOf("") }
+    var password by remember { mutableStateOf("") }
+    var passwordVisible by remember { mutableStateOf(false) }
+    var code by remember { mutableStateOf("") }
 
     // Clear password from UI state as soon as Apple moves us into 2FA.
     LaunchedEffect(state.phase) {
@@ -122,7 +122,12 @@ fun DirectLoginForm(
                         isSubmitting = state.isSubmitting,
                         errorMessage = state.errorMessage,
                         suggestWebFallback = state.suggestWebFallback,
-                        onSubmit = { onSubmitCredentials(appleId, password) },
+                        onSubmit = {
+                            val submittedPassword = password
+                            password = ""
+                            passwordVisible = false
+                            onSubmitCredentials(appleId, submittedPassword)
+                        },
                         onSwitchToWebLogin = onSwitchToWebLogin
                     )
                 }
@@ -137,7 +142,11 @@ fun DirectLoginForm(
                         statusNotice = state.statusNotice,
                         errorMessage = state.errorMessage,
                         suggestWebFallback = state.suggestWebFallback,
-                        onSubmitCode = { onSubmitCode(code) },
+                        onSubmitCode = {
+                            val submittedCode = code
+                            code = ""
+                            onSubmitCode(submittedCode)
+                        },
                         onRequestSms = onRequestSms,
                         onSelectSmsPhone = onSelectSmsPhone,
                         onSwitchToSms = onSwitchToSms,

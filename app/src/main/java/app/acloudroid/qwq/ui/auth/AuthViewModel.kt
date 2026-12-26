@@ -130,6 +130,10 @@ class AuthViewModel(application: Application) : AndroidViewModel(application) {
      * login WebView is never built speculatively.
      */
     suspend fun checkExistingSession() {
+        if (withContext(Dispatchers.IO) { sessionManager.isCleanupPending() }) {
+            logout()
+            return
+        }
         // One hop to IO: reads the five prefs values AND runs the cookie probe, instead of five
         // separate withContext(IO) round-trips that each re-acquire the keystore-backed store.
         val snapshot = withContext(Dispatchers.IO) {
@@ -204,6 +208,10 @@ class AuthViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setRegion(isChinaMainland: Boolean, showExpiredAlert: Boolean = false) {
+        if (sessionManager.isCleanupPending()) {
+            logout()
+            return
+        }
         sessionManager.setChinaMainland(isChinaMainland)
         _cookieDiagnostic.value = null
         _manualDiagnosticDialog.value = null
@@ -227,7 +235,7 @@ class AuthViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Starts direct (non-WebView) SRP login via Go core. */
     fun submitDirectLogin(appleId: String, password: String) {
-        if (isLoggingOut) return
+        if (isLoggingOut || sessionManager.isCleanupPending()) return
         if (_uiState.value is AuthUiState.Authenticating || _uiState.value is AuthUiState.LoggedIn) return
         if (_directAuthState.value.isSubmitting) return
 
@@ -271,7 +279,7 @@ class AuthViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Submits a 6-digit 2FA verification code (trusted device or SMS). */
     fun submitDirectCode(code: String) {
-        if (isLoggingOut) return
+        if (isLoggingOut || sessionManager.isCleanupPending()) return
         val state = _directAuthState.value
         val phase = state.phase as? DirectAuthPhase.TwoFactor ?: return
         if (state.isSubmitting) return
@@ -515,7 +523,7 @@ class AuthViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun completeDirectAuth(done: DirectAuthOutcome.Done) {
-        if (isLoggingOut) return
+        if (isLoggingOut || sessionManager.isCleanupPending()) return
         cooldownJob?.cancel()
         Log.i(
             AUTH_LOG_TAG,
@@ -639,7 +647,7 @@ class AuthViewModel(application: Application) : AndroidViewModel(application) {
         // P2-018: a logout teardown is in progress. The WebView probe can still see the old
         // cookie set during this window (deletion is async), and accepting it here would
         // re-persist the credentials and rebuild the session we are destroying.
-        if (isLoggingOut) {
+        if (isLoggingOut || sessionManager.isCleanupPending()) {
             Log.d(AUTH_LOG_TAG, "onCookiesExtracted ignored - logout teardown in progress")
             return
         }
@@ -670,7 +678,7 @@ class AuthViewModel(application: Application) : AndroidViewModel(application) {
      */
     fun forceExtractCookies() {
         // P2-018: same guard as [onCookiesExtracted] — never capture credentials mid-teardown.
-        if (isLoggingOut) {
+        if (isLoggingOut || sessionManager.isCleanupPending()) {
             Log.d(AUTH_LOG_TAG, "forceExtractCookies ignored - logout teardown in progress")
             return
         }
@@ -836,6 +844,10 @@ class AuthViewModel(application: Application) : AndroidViewModel(application) {
      * while preserving all local databases and file caches.
      */
     fun relogin() {
+        if (sessionManager.isCleanupPending()) {
+            logout()
+            return
+        }
         isLoggingOut = true
         cooldownJob?.cancel()
 
@@ -865,20 +877,28 @@ class AuthViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun logout() {
+        if (isLoggingOut) return
+        if (!sessionManager.setCleanupPending(true)) {
+            _uiState.value = AuthUiState.Error(
+                getApplication<Application>().getString(R.string.privacy_cleanup_failed),
+                sessionManager.isChinaMainland()
+            )
+            return
+        }
         // Nothing may capture or persist credentials from here on: the WebView reloads the login
         // page while `removeAllCookies` is still in flight, which otherwise re-arms the session.
         isLoggingOut = true
         cooldownJob?.cancel()
 
         val currentRegion = sessionManager.isChinaMainland()
-        val oldCookieStr = sessionManager.getCookieString().orEmpty()
+        val oldCookieStr = sessionManager.getCookieStringForLogout().orEmpty()
         _cookieDiagnostic.value = null
         _manualDiagnosticDialog.value = null
         _directAuthState.value = DirectAuthUiState()
 
         // The VM state flips before the async teardown: LoggedIn → NotLoggedIn disposes AppShell
         // and the photo grid, so the user never sees the wiped-but-still-composed list.
-        _uiState.value = AuthUiState.NotLoggedIn(isChinaMainland = currentRegion)
+        _uiState.value = AuthUiState.Checking
 
         viewModelScope.launch {
             val application = getApplication<Application>()
@@ -919,7 +939,7 @@ class AuthViewModel(application: Application) : AndroidViewModel(application) {
 
                 // 2. Room & feature caches: full wipe across every module.
                 container.monthScanEngine.resetProgress()
-                runCatching { container.aiPhotoCoordinator.wipeAllIndexDataOnly() }
+                val aiCleared = runCatching { container.aiPhotoCoordinator.wipeAllIndexDataOnly() }.isSuccess
                 val dbCleared = repository.wipeAllData()
                 if (!dbCleared) {
                     Log.w(AUTH_LOG_TAG, "Photo database wipe failed, continuing teardown")
@@ -950,12 +970,11 @@ class AuthViewModel(application: Application) : AndroidViewModel(application) {
                     Log.w(AUTH_LOG_TAG, "Contacts system account wipe failed, continuing teardown")
                 }
 
-                // Clear CloudMediaProvider & share upload disk caches.
-                withContext(Dispatchers.IO) {
-                    runCatching {
-                        java.io.File(application.cacheDir, "cmp_previews").deleteRecursively()
-                        java.io.File(application.cacheDir, "share_uploads").deleteRecursively()
-                    }
+                // Delete every legacy map tile and account-scoped temporary cache.
+                val filesCleared = withContext(Dispatchers.IO) {
+                    listOf("cmp_previews", "share_uploads", "map_tiles").map { name ->
+                        java.io.File(application.cacheDir, name).deleteRecursively()
+                    }.all { it }
                 }
 
                 // 3. Coil: memory + disk thumbnails keyed by foreign recordNames.
@@ -972,8 +991,19 @@ class AuthViewModel(application: Application) : AndroidViewModel(application) {
                 container.appSettings.clearEnabledBackupBuckets()
 
                 // 4. Session layer: WebView cookies, WebStorage, credential vault & avatar cache.
-                clearWebViewCookies()
-                sessionManager.clearSession(context = application, preserveDataOwner = false)
+                val webCleared = clearWebViewCookies()
+                val allCleared = dbCleared && driveCleared && notesCleared && remindersCleared &&
+                    calendarCleared && contactsCleared && aiCleared && filesCleared && cachesCleared && webCleared
+                sessionManager.clearSession(context = application, preserveDataOwner = !allCleared)
+                if (allCleared) {
+                    check(sessionManager.setCleanupPending(false)) { "Unable to finalize account cleanup" }
+                    _uiState.value = AuthUiState.NotLoggedIn(isChinaMainland = currentRegion)
+                } else {
+                    _uiState.value = AuthUiState.Error(
+                        application.getString(R.string.privacy_cleanup_failed),
+                        currentRegion
+                    )
+                }
 
                 Log.i(
                     AUTH_LOG_TAG,
@@ -984,6 +1014,13 @@ class AuthViewModel(application: Application) : AndroidViewModel(application) {
                 // Teardown must never crash the app; a partial wipe is recoverable by logging out
                 // again, whereas a crash here would strand the UI in a broken state.
                 Log.e(AUTH_LOG_TAG, "Logout teardown failed", e)
+                // Never re-enable login after partial deletion; retry on the next launch.
+                runCatching { clearWebViewCookies() }
+                runCatching { sessionManager.clearSession(context = application, preserveDataOwner = true) }
+                _uiState.value = AuthUiState.Error(
+                    application.getString(R.string.privacy_cleanup_failed),
+                    currentRegion
+                )
             } finally {
                 // Always release the guards, otherwise the next login could never sync.
                 repository.endWipe()
@@ -1016,7 +1053,7 @@ class AuthViewModel(application: Application) : AndroidViewModel(application) {
         isChinaMainland: Boolean
     ): Boolean {
         val ownerDsid = sessionManager.getDataOwnerDsid()
-        if (!SessionManager.isReloginAccountMismatch(ownerDsid, newDsid)) {
+        if (!sessionManager.isCleanupPending() && !SessionManager.isReloginAccountMismatch(ownerDsid, newDsid)) {
             return false
         }
         Log.w(
@@ -1069,10 +1106,12 @@ class AuthViewModel(application: Application) : AndroidViewModel(application) {
             cookieManager.flush()
             WebStorage.getInstance().deleteAllData()
             Log.i(AUTH_LOG_TAG, "WebView cookies and WebStorage cleared")
+            true
         } catch (e: Exception) {
             // WebView may never have been initialised (e.g. a fresh install that restored a
             // session without ever building the login page). Nothing to clear in that case.
             Log.w(AUTH_LOG_TAG, "WebView cookie clear skipped: ${e.message}")
+            false
         }
     }
 

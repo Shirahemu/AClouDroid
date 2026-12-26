@@ -154,8 +154,8 @@ class UpdateRepository(
     }
 
     companion object {
-        const val GITHUB_RELEASE_API = "https://api.github.com/repos/CuteCatGYH/AClouDroid/releases"
-        const val LATEST_RELEASE_PAGE_URL = "https://github.com/CuteCatGYH/AClouDroid/releases/latest"
+        const val GITHUB_RELEASE_API = "https://api.github.com/repos/Shirahemu/AClouDroid/releases"
+        const val LATEST_RELEASE_PAGE_URL = "https://github.com/Shirahemu/AClouDroid/releases/latest"
 
         /**
          * Returns true when [firstMs] and [secondMs] fall on the same local calendar day in [timeZone].

@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"net/http/cookiejar"
 	"strings"
@@ -36,10 +35,10 @@ const (
 
 // TrustedPhone describes a trusted SMS phone number returned by Apple 2FA options.
 type TrustedPhone struct {
-	ID                int    `json:"id"`
+	ID                 int    `json:"id"`
 	NumberWithDialCode string `json:"numberWithDialCode"`
-	ObfuscatedNumber  string `json:"obfuscatedNumber,omitempty"`
-	PushMode          string `json:"pushMode,omitempty"`
+	ObfuscatedNumber   string `json:"obfuscatedNumber,omitempty"`
+	PushMode           string `json:"pushMode,omitempty"`
 }
 
 // WebAuthResult is returned as JSON by WebAuthBegin / WebAuthVerifyCode / WebAuthRequestSMS / WebAuthResendDeviceCode.
@@ -266,14 +265,14 @@ func (f *webLoginFlow) doIDMSA(method, path string, payload interface{}) (int, h
 
 	resp, err := f.client.Do(req)
 	if err != nil {
-		log.Printf("[WebAuth] %s %s -> net err: %v", method, path, err)
+		privateLogf("[WebAuth] %s %s -> net err: %v", method, path, err)
 		return 0, nil, nil, err
 	}
 	defer resp.Body.Close()
 
 	f.captureAuthHeaders(resp)
 	body, err := io.ReadAll(resp.Body)
-	log.Printf("[WebAuth] %s %s -> HTTP %d (body=%dB, scnt=%v, sid=%v)",
+	privateLogf("[WebAuth] %s %s -> HTTP %d (body=%dB, scnt=%v, sid=%v)",
 		method, path, resp.StatusCode, len(body), f.scnt != "", f.sessionID != "")
 	if err != nil {
 		return resp.StatusCode, resp.Header, nil, err
@@ -566,7 +565,7 @@ func (f *webLoginFlow) parseAuthOptionsBody(body []byte) {
 	} else if opts.TrustedDeviceCount != nil && *opts.TrustedDeviceCount == 0 {
 		f.smsOnly = true
 	}
-	log.Printf("[WebAuth] parsed auth options: phones=%d smsOnly=%v", len(f.trustedPhones), f.smsOnly)
+	privateLogf("[WebAuth] parsed auth options: phones=%d smsOnly=%v", len(f.trustedPhones), f.smsOnly)
 }
 
 // triggerTrustedDevicePush asks Apple IDMS to push a 6-digit code to trusted Apple devices.
@@ -636,7 +635,7 @@ func (f *webLoginFlow) requestSMS(phoneID int) WebAuthResult {
 	cooldown := smsResp.SecurityCode != nil && smsResp.SecurityCode.SecurityCodeCooldown
 	tooMany := smsResp.SecurityCode != nil && smsResp.SecurityCode.TooManyCodesSent
 	locked := smsResp.SecurityCode != nil && smsResp.SecurityCode.SecurityCodeLocked
-	log.Printf("[WebAuth] requestSMS reqPhoneId=%d respPhoneId=%d cooldown=%v tooMany=%v locked=%v",
+	privateLogf("[WebAuth] requestSMS reqPhoneId=%d respPhoneId=%d cooldown=%v tooMany=%v locked=%v",
 		phoneID, respPhoneID, cooldown, tooMany, locked)
 
 	if cooldown || tooMany || locked {

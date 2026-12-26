@@ -19,8 +19,7 @@ import org.json.JSONObject
  * [ensureRestored]. The password passes through [beginLogin] and is never stored.
  *
  * Device fingerprints come from an HTTP provider ([SessionManager.getNativeAnisetteUrl]):
- * SideStore's public server by default (needs the user's consent, see [acceptPublicDisclaimer]),
- * or the user's own Mac / Windows PC running scripts/anisette_server.
+ * Only a private, explicitly configured Mac / Windows PC running scripts/anisette_server.
  */
 class NativeUploadRepository(private val sessionManager: SessionManager) {
 
@@ -102,9 +101,9 @@ class NativeUploadRepository(private val sessionManager: SessionManager) {
     suspend fun beginLogin(appleId: String, password: String): LoginStep = withContext(Dispatchers.IO) {
         ensureRestored()
         val url = sessionManager.getNativeAnisetteUrl()
-        if (SessionManager.isPublicAnisetteUrl(url) && !sessionManager.hasPublicAnisetteConsent()) {
+        if (url.isBlank() || SessionManager.isPublicAnisetteUrl(url)) {
             // The dialog disables the button; this guards any other caller.
-            return@withContext LoginStep.Failed("CONSENT_REQUIRED", "public fingerprint server not accepted")
+            return@withContext LoginStep.Failed("PRIVATE_PROVIDER_REQUIRED", "Configure a self-hosted fingerprint provider")
         }
         parseLogin(Icloudcore.nativeLoginBegin(url, appleId, password))
     }

@@ -68,8 +68,14 @@ func classifyNativeErr(err error) string {
 func NativeConfigure(credentialsJSON string, anisetteURL string) string {
 	nativeMu.Lock()
 	defer nativeMu.Unlock()
-	nativeAnisette = anisetteURL
+	nativeAnisette = ""
 	nativeCreds = nil
+	if anisetteURL != "" {
+		if err := native.ValidateAnisetteURL(anisetteURL); err != nil {
+			return marshalJSON(NativeStatusResult{ResultBase: nativeFail(ErrCodeNativeUnavailable, err.Error())})
+		}
+		nativeAnisette = anisetteURL
+	}
 	if credentialsJSON != "" {
 		c, err := native.ParseCredentials(credentialsJSON)
 		if err != nil {
@@ -99,6 +105,9 @@ func nativeStatusLocked() string {
 // NativeLoginBegin starts an Apple ID login. Returns NEED_CODE when a verification code was
 // sent, or DONE with credentials when Apple did not ask for one.
 func NativeLoginBegin(anisetteURL string, appleID string, password string) string {
+	if err := native.ValidateAnisetteURL(anisetteURL); err != nil {
+		return marshalJSON(NativeLoginResult{ResultBase: nativeFail(ErrCodeNativeUnavailable, err.Error())})
+	}
 	nativeMu.Lock()
 	if nativePending != nil {
 		nativePending.Abandon()

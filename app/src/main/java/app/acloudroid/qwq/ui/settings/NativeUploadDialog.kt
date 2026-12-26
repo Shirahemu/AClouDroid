@@ -66,7 +66,6 @@ fun NativeUploadDialog(
     val error503Hint = stringResource(R.string.native_upload_error_503_hint)
     val uriHandler = LocalUriHandler.current
     val typedIsPublic = SessionManager.isPublicAnisetteUrl(anisetteUrl)
-    val consentMissing = typedIsPublic && !status.publicConsent
 
     fun run(block: suspend () -> Unit) {
         if (busy) return
@@ -112,7 +111,7 @@ fun NativeUploadDialog(
     }
     val confirmEnabled = when {
         needCode -> !busy && code.length == 6
-        !status.loggedIn -> !busy && !consentMissing && appleId.isNotBlank() && password.isNotEmpty()
+        !status.loggedIn -> !busy && !typedIsPublic && anisetteUrl.isNotBlank() && appleId.isNotBlank() && password.isNotEmpty()
         else -> true
     }
 
@@ -123,9 +122,14 @@ fun NativeUploadDialog(
         confirmEnabled = confirmEnabled,
         onConfirm = {
             when {
-                needCode -> run { apply(repository.submitCode(code)) }
+                needCode -> {
+                    val submittedCode = code
+                    code = ""
+                    run { apply(repository.submitCode(submittedCode)) }
+                }
                 !status.loggedIn -> {
                     val pw = password
+                    password = ""
                     run {
                         if (anisetteUrl.trim() != status.anisetteUrl) repository.setAnisetteUrl(anisetteUrl)
                         apply(repository.beginLogin(appleId, pw))
@@ -155,7 +159,7 @@ fun NativeUploadDialog(
                 modifier = Modifier.fillMaxWidth()
             )
             if (anisetteUrl.trim() != status.anisetteUrl) {
-                TextButton(onClick = { run { repository.setAnisetteUrl(anisetteUrl) } }) {
+                TextButton(enabled = !busy && !typedIsPublic, onClick = { run { repository.setAnisetteUrl(anisetteUrl) } }) {
                     Text(stringResource(R.string.native_upload_save_url))
                 }
             } else if (anisetteUrl.trim() != SessionManager.DEFAULT_ANISETTE_URL && !status.loggedIn) {
@@ -166,10 +170,10 @@ fun NativeUploadDialog(
             }
 
             if (typedIsPublic) {
-                PublicServerDisclaimer(
-                    accepted = status.publicConsent,
-                    enabled = !busy,
-                    onAcceptedChange = { repository.acceptPublicDisclaimer(it) }
+                Text(
+                    stringResource(R.string.native_upload_intro),
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodySmall
                 )
             }
             TextButton(onClick = { uriHandler.openUri(SELF_HOST_GUIDE_URL) }) {

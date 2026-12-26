@@ -29,10 +29,7 @@ object ShizukuMediaHelper {
 
     /** 供「手动 ADB 激活」面板展示的命令，随变体动态生成。 */
     val adbCommand: String
-        get() = "adb shell \"device_config set_sync_disabled_for_tests persistent && " +
-            "device_config override mediaprovider allowed_cloud_providers $packageName,com.google.android.apps.photos && " +
-            "device_config override storage_native_boot allowed_cloud_providers $packageName,com.google.android.apps.photos && " +
-            "content call --uri content://media/ --method set_cloud_provider --extra cloud_provider:s:$providerAuthority\""
+        get() = "adb shell \"content call --uri content://media/ --method set_cloud_provider --extra cloud_provider:s:$providerAuthority\""
 
     fun isShizukuAvailable(): Boolean {
         return try {
@@ -112,12 +109,8 @@ object ShizukuMediaHelper {
             method.isAccessible = true
 
             val shellCmd = arrayOf(
-                "sh",
-                "-c",
-                "device_config set_sync_disabled_for_tests persistent && " +
-                "device_config override mediaprovider allowed_cloud_providers $packageName,com.google.android.apps.photos && " +
-                "device_config override storage_native_boot allowed_cloud_providers $packageName,com.google.android.apps.photos && " +
-                "content call --uri content://media/ --method set_cloud_provider --extra cloud_provider:s:$providerAuthority"
+                "content", "call", "--uri", "content://media/", "--method",
+                "set_cloud_provider", "--extra", "cloud_provider:s:$providerAuthority"
             )
 
             val process = method.invoke(null, shellCmd, null, null) as Process

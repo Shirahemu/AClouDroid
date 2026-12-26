@@ -64,6 +64,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
         enableEdgeToEdge()
         // AppCompatActivity (appcompat 1.7.0) overrides setContentView without registering the
         // NavigationEventDispatcherOwner added in activity 1.13+; attach it explicitly so Miuix
