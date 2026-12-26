@@ -39,7 +39,7 @@ jobs:
           cmdline-tools-version: '17093898'
           packages: platform-tools
           log-accepted-android-sdk-licenses: false
-      - run: sdkmanager 'platforms;android-37.0' 'build-tools;37.0.0' 'ndk;30.0.16248370'
+      - run: sdkmanager 'platforms;android-37.0' 'build-tools;36.0.0' 'build-tools;37.0.0' 'ndk;30.0.16248370'
       - run: |
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/30.0.16248370"
-          ./gradlew --no-daemon :app:testReleaseUnitTest :app:assembleRelease
+          ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleRelease

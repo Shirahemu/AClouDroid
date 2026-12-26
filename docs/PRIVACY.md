@@ -18,9 +18,9 @@ cd go-core
 go vet ./...
 go test -race -short -count=1 ./...
 cd ..
-./gradlew :app:testReleaseUnitTest :app:assembleRelease
+./gradlew :app:testDebugUnitTest :app:assembleRelease
 ```
-Android build requires JDK 25 (the Gradle daemon toolchain), Android SDK platform 37.0, Build Tools 37.0.0, NDK r30 (30.0.16248370), and Go 1.26+. Install the exact SDK package ID `platforms;android-37.0`, not `platforms;android-37`.
+Android build requires JDK 25 (the Gradle daemon toolchain), Android SDK platform 37.0, Build Tools 36.0.0 and 37.0.0, NDK r30 (30.0.16248370), and Go 1.26+. Install the exact SDK package ID `platforms;android-37.0`, not `platforms;android-37`.
 The build script installs gomobile and gobind at the version specified by go.mod.
 Sign only a locally built release APK using a private signing key; do not distribute debug builds.
 
