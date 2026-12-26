@@ -7,6 +7,9 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.Before
+import org.junit.After
+import java.util.Locale
 
 /**
  * Guards the jump card's month-cell rules.
@@ -18,6 +21,25 @@ import org.junit.Test
  * only cheap way to hold them down.
  */
 class MonthCoverModelTest {
+
+    private lateinit var originalLocale: Locale
+    private lateinit var originalDisplayLocale: Locale
+    private lateinit var originalFormatLocale: Locale
+
+    @Before
+    fun configureLocale() {
+        originalLocale = Locale.getDefault()
+        originalDisplayLocale = Locale.getDefault(Locale.Category.DISPLAY)
+        originalFormatLocale = Locale.getDefault(Locale.Category.FORMAT)
+        Locale.setDefault(Locale.SIMPLIFIED_CHINESE)
+    }
+
+    @After
+    fun restoreLocale() {
+        Locale.setDefault(originalLocale)
+        Locale.setDefault(Locale.Category.DISPLAY, originalDisplayLocale)
+        Locale.setDefault(Locale.Category.FORMAT, originalFormatLocale)
+    }
 
     private fun row(
         yearMonth: Int,

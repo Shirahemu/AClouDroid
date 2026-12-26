@@ -8,6 +8,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.Locale
 
 /**
  * Guards the gallery jump panel's grouping and stepping rules.
@@ -162,10 +163,17 @@ class MonthIndexModelTest {
 
     @Test
     fun `month labels`() {
-        assertEquals("8月", MonthBucketing.monthLabelOf(202608))
-        assertEquals("12月", MonthBucketing.monthLabelOf(202512))
-        assertEquals("1月", MonthBucketing.monthNumberLabelOf(1))
-        assertEquals("未分组", MonthBucketing.monthLabelOf(0))
+        assertEquals("8月", MonthBucketing.monthLabelOf(202608, Locale.SIMPLIFIED_CHINESE))
+        assertEquals("12月", MonthBucketing.monthLabelOf(202512, Locale.SIMPLIFIED_CHINESE))
+        assertEquals("1月", MonthBucketing.monthNumberLabelOf(1, Locale.SIMPLIFIED_CHINESE))
+        assertEquals("未分组", MonthBucketing.monthLabelOf(0, Locale.SIMPLIFIED_CHINESE))
+    }
+
+    @Test
+    fun `English month labels are independent of the host locale`() {
+        assertEquals("Aug", MonthBucketing.monthLabelOf(202608, Locale.ENGLISH))
+        assertEquals("Jan", MonthBucketing.monthNumberLabelOf(1, Locale.ENGLISH))
+        assertEquals("Unorganized", MonthBucketing.monthLabelOf(0, Locale.ENGLISH))
     }
 
     @Test

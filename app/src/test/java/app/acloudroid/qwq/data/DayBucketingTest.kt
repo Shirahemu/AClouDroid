@@ -5,6 +5,7 @@ import app.acloudroid.qwq.feature.photos.data.db.PhotoAssetEntity
 import org.junit.Assert.assertEquals
 import org.junit.Test
 import java.util.Calendar
+import java.util.Locale
 import java.util.TimeZone
 
 class DayBucketingTest {
@@ -38,7 +39,7 @@ class DayBucketingTest {
     fun `handles unbucketed timestamps`() {
         assertEquals(DayBucketing.UNBUCKETED, DayBucketing.dayKeyOf(0L, shanghai))
         assertEquals(DayBucketing.UNBUCKETED, DayBucketing.dayKeyOf(-100L, shanghai))
-        assertEquals("未分组", DayBucketing.labelOf(DayBucketing.UNBUCKETED))
+        assertEquals("未分组", DayBucketing.labelOf(DayBucketing.UNBUCKETED, locale = Locale.SIMPLIFIED_CHINESE))
     }
 
     @Test
@@ -50,11 +51,21 @@ class DayBucketingTest {
         val olderKeySameYear = DayBucketing.dayKeyOf(millis(2026, 3, 20, 10, 0, shanghai), shanghai)
         val olderKeyPrevYear = DayBucketing.dayKeyOf(millis(2025, 12, 15, 10, 0, shanghai), shanghai)
 
-        assertEquals("今天", DayBucketing.labelOf(todayKey, now, shanghai))
-        assertEquals("昨天", DayBucketing.labelOf(yesterdayKey, now, shanghai))
-        assertEquals("前天", DayBucketing.labelOf(dayBeforeKey, now, shanghai))
-        assertEquals("3月20日", DayBucketing.labelOf(olderKeySameYear, now, shanghai))
-        assertEquals("2025年12月15日", DayBucketing.labelOf(olderKeyPrevYear, now, shanghai))
+        assertEquals("今天", DayBucketing.labelOf(todayKey, now, shanghai, locale = Locale.SIMPLIFIED_CHINESE))
+        assertEquals("昨天", DayBucketing.labelOf(yesterdayKey, now, shanghai, locale = Locale.SIMPLIFIED_CHINESE))
+        assertEquals("前天", DayBucketing.labelOf(dayBeforeKey, now, shanghai, locale = Locale.SIMPLIFIED_CHINESE))
+        assertEquals("3月20日", DayBucketing.labelOf(olderKeySameYear, now, shanghai, locale = Locale.SIMPLIFIED_CHINESE))
+        assertEquals("2025年12月15日", DayBucketing.labelOf(olderKeyPrevYear, now, shanghai, locale = Locale.SIMPLIFIED_CHINESE))
+    }
+
+    @Test
+    fun `English relative labels are independent of the host locale`() {
+        val now = millis(2026, 3, 28, 18, 0, shanghai)
+        val today = DayBucketing.dayKeyOf(now, shanghai)
+        val yesterday = DayBucketing.dayKeyOf(millis(2026, 3, 27), shanghai)
+        assertEquals("Today", DayBucketing.labelOf(today, now, shanghai, locale = Locale.ENGLISH))
+        assertEquals("Yesterday", DayBucketing.labelOf(yesterday, now, shanghai, locale = Locale.ENGLISH))
+        assertEquals("Unorganized", DayBucketing.labelOf(DayBucketing.UNBUCKETED, locale = Locale.ENGLISH))
     }
 
     @Test
@@ -64,7 +75,7 @@ class DayBucketingTest {
         val p2 = PhotoAssetEntity(id = "2", masterId = "m2", filename = "2.jpg", assetDate = millis(2026, 3, 28, 9, 0), addedDate = 0, isFavorite = false, isHidden = false)
         val p3 = PhotoAssetEntity(id = "3", masterId = "m3", filename = "3.jpg", assetDate = millis(2026, 3, 27, 14, 0), addedDate = 0, isFavorite = false, isHidden = false)
 
-        val groups = DayBucketing.groupPhotosByDay(listOf(p1, p2, p3), now, shanghai)
+        val groups = DayBucketing.groupPhotosByDay(listOf(p1, p2, p3), now, shanghai, locale = Locale.SIMPLIFIED_CHINESE)
         assertEquals(2, groups.size)
         assertEquals(20260328, groups[0].dayKey)
         assertEquals("今天", groups[0].label)
