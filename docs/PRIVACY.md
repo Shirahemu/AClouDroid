@@ -18,7 +18,7 @@ cd go-core
 go vet ./...
 go test -race -short -count=1 ./...
 cd ..
-./gradlew :app:testDebugUnitTest :app:assembleRelease
+./gradlew --max-workers=1 -Pkotlin.daemon.jvmargs=-Xmx4096m :app:testDebugUnitTest :app:assembleRelease
 ```
 Android build requires JDK 25 (the Gradle daemon toolchain), Android SDK platform 37.0, Build Tools 36.0.0 and 37.0.0, NDK r30 (30.0.16248370), and Go 1.26+. Install the exact SDK package ID `platforms;android-37.0`, not `platforms;android-37`.
 The build script installs gomobile and gobind at the version specified by go.mod.
