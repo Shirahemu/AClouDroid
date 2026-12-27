@@ -30,8 +30,8 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalLocale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
@@ -41,7 +41,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.acloudroid.suite.design.R
 import app.acloudroid.suite.design.theme.SuiteSpacing
-import java.util.Locale
 
 /**
  * Typed navigation destination rendered by [SuiteAppShell].
@@ -258,8 +257,7 @@ private fun SuiteDestinationIcon(
     destination: SuiteDestination,
     selected: Boolean,
 ) {
-    val configuration = LocalConfiguration.current
-    val locale = if (configuration.locales.isEmpty) Locale.getDefault() else configuration.locales[0]
+    val locale = LocalLocale.current.platformLocale
     val formattedBadge = destination.badgeCount?.let { SuiteBadgeFormatter.format(it, locale = locale) }
     val iconVector = if (selected) destination.selectedIcon else destination.icon
 
