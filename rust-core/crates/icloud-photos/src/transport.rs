@@ -8,12 +8,13 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use icloud_policy::{RequestScope, ValidatedUrl};
 use icloud_transport::{
-    BoundedResponseStream, CancellationToken, Request, RequestBody, ResponseEncodingPolicy,
-    SafeHeaderName, Transport,
+    BoundedResponseStream, CancellationToken, ContentRange, Request, RequestBody,
+    ResponseEncodingPolicy, SafeHeaderName, Transport,
 };
 
 use crate::config::{SignedMediaUrl, validate_read_only_photos_api_url};
@@ -159,6 +160,7 @@ pub struct MediaStreamResponse {
     pub final_scope: RequestScope,
     pub content_type: Option<String>,
     pub content_length: Option<u64>,
+    pub content_range: Option<ContentRange>,
     pub retry_after_secs: Option<u64>,
     pub stream: Box<dyn MediaChunkStream>,
 }
@@ -170,6 +172,7 @@ impl fmt::Debug for MediaStreamResponse {
             .field("final_scope", &self.final_scope)
             .field("content_type", &self.content_type)
             .field("content_length", &self.content_length)
+            .field("content_range", &self.content_range)
             .field("retry_after_secs", &self.retry_after_secs)
             .finish_non_exhaustive()
     }
@@ -204,6 +207,42 @@ impl IcloudTransportAdapter {
             credentials,
         }
     }
+
+    /// Projects typed metadata from an `icloud-transport` JSON API response into [`ApiResponse`].
+    pub fn project_api_response(
+        status: u16,
+        content_type: Option<String>,
+        retry_after: Option<Duration>,
+        body: Bytes,
+    ) -> ApiResponse {
+        ApiResponse {
+            status,
+            content_type,
+            retry_after_secs: retry_after.map(|d| d.as_secs()),
+            body,
+        }
+    }
+
+    /// Projects typed metadata from an `icloud-transport` media response into [`MediaStreamResponse`].
+    pub fn project_media_response(
+        status: u16,
+        final_scope: RequestScope,
+        content_type: Option<String>,
+        content_length: Option<u64>,
+        content_range: Option<ContentRange>,
+        retry_after: Option<Duration>,
+        stream: Box<dyn MediaChunkStream>,
+    ) -> MediaStreamResponse {
+        MediaStreamResponse {
+            status,
+            final_scope,
+            content_type,
+            content_length,
+            content_range,
+            retry_after_secs: retry_after.map(|d| d.as_secs()),
+            stream,
+        }
+    }
 }
 
 impl fmt::Debug for IcloudTransportAdapter {
@@ -234,14 +273,15 @@ impl PhotosTransport for IcloudTransportAdapter {
             let response = self.transport.send(transport_req).await?;
             let status = response.status();
             let content_type = response.content_type().map(str::to_owned);
+            let retry_after = response.retry_after();
             let body = response.read_bounded_bytes().await?;
 
-            Ok(ApiResponse {
+            Ok(Self::project_api_response(
                 status,
                 content_type,
-                retry_after_secs: None,
+                retry_after,
                 body,
-            })
+            ))
         })
     }
 
@@ -271,14 +311,15 @@ impl PhotosTransport for IcloudTransportAdapter {
             let response = self.transport.send(transport_req).await?;
             let (head, stream) = response.into_parts();
 
-            Ok(MediaStreamResponse {
-                status: head.status(),
-                final_scope: head.final_scope(),
-                content_type: head.content_type().map(str::to_owned),
-                content_length: head.content_length(),
-                retry_after_secs: None,
-                stream: Box::new(TransportMediaStream::new(stream)),
-            })
+            Ok(Self::project_media_response(
+                head.status(),
+                head.final_scope(),
+                head.content_type().map(str::to_owned),
+                head.content_length(),
+                head.content_range(),
+                head.retry_after(),
+                Box::new(TransportMediaStream::new(stream)),
+            ))
         })
     }
 }

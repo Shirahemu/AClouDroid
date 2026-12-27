@@ -13,13 +13,13 @@ use bytes::Bytes;
 use icloud_photos::json::{JsonValue, parse_bytes, parse_str};
 use icloud_photos::{
     AlbumAssetsRequest, AlbumKind, ApiRequest, ApiResponse, BinaryMetadataStatus, BoxFuture,
-    ByteRange, ChangesRequest, CloudKitServerErrorCode, CountsRequest, CredentialProvider,
-    CursorTracker, DEFAULT_DESIRED_KEYS, ExpectedMediaKind, IcloudTransportAdapter,
-    LibraryPageRequest, MediaChunkStream, MediaDownloadLimits, MediaDownloadRequest, MediaMagic,
-    MediaRequest, MediaSink, MediaSinkError, MediaSizeClass, MediaStreamResponse, MediaType,
-    PaginationLimits, PhotosError, PhotosLimits, PhotosService, PhotosServiceContext,
-    PhotosTransport, ReadOnlyPhotosEndpoint, RecentlyDeletedPageRequest, RefreshUrlsRequest,
-    SessionCookieSet, SignedMediaUrl, SmartAlbum, SmartAlbumPageRequest,
+    ByteRange, ChangesRequest, CloudKitServerErrorCode, ContentRange, CountsRequest,
+    CredentialProvider, CursorTracker, DEFAULT_DESIRED_KEYS, ExpectedMediaKind,
+    IcloudTransportAdapter, LibraryPageRequest, MediaChunkStream, MediaDownloadLimits,
+    MediaDownloadRequest, MediaMagic, MediaRequest, MediaSink, MediaSinkError, MediaSizeClass,
+    MediaStreamResponse, MediaType, PaginationLimits, PhotosError, PhotosLimits, PhotosService,
+    PhotosServiceContext, PhotosTransport, ReadOnlyPhotosEndpoint, RecentlyDeletedPageRequest,
+    RefreshUrlsRequest, SessionCookieSet, SignedMediaUrl, SmartAlbum, SmartAlbumPageRequest,
     validate_read_only_photos_api_url,
 };
 use icloud_policy::{RequestScope, Violation, validate};
@@ -854,6 +854,7 @@ mod proposals_and_hardening {
             final_scope: RequestScope::CookieFree,
             content_type: Some("text/plain".to_owned()),
             content_length: Some(4),
+            content_range: None,
             retry_after_secs: None,
             stream: Box::new(StubChunkStream::from_chunks(vec![Ok(Bytes::from_static(
                 b"Gone",
@@ -1195,6 +1196,7 @@ mod hardening_and_lifecycle {
             final_scope: RequestScope::CookieFree,
             content_type: Some("image/jpeg".to_owned()),
             content_length: Some(4096),
+            content_range: None,
             retry_after_secs: None,
             stream: Box::new(StubChunkStream::from_chunks(vec![Ok(Bytes::from(
                 big_jpeg.clone(),
@@ -1228,6 +1230,7 @@ mod hardening_and_lifecycle {
             final_scope: RequestScope::CookieFree,
             content_type: Some("application/octet-stream".to_owned()),
             content_length: Some(4096),
+            content_range: None,
             retry_after_secs: None,
             stream: Box::new(StubChunkStream::from_chunks(vec![Ok(Bytes::from(
                 big_garbage,
@@ -1276,6 +1279,7 @@ mod hardening_and_lifecycle {
             final_scope: RequestScope::CookieFree,
             content_type: Some("image/jpeg".to_owned()),
             content_length: Some(12),
+            content_range: None,
             retry_after_secs: None,
             stream: Box::new(StubChunkStream::from_chunks(vec![
                 Ok(Bytes::from_static(&[0xFF, 0xD8])),
@@ -1308,6 +1312,7 @@ mod hardening_and_lifecycle {
             final_scope: RequestScope::CookieFree,
             content_type: Some("text/html".to_owned()),
             content_length: Some(28),
+            content_range: None,
             retry_after_secs: None,
             stream: Box::new(StubChunkStream::from_chunks(vec![Ok(Bytes::from_static(
                 b"<!DOCTYPE html><html>err</html>",
@@ -1340,6 +1345,7 @@ mod hardening_and_lifecycle {
             final_scope: RequestScope::CookieFree,
             content_type: Some("video/mp4".to_owned()),
             content_length: Some(ftyp_bytes.len() as u64),
+            content_range: None,
             retry_after_secs: None,
             stream: Box::new(StubChunkStream::from_chunks(vec![Ok(Bytes::from_static(
                 ftyp_bytes,
@@ -1372,6 +1378,7 @@ mod hardening_and_lifecycle {
             final_scope: RequestScope::CookieFree,
             content_type: Some("image/jpeg".to_owned()),
             content_length: None,
+            content_range: None,
             retry_after_secs: None,
             stream: Box::new(StubChunkStream::from_chunks(vec![Ok(Bytes::from(
                 oversized,
@@ -1396,12 +1403,14 @@ mod hardening_and_lifecycle {
         assert_eq!(err, PhotosError::MediaTooLarge);
         assert!(aborted.lock().map(|g| *g).unwrap_or(false));
 
-        // 5. Mid-file range download (206 Partial Content) skips leading magic check.
+        // 5. Mid-file range download (206 Partial Content) with valid Content-Range.
+        let valid_cr = ContentRange::parse("bytes 100-107/1000")?;
         transport.push_media_response(Ok(MediaStreamResponse {
             status: 206,
             final_scope: RequestScope::CookieFree,
             content_type: Some("application/octet-stream".to_owned()),
             content_length: Some(8),
+            content_range: Some(valid_cr),
             retry_after_secs: None,
             stream: Box::new(StubChunkStream::from_chunks(vec![Ok(Bytes::from_static(
                 b"12345678",
@@ -1422,6 +1431,7 @@ mod hardening_and_lifecycle {
             )
             .await?;
         assert_eq!(range_res.status, 206);
+        assert_eq!(range_res.content_range, Some(valid_cr));
         assert_eq!(range_res.detected_magic, None);
         assert_eq!(range_res.output, b"12345678");
         assert!(committed.lock().map(|g| *g).unwrap_or(false));
@@ -1597,6 +1607,480 @@ mod hardening_and_lifecycle {
                 .and_then(|q| q.get("filterBy"))
                 .is_none()
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn strict_range_rejects_200_missing_wrong_truncated_and_allows_eof_clamp() -> TestResult {
+        let transport = FakePhotosTransport::new();
+        let svc = build_service(Arc::clone(&transport))?;
+        let url = SignedMediaUrl::parse("https://cvws.icloud-content.com/SYNTH/r.bin?sig=FAKE")?;
+
+        // 1. Malformed ContentRange strings rejected by parser.
+        for bad in [
+            "bytes */100",
+            "bytes 10-5/100",
+            "bytes 0-100/100",
+            "bytes 0-10/0",
+            "items 0-10/100",
+            "bytes 0-18446744073709551615/*",
+            "bytes +0-10/100",
+        ] {
+            assert!(ContentRange::parse(bad).is_err());
+        }
+
+        // 2. HTTP 200 (HTML or full body) for a Range request fails and aborts sink.
+        for body in [
+            Bytes::from_static(b"<!DOCTYPE html><html>err</html>"),
+            Bytes::from_static(&[0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3, 4]),
+        ] {
+            transport.push_media_response(Ok(MediaStreamResponse {
+                status: 200,
+                final_scope: RequestScope::CookieFree,
+                content_type: Some("image/jpeg".to_owned()),
+                content_length: Some(body.len() as u64),
+                content_range: None,
+                retry_after_secs: None,
+                stream: Box::new(StubChunkStream::from_chunks(vec![Ok(body)])),
+            }));
+            let (sink, committed, aborted) = AtomicMemorySink::new();
+            let err = svc
+                .download_media(
+                    MediaDownloadRequest {
+                        url: url.clone(),
+                        size_class: MediaSizeClass::FullMedia,
+                        expected_kind: ExpectedMediaKind::AnySupportedMedia,
+                        range: Some(ByteRange::inclusive(10, 17)?),
+                        max_bytes_override: None,
+                    },
+                    CancellationToken::new(),
+                    sink,
+                )
+                .await
+                .err()
+                .ok_or("expected 200 on Range to fail")?;
+            assert_eq!(err, PhotosError::InvalidMediaContent);
+            assert!(!committed.lock().map(|g| *g).unwrap_or(true));
+            assert!(aborted.lock().map(|g| *g).unwrap_or(false));
+        }
+
+        // 3. 206 missing Content-Range, wrong start, wrong end, un-clamped short end, CL mismatch.
+        let invalid_206_cases: Vec<(Option<ContentRange>, Option<u64>, &'static [u8])> = vec![
+            (None, Some(8), b"12345678"),
+            (
+                Some(ContentRange::parse("bytes 9-17/100")?),
+                Some(9),
+                b"123456789",
+            ),
+            (
+                Some(ContentRange::parse("bytes 10-18/100")?),
+                Some(9),
+                b"123456789",
+            ),
+            (
+                Some(ContentRange::parse("bytes 10-15/100")?),
+                Some(6),
+                b"123456",
+            ),
+            (
+                Some(ContentRange::parse("bytes 10-17/100")?),
+                Some(7),
+                b"12345678",
+            ),
+            // Truncation: declared 8 bytes, delivered only 4 bytes.
+            (
+                Some(ContentRange::parse("bytes 10-17/100")?),
+                Some(8),
+                b"1234",
+            ),
+        ];
+        for (cr, cl, payload) in invalid_206_cases {
+            transport.push_media_response(Ok(MediaStreamResponse {
+                status: 206,
+                final_scope: RequestScope::CookieFree,
+                content_type: Some("application/octet-stream".to_owned()),
+                content_length: cl,
+                content_range: cr,
+                retry_after_secs: None,
+                stream: Box::new(StubChunkStream::from_chunks(vec![Ok(Bytes::from_static(
+                    payload,
+                ))])),
+            }));
+            let (sink, committed, aborted) = AtomicMemorySink::new();
+            let err = svc
+                .download_media(
+                    MediaDownloadRequest {
+                        url: url.clone(),
+                        size_class: MediaSizeClass::FullMedia,
+                        expected_kind: ExpectedMediaKind::AnySupportedMedia,
+                        range: Some(ByteRange::inclusive(10, 17)?),
+                        max_bytes_override: None,
+                    },
+                    CancellationToken::new(),
+                    sink,
+                )
+                .await
+                .err()
+                .ok_or("expected invalid 206 range to fail")?;
+            assert_eq!(err, PhotosError::InvalidMediaContent);
+            assert!(!committed.lock().map(|g| *g).unwrap_or(true));
+            assert!(aborted.lock().map(|g| *g).unwrap_or(false));
+        }
+
+        // 4. Valid RFC 9110 EOF-clamped range (requested 10..=17, total is 15 => bytes 10-14/15).
+        let clamped_cr = ContentRange::parse("bytes 10-14/15")?;
+        transport.push_media_response(Ok(MediaStreamResponse {
+            status: 206,
+            final_scope: RequestScope::CookieFree,
+            content_type: Some("application/octet-stream".to_owned()),
+            content_length: Some(5),
+            content_range: Some(clamped_cr),
+            retry_after_secs: None,
+            stream: Box::new(StubChunkStream::from_chunks(vec![Ok(Bytes::from_static(
+                b"abcde",
+            ))])),
+        }));
+        let (sink, committed, aborted) = AtomicMemorySink::new();
+        let ok_res = svc
+            .download_media(
+                MediaDownloadRequest {
+                    url,
+                    size_class: MediaSizeClass::FullMedia,
+                    expected_kind: ExpectedMediaKind::AnySupportedMedia,
+                    range: Some(ByteRange::inclusive(10, 17)?),
+                    max_bytes_override: None,
+                },
+                CancellationToken::new(),
+                sink,
+            )
+            .await?;
+        assert_eq!(ok_res.bytes_written, 5);
+        assert_eq!(ok_res.content_range, Some(clamped_cr));
+        assert!(committed.lock().map(|g| *g).unwrap_or(false));
+        assert!(!aborted.lock().map(|g| *g).unwrap_or(true));
+
+        // 5. Open-ended range (`bytes=100-`) rejects unknown total (`bytes 100-104/*`)
+        // because EOF cannot be proven at the expected byte, and accepts known total (`100-104/105`).
+        let open_url =
+            SignedMediaUrl::parse("https://cvws.icloud-content.com/SYNTH/open.bin?sig=FAKE")?;
+        transport.push_media_response(Ok(MediaStreamResponse {
+            status: 206,
+            final_scope: RequestScope::CookieFree,
+            content_type: Some("application/octet-stream".to_owned()),
+            content_length: Some(5),
+            content_range: Some(ContentRange::parse("bytes 100-104/*")?),
+            retry_after_secs: None,
+            stream: Box::new(StubChunkStream::from_chunks(vec![Ok(Bytes::from_static(
+                b"abcde",
+            ))])),
+        }));
+        let (sink, committed, aborted) = AtomicMemorySink::new();
+        let err = svc
+            .download_media(
+                MediaDownloadRequest {
+                    url: open_url.clone(),
+                    size_class: MediaSizeClass::FullMedia,
+                    expected_kind: ExpectedMediaKind::AnySupportedMedia,
+                    range: Some(ByteRange::from(100)),
+                    max_bytes_override: None,
+                },
+                CancellationToken::new(),
+                sink,
+            )
+            .await
+            .err()
+            .ok_or("expected open-ended unknown total to fail")?;
+        assert_eq!(err, PhotosError::InvalidMediaContent);
+        assert!(!committed.lock().map(|g| *g).unwrap_or(true));
+        assert!(aborted.lock().map(|g| *g).unwrap_or(false));
+
+        let open_cr = ContentRange::parse("bytes 100-104/105")?;
+        transport.push_media_response(Ok(MediaStreamResponse {
+            status: 206,
+            final_scope: RequestScope::CookieFree,
+            content_type: Some("application/octet-stream".to_owned()),
+            content_length: Some(5),
+            content_range: Some(open_cr),
+            retry_after_secs: None,
+            stream: Box::new(StubChunkStream::from_chunks(vec![Ok(Bytes::from_static(
+                b"abcde",
+            ))])),
+        }));
+        let (sink, committed, aborted) = AtomicMemorySink::new();
+        let open_ok = svc
+            .download_media(
+                MediaDownloadRequest {
+                    url: open_url,
+                    size_class: MediaSizeClass::FullMedia,
+                    expected_kind: ExpectedMediaKind::AnySupportedMedia,
+                    range: Some(ByteRange::from(100)),
+                    max_bytes_override: None,
+                },
+                CancellationToken::new(),
+                sink,
+            )
+            .await?;
+        assert_eq!(open_ok.bytes_written, 5);
+        assert_eq!(open_ok.content_range, Some(open_cr));
+        assert!(committed.lock().map(|g| *g).unwrap_or(false));
+        assert!(!aborted.lock().map(|g| *g).unwrap_or(true));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn raii_sink_guard_aborts_on_future_drop_sink_errors_and_post_eof_cancel() -> TestResult {
+        let transport = FakePhotosTransport::new();
+        let svc = build_service(Arc::clone(&transport))?;
+        let url = SignedMediaUrl::parse("https://cvws.icloud-content.com/SYNTH/s.jpg?sig=FAKE")?;
+
+        // 1. Dropping the async future mid-stream invokes MediaSink::abort() via RAII Drop.
+        struct PendingAfterFirstStream {
+            sent_first: bool,
+        }
+        impl MediaChunkStream for PendingAfterFirstStream {
+            fn next_chunk(&mut self) -> BoxFuture<'_, Result<Option<Bytes>, PhotosError>> {
+                if !self.sent_first {
+                    self.sent_first = true;
+                    Box::pin(async { Ok(Some(Bytes::from_static(&[0xFF, 0xD8, 0xFF, 0xE0]))) })
+                } else {
+                    Box::pin(std::future::pending())
+                }
+            }
+        }
+        transport.push_media_response(Ok(MediaStreamResponse {
+            status: 200,
+            final_scope: RequestScope::CookieFree,
+            content_type: Some("image/jpeg".to_owned()),
+            content_length: None,
+            content_range: None,
+            retry_after_secs: None,
+            stream: Box::new(PendingAfterFirstStream { sent_first: false }),
+        }));
+        let (sink, committed, aborted) = AtomicMemorySink::new();
+        let fut = svc.download_media(
+            MediaDownloadRequest {
+                url: url.clone(),
+                size_class: MediaSizeClass::Thumbnail,
+                expected_kind: ExpectedMediaKind::PreviewImage,
+                range: None,
+                max_bytes_override: None,
+            },
+            CancellationToken::new(),
+            sink,
+        );
+        // Timeout drops `fut` while suspended mid-stream.
+        let timed_out = tokio::time::timeout(std::time::Duration::from_millis(20), fut).await;
+        assert!(timed_out.is_err());
+        assert!(!committed.lock().map(|g| *g).unwrap_or(true));
+        assert!(aborted.lock().map(|g| *g).unwrap_or(false));
+
+        // 2. Sink write_chunk failure aborts sink via RAII.
+        transport.push_media_response(Ok(MediaStreamResponse {
+            status: 200,
+            final_scope: RequestScope::CookieFree,
+            content_type: Some("image/jpeg".to_owned()),
+            content_length: Some(4),
+            content_range: None,
+            retry_after_secs: None,
+            stream: Box::new(StubChunkStream::from_chunks(vec![Ok(Bytes::from_static(
+                &[0xFF, 0xD8, 0xFF, 0xE0],
+            ))])),
+        }));
+        let (mut failing_sink, committed, aborted) = AtomicMemorySink::new();
+        failing_sink.fail_on_write = true;
+        let err = svc
+            .download_media(
+                MediaDownloadRequest {
+                    url: url.clone(),
+                    size_class: MediaSizeClass::Thumbnail,
+                    expected_kind: ExpectedMediaKind::PreviewImage,
+                    range: None,
+                    max_bytes_override: None,
+                },
+                CancellationToken::new(),
+                failing_sink,
+            )
+            .await
+            .err()
+            .ok_or("expected MediaSinkFailed")?;
+        assert_eq!(err, PhotosError::MediaSinkFailed);
+        assert!(!committed.lock().map(|g| *g).unwrap_or(true));
+        assert!(aborted.lock().map(|g| *g).unwrap_or(false));
+
+        // 3. Sink commit failure returns MediaSinkFailed with no committed output.
+        struct FailCommitSink;
+        impl MediaSink for FailCommitSink {
+            type Output = ();
+            fn write_chunk(&mut self, _chunk: &[u8]) -> Result<(), MediaSinkError> {
+                Ok(())
+            }
+            fn commit(self) -> Result<Self::Output, MediaSinkError> {
+                Err(MediaSinkError)
+            }
+            fn abort(self) {}
+        }
+        transport.push_media_response(Ok(MediaStreamResponse {
+            status: 200,
+            final_scope: RequestScope::CookieFree,
+            content_type: Some("image/jpeg".to_owned()),
+            content_length: Some(4),
+            content_range: None,
+            retry_after_secs: None,
+            stream: Box::new(StubChunkStream::from_chunks(vec![Ok(Bytes::from_static(
+                &[0xFF, 0xD8, 0xFF, 0xE0],
+            ))])),
+        }));
+        let err = svc
+            .download_media(
+                MediaDownloadRequest {
+                    url: url.clone(),
+                    size_class: MediaSizeClass::Thumbnail,
+                    expected_kind: ExpectedMediaKind::PreviewImage,
+                    range: None,
+                    max_bytes_override: None,
+                },
+                CancellationToken::new(),
+                FailCommitSink,
+            )
+            .await
+            .err()
+            .ok_or("expected MediaSinkFailed on commit")?;
+        assert_eq!(err, PhotosError::MediaSinkFailed);
+
+        // 4. Cancellation triggered right at EOF (before commit) aborts sink and does NOT commit.
+        struct CancelOnEofStream {
+            sent: bool,
+            cancel: CancellationToken,
+        }
+        impl MediaChunkStream for CancelOnEofStream {
+            fn next_chunk(&mut self) -> BoxFuture<'_, Result<Option<Bytes>, PhotosError>> {
+                if !self.sent {
+                    self.sent = true;
+                    Box::pin(async { Ok(Some(Bytes::from_static(&[0xFF, 0xD8, 0xFF, 0xE0]))) })
+                } else {
+                    self.cancel.cancel();
+                    Box::pin(async { Ok(None) })
+                }
+            }
+        }
+        let cancel = CancellationToken::new();
+        transport.push_media_response(Ok(MediaStreamResponse {
+            status: 200,
+            final_scope: RequestScope::CookieFree,
+            content_type: Some("image/jpeg".to_owned()),
+            content_length: Some(4),
+            content_range: None,
+            retry_after_secs: None,
+            stream: Box::new(CancelOnEofStream {
+                sent: false,
+                cancel: cancel.clone(),
+            }),
+        }));
+        let (sink, committed, aborted) = AtomicMemorySink::new();
+        let err = svc
+            .download_media(
+                MediaDownloadRequest {
+                    url,
+                    size_class: MediaSizeClass::Thumbnail,
+                    expected_kind: ExpectedMediaKind::PreviewImage,
+                    range: None,
+                    max_bytes_override: None,
+                },
+                cancel,
+                sink,
+            )
+            .await
+            .err()
+            .ok_or("expected post-EOF Cancelled")?;
+        assert_eq!(err, PhotosError::Cancelled);
+        assert!(!committed.lock().map(|g| *g).unwrap_or(true));
+        assert!(aborted.lock().map(|g| *g).unwrap_or(false));
+        Ok(())
+    }
+
+    #[test]
+    fn temporary_cookie_provider_enforces_scope_duplicates_required_and_replacement() -> TestResult
+    {
+        // Arbitrary and non-Photos X-APPLE-WEBAUTH-* cookies are rejected (exact-name allowlist).
+        for disallowed in [
+            "OTHER_COOKIE=abc",
+            "X-APPLE-WEBAUTH-USER=u1",
+            "X-APPLE-WEBAUTH-LOGIN=l1",
+            "X-APPLE-WEBAUTH-VALIDATE=v1",
+        ] {
+            assert!(SessionCookieSet::parse_header(Region::Global, disallowed).is_err());
+        }
+
+        // Value exceeding 4096-byte shared limit is rejected.
+        let oversized_val = format!("X-APPLE-WEBAUTH-TOKEN={}", "a".repeat(4097));
+        assert!(SessionCookieSet::parse_header(Region::Global, &oversized_val).is_err());
+
+        // Case-insensitive duplicate cookie names in parse_header rejected.
+        assert!(
+            SessionCookieSet::parse_header(
+                Region::Global,
+                "X-APPLE-WEBAUTH-TOKEN=a; X-APPLE-WEBAUTH-HSA-TRUST=b; X-APPLE-WEBAUTH-PCS-CloudKit=c; X-APPLE-WEBAUTH-PCS-Cloudkit=d"
+            )
+            .is_err()
+        );
+
+        // Control chars / spaces in value rejected.
+        assert!(
+            SessionCookieSet::parse_header(Region::Global, "X-APPLE-WEBAUTH-TOKEN=has space")
+                .is_err()
+        );
+
+        // Missing required cookies fail closed on session_credentials().
+        let incomplete =
+            SessionCookieSet::parse_header(Region::Global, "X-APPLE-WEBAUTH-TOKEN=only_one")?;
+        assert!(!incomplete.has_required_cloudkit_cookies());
+        assert!(incomplete.session_credentials(Region::Global).is_err());
+
+        // Accepts optional X-APPLE-WEBAUTH-PCS-Photos (case-insensitively) and replaces
+        // existing keys case-insensitively without duplicating entries.
+        let mut cookies = SessionCookieSet::parse_header(
+            Region::Global,
+            "X-APPLE-WEBAUTH-TOKEN=t1; X-APPLE-WEBAUTH-HSA-TRUST=tr1; X-APPLE-WEBAUTH-PCS-Cloudkit=p1; x-apple-webauth-pcs-photos=pp1",
+        )?;
+        assert_eq!(cookies.len(), 4);
+        cookies.insert("X-APPLE-WEBAUTH-PCS-CloudKit", "p2")?;
+        assert_eq!(cookies.len(), 4);
+        let header = cookies.build_cookie_header()?;
+        assert_eq!(
+            header.expose_secret(),
+            "X-APPLE-WEBAUTH-HSA-TRUST=tr1; X-APPLE-WEBAUTH-PCS-CloudKit=p2; X-APPLE-WEBAUTH-TOKEN=t1; x-apple-webauth-pcs-photos=pp1"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn production_adapter_projects_typed_content_range_and_retry_after() -> TestResult {
+        use std::time::Duration;
+
+        let api_resp = IcloudTransportAdapter::project_api_response(
+            429,
+            Some("application/json".to_owned()),
+            Some(Duration::from_secs(75)),
+            Bytes::from_static(b"{}"),
+        );
+        assert_eq!(api_resp.status, 429);
+        assert_eq!(api_resp.retry_after_secs, Some(75));
+
+        let cr = ContentRange::parse("bytes 0-15/64")?;
+        let media_resp = IcloudTransportAdapter::project_media_response(
+            206,
+            RequestScope::CookieFree,
+            Some("image/jpeg".to_owned()),
+            Some(16),
+            Some(cr),
+            Some(Duration::from_secs(12)),
+            Box::new(StubChunkStream::from_chunks(Vec::new())),
+        );
+        assert_eq!(media_resp.status, 206);
+        assert_eq!(media_resp.final_scope, RequestScope::CookieFree);
+        assert_eq!(media_resp.content_length, Some(16));
+        assert_eq!(media_resp.content_range, Some(cr));
+        assert_eq!(media_resp.retry_after_secs, Some(12));
         Ok(())
     }
 }

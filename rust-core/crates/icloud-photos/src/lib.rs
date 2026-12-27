@@ -30,8 +30,8 @@ pub use crate::config::{
     validate_read_only_photos_api_url,
 };
 pub use crate::credentials::{
-    CredentialProvider, REQUIRED_CLOUDKIT_PCS_COOKIE, REQUIRED_TOKEN_COOKIE, REQUIRED_TRUST_COOKIE,
-    SessionCookieSet,
+    CredentialProvider, OPTIONAL_PHOTOS_PCS_COOKIE, REQUIRED_CLOUDKIT_PCS_COOKIE,
+    REQUIRED_TOKEN_COOKIE, REQUIRED_TRUST_COOKIE, SessionCookieSet,
 };
 pub use crate::error::{CloudKitServerErrorCode, PhotosError, RecordError};
 pub use crate::media::{
@@ -53,3 +53,4 @@ pub use crate::transport::{
     ApiRequest, ApiResponse, BoxFuture, ByteRange, IcloudTransportAdapter, MediaChunkStream,
     MediaRequest, MediaStreamResponse, PhotosTransport, TransportMediaStream,
 };
+pub use icloud_transport::{ContentRange, MAX_RETRY_AFTER};
