@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "synthetic": true,
+  "case_id": "error_auth_expired_421",
+  "operation": "records_query_library",
+  "region": "MainlandChina",
+  "credential_scope": "Session(MainlandChina)",
+  "request": {
+    "method": "POST",
+    "url": "https://p99-ckdatabasews.icloud.com.cn/database/1/com.apple.photos.cloud/production/private/records/query?clientBuildNumber=2422Hotfix23&clientMasteringNumber=2422Hotfix23&clientId=00000000-0000-4000-8000-000000000001&dsid=0000000001&remapEnums=true&getCurrentSyncToken=true",
+    "headers": {
+      "Origin": "https://www.icloud.com.cn",
+      "Referer": "https://www.icloud.com.cn/",
+      "Content-Type": "application/json",
+      "Accept": "*/*",
+      "Cookie": "X-APPLE-WEBAUTH-HSA-TRUST=FAKE_TRUST_NOT_REAL; X-APPLE-WEBAUTH-PCS-CloudKit=FAKE_PCS_NOT_REAL; X-APPLE-WEBAUTH-TOKEN=FAKE_TOKEN_NOT_REAL"
+    },
+    "body": {
+      "query": {
+        "recordType": "CPLAssetAndMasterByAssetDateWithoutHiddenOrDeleted"
+      },
+      "zoneID": {
+        "zoneName": "PrimarySync"
+      },
+      "resultsLimit": 50
+    }
+  },
+  "response": {
+    "http_status": 421,
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "body": {
+      "serverErrorCode": "AUTHENTICATION_REQUIRED",
+      "reason": "Synthetic misdirected session"
+    }
+  }
+}

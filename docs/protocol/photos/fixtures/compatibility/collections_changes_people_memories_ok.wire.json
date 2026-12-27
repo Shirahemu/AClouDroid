@@ -1,0 +1,135 @@
+{
+  "schema_version": 1,
+  "synthetic": true,
+  "case_id": "collections_changes_people_memories_ok",
+  "operation": "records_changes_collections",
+  "region": "Global",
+  "credential_scope": "Session(Global)",
+  "request": {
+    "method": "POST",
+    "url": "https://p99-ckdatabasews.icloud.com/database/1/com.apple.photos.cloud/production/private/records/changes?clientBuildNumber=2422Hotfix23&clientMasteringNumber=2422Hotfix23&clientId=00000000-0000-4000-8000-000000000001&dsid=0000000001&remapEnums=true&getCurrentSyncToken=true",
+    "headers": {
+      "Origin": "https://www.icloud.com",
+      "Referer": "https://www.icloud.com/",
+      "Content-Type": "application/json",
+      "Accept": "*/*",
+      "Cookie": "X-APPLE-WEBAUTH-HSA-TRUST=FAKE_TRUST_NOT_REAL; X-APPLE-WEBAUTH-PCS-CloudKit=FAKE_PCS_NOT_REAL; X-APPLE-WEBAUTH-TOKEN=FAKE_TOKEN_NOT_REAL"
+    },
+    "body": {
+      "zoneID": {
+        "zoneName": "PrimarySync"
+      },
+      "resultsLimit": 200
+    }
+  },
+  "response": {
+    "http_status": 200,
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "body": {
+      "syncToken": "SYNTH-COLL-TOKEN-1",
+      "moreComing": false,
+      "records": [
+        {
+          "recordName": "SYNTH-PERSON-1",
+          "recordType": "CPLPerson",
+          "fields": {
+            "displayName": {
+              "value": "UGV0IEV4YW1wbGU="
+            },
+            "verifiedType": {
+              "value": 1
+            },
+            "detectionTypeEnc": {
+              "value": "YnBsaXN0MDAQAggAAAAAAAABAQAAAAAAAAABAAAAAAAAAAAAAAAAAAAACg=="
+            },
+            "manualSortOrder": {
+              "value": 1024
+            }
+          }
+        },
+        {
+          "recordName": "SYNTH-PERSON-ALIAS",
+          "recordType": "CPLPerson",
+          "fields": {
+            "verifiedType": {
+              "value": -2
+            },
+            "mergeTargetRef": {
+              "value": {
+                "recordName": "SYNTH-PERSON-1"
+              }
+            }
+          }
+        },
+        {
+          "recordName": "SYNTH-CROP-1",
+          "recordType": "CPLFaceCrop",
+          "fields": {
+            "personRef": {
+              "value": {
+                "recordName": "SYNTH-PERSON-1"
+              }
+            },
+            "type": {
+              "value": 12
+            },
+            "resFaceCropFileSize": {
+              "value": 12345
+            },
+            "resFaceCropRes": {
+              "value": {
+                "downloadURL": "https://cvws.icloud-content.com/SYNTH/face.jpg?sig=FAKE"
+              }
+            }
+          }
+        },
+        {
+          "recordName": "SYNTH-MEM-1",
+          "recordType": "CPLMemory",
+          "fields": {
+            "title": {
+              "value": "U3ByaW5n"
+            },
+            "subtitle": {
+              "value": "MjAyNg=="
+            },
+            "createDate": {
+              "value": 1741543203000
+            },
+            "isFavorite": {
+              "value": 1
+            },
+            "assetList": {
+              "value": "CjUKFFNZTlRILU1FTS1BU1NFVC0wMDAxEgYIARABGAEiFVNZTlRILU1FTS1NQVNURVItMDAwMQ=="
+            },
+            "graphData": {
+              "value": "YnBsaXN0MDDUAQIDBAUGHyJZJGFyY2hpdmVyWCRvYmplY3RzVCR0b3BYJHZlcnNpb25fEA9OU0tleWVkQXJjaGl2ZXKqBwgTFBUWFxgdHlUkbnVsbNIJCgsPV05TLmtleXNaTlMub2JqZWN0c6MMDQ6AAoADgASjEBESgAWABoAHXxASc3RvcnlUaXRsZUNhdGVnb3J5XxAXc3RvcnlDb2xvckdyYWRlQ2F0ZWdvcnlUaW5mb1pkZWxpZ2h0ZnVsXG1vdGl2YXRpb25hbNIJChkboRqACKEcgAlca2V5QXNzZXRVVUlEXxAUU1lOVEgtS0VZLUFTU0VULTAwMDHRICFUcm9vdIABEgABhqAACAARABsAJAApADIARABPAFUAWgBiAG0AcQBzAHUAdwB7AH0AfwCBAJYAsAC1AMAAzQDSANQA1gDYANoA5wD+AQEBBgEIAAAAAAAAAgEAAAAAAAAAIwAAAAAAAAAAAAAAAAAAAQ0="
+            },
+            "subtype": {
+              "value": 10
+            },
+            "score": {
+              "value": 0.92
+            }
+          }
+        },
+        {
+          "recordName": "SYNTH-ASSET-FACE-1",
+          "recordType": "CPLAsset",
+          "fields": {
+            "faces": {
+              "value": "EiYKJDAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDBBQQ=="
+            }
+          }
+        },
+        {
+          "recordName": "SYNTH-MEM-DEL",
+          "recordType": "CPLMemory",
+          "deleted": true
+        }
+      ]
+    }
+  }
+}

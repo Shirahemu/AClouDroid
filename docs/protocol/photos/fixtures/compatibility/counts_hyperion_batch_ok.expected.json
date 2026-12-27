@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "synthetic": true,
+  "case_id": "counts_hyperion_batch_ok",
+  "operation": "records_query_counts",
+  "status": "ok",
+  "output": {
+    "success": true,
+    "totalAssets": 1234,
+    "smartAlbumCounts": {
+      "FAVORITE": 42,
+      "HIDDEN": 0
+    }
+  }
+}

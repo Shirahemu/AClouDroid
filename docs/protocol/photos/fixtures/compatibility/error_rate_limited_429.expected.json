@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "synthetic": true,
+  "case_id": "error_rate_limited_429",
+  "operation": "records_query_library",
+  "status": "error",
+  "error": {
+    "errorCode": "RATE_LIMITED",
+    "httpStatus": 429,
+    "retryable": true
+  },
+  "output": {
+    "success": false,
+    "photos": [],
+    "deletedIds": []
+  }
+}

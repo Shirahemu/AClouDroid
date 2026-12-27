@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "synthetic": true,
+  "case_id": "lookup_refresh_urls_ok",
+  "operation": "records_lookup_urls",
+  "status": "ok",
+  "output": {
+    "success": true,
+    "urls": {
+      "SYNTH-MASTER-0001": {
+        "thumbUrl": "https://cvws.icloud-content.com/SYNTH/fresh-thumb.jpg?sig=FAKE_NEW_1",
+        "originalUrl": "https://cvws.icloud-content.com/SYNTH/fresh-orig.heic?sig=FAKE_NEW_2",
+        "videoComplUrl": "https://cvws.icloud-content.com/SYNTH/fresh-compl.mov?sig=FAKE_NEW_3",
+        "videoComplSize": 4365364
+      }
+    }
+  }
+}

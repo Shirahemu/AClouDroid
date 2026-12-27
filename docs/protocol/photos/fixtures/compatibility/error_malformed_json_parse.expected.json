@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "synthetic": true,
+  "case_id": "error_malformed_json_parse",
+  "operation": "records_query_library",
+  "status": "error",
+  "error": {
+    "errorCode": "PARSE",
+    "httpStatus": 200,
+    "retryable": false
+  },
+  "output": {
+    "success": false,
+    "photos": [],
+    "deletedIds": []
+  }
+}

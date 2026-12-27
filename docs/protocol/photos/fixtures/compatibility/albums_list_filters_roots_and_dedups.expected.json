@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "synthetic": true,
+  "case_id": "albums_list_filters_roots_and_dedups",
+  "operation": "records_query_albums",
+  "status": "ok",
+  "output": {
+    "success": true,
+    "albums": [
+      {
+        "id": "SYNTH-ALBUM-1",
+        "name": "Mountains",
+        "albumType": 0,
+        "parentId": "SYNTH-FOLDER-1",
+        "position": 100,
+        "sortType": 1,
+        "sortAscending": false,
+        "recordChangeTag": "tag-a1"
+      },
+      {
+        "id": "SYNTH-FOLDER-1",
+        "name": "Trips",
+        "albumType": 3,
+        "parentId": "",
+        "position": 200,
+        "sortType": 0,
+        "sortAscending": true,
+        "recordChangeTag": "tag-f1"
+      }
+    ]
+  }
+}

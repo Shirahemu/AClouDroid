@@ -1,0 +1,69 @@
+{
+  "schema_version": 1,
+  "synthetic": true,
+  "case_id": "lookup_refresh_urls_ok",
+  "operation": "records_lookup_urls",
+  "region": "Global",
+  "credential_scope": "Session(Global)",
+  "request": {
+    "method": "POST",
+    "url": "https://p99-ckdatabasews.icloud.com/database/1/com.apple.photos.cloud/production/private/records/lookup?clientBuildNumber=2422Hotfix23&clientMasteringNumber=2422Hotfix23&clientId=00000000-0000-4000-8000-000000000001&dsid=0000000001&remapEnums=true&getCurrentSyncToken=true",
+    "headers": {
+      "Origin": "https://www.icloud.com",
+      "Referer": "https://www.icloud.com/",
+      "Content-Type": "application/json",
+      "Accept": "*/*",
+      "Cookie": "X-APPLE-WEBAUTH-HSA-TRUST=FAKE_TRUST_NOT_REAL; X-APPLE-WEBAUTH-PCS-CloudKit=FAKE_PCS_NOT_REAL; X-APPLE-WEBAUTH-TOKEN=FAKE_TOKEN_NOT_REAL"
+    },
+    "body": {
+      "records": [
+        {
+          "recordName": "SYNTH-MASTER-0001"
+        }
+      ],
+      "zoneID": {
+        "zoneName": "PrimarySync"
+      },
+      "desiredKeys": [
+        "resJPEGThumbRes",
+        "resJPEGMedRes",
+        "resOriginalRes",
+        "resOriginalVidComplRes"
+      ]
+    }
+  },
+  "response": {
+    "http_status": 200,
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "body": {
+      "records": [
+        {
+          "recordName": "SYNTH-MASTER-0001",
+          "recordType": "CPLMaster",
+          "fields": {
+            "resJPEGThumbRes": {
+              "value": {
+                "downloadURL": "https://cvws.icloud-content.com/SYNTH/fresh-thumb.jpg?sig=FAKE_NEW_1",
+                "size": 1024
+              }
+            },
+            "resOriginalRes": {
+              "value": {
+                "downloadURL": "https://cvws.icloud-content.com/SYNTH/fresh-orig.heic?sig=FAKE_NEW_2",
+                "size": 20480
+              }
+            },
+            "resOriginalVidComplRes": {
+              "value": {
+                "downloadURL": "https://cvws.icloud-content.com/SYNTH/fresh-compl.mov?sig=FAKE_NEW_3",
+                "size": 4365364
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

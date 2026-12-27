@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "synthetic": true,
+  "case_id": "changes_tombstone_and_soft_delete",
+  "operation": "records_changes_photos",
+  "status": "ok",
+  "output": {
+    "success": true,
+    "photos": [],
+    "deletedIds": [
+      "SYNTH-TOMBSTONE-99",
+      "SYNTH-TRASHED-98",
+      "SYNTH-MASTER-98"
+    ],
+    "syncToken": "SYNTH-SYNC-NEW",
+    "moreComing": false
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "synthetic": true,
+  "case_id": "zones_list_missing_primary_sync",
+  "operation": "zones_list",
+  "status": "error",
+  "error": {
+    "errorCode": "ZONE_MISSING",
+    "httpStatus": 200,
+    "retryable": false
+  },
+  "output": {
+    "success": false,
+    "ready": false
+  }
+}

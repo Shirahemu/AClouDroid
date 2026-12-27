@@ -1,0 +1,130 @@
+{
+  "schema_version": 1,
+  "synthetic": true,
+  "case_id": "library_page_minimal_still_ok",
+  "operation": "records_query_library",
+  "region": "Global",
+  "credential_scope": "Session(Global)",
+  "request": {
+    "method": "POST",
+    "url": "https://p99-ckdatabasews.icloud.com/database/1/com.apple.photos.cloud/production/private/records/query?clientBuildNumber=2422Hotfix23&clientMasteringNumber=2422Hotfix23&clientId=00000000-0000-4000-8000-000000000001&dsid=0000000001&remapEnums=true&getCurrentSyncToken=true",
+    "headers": {
+      "Origin": "https://www.icloud.com",
+      "Referer": "https://www.icloud.com/",
+      "Content-Type": "application/json",
+      "Accept": "*/*",
+      "Cookie": "X-APPLE-WEBAUTH-HSA-TRUST=FAKE_TRUST_NOT_REAL; X-APPLE-WEBAUTH-PCS-CloudKit=FAKE_PCS_NOT_REAL; X-APPLE-WEBAUTH-TOKEN=FAKE_TOKEN_NOT_REAL"
+    },
+    "body": {
+      "query": {
+        "recordType": "CPLAssetAndMasterByAssetDateWithoutHiddenOrDeleted"
+      },
+      "zoneID": {
+        "zoneName": "PrimarySync"
+      },
+      "resultsLimit": 50,
+      "desiredKeys": [
+        "recordName",
+        "recordType",
+        "masterRef",
+        "assetDate",
+        "isFavorite",
+        "itemType",
+        "filenameEnc",
+        "resOriginalRes",
+        "resJPEGThumbRes",
+        "resJPEGMedRes",
+        "resOriginalWidth",
+        "resOriginalHeight"
+      ]
+    }
+  },
+  "response": {
+    "http_status": 200,
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "body": {
+      "records": [
+        {
+          "recordName": "SYNTH-ASSET-0001",
+          "recordType": "CPLAsset",
+          "recordChangeTag": "tag-001",
+          "fields": {
+            "masterRef": {
+              "value": {
+                "recordName": "SYNTH-MASTER-0001"
+              },
+              "type": "REFERENCE"
+            },
+            "assetDate": {
+              "value": 1700000000000,
+              "type": "TIMESTAMP"
+            },
+            "addedDate": {
+              "value": 1700000001000,
+              "type": "TIMESTAMP"
+            },
+            "isFavorite": {
+              "value": 1,
+              "type": "INT64"
+            },
+            "isHidden": {
+              "value": 0,
+              "type": "INT64"
+            },
+            "duration": {
+              "value": 0,
+              "type": "INT64"
+            }
+          }
+        },
+        {
+          "recordName": "SYNTH-MASTER-0001",
+          "recordType": "CPLMaster",
+          "fields": {
+            "itemType": {
+              "value": "public.heic",
+              "type": "STRING"
+            },
+            "filenameEnc": {
+              "value": "SU1HXzAwMDEuSEVJQw==",
+              "type": "ENCRYPTED_BYTES"
+            },
+            "resJPEGThumbRes": {
+              "value": {
+                "downloadURL": "https://cvws.icloud-content.com/SYNTH/thumb-0001.jpg?sig=FAKE_SIG_1",
+                "size": 1024
+              },
+              "type": "ASSETID"
+            },
+            "resJPEGMedRes": {
+              "value": {
+                "downloadURL": "https://cvws.icloud-content.com/SYNTH/med-0001.jpg?sig=FAKE_SIG_2",
+                "size": 5120
+              },
+              "type": "ASSETID"
+            },
+            "resOriginalRes": {
+              "value": {
+                "downloadURL": "https://cvws.icloud-content.com/SYNTH/orig-0001.heic?sig=FAKE_SIG_3",
+                "size": 20480
+              },
+              "type": "ASSETID"
+            },
+            "resOriginalWidth": {
+              "value": 4032,
+              "type": "INT64"
+            },
+            "resOriginalHeight": {
+              "value": 3024,
+              "type": "INT64"
+            }
+          }
+        }
+      ],
+      "continuationMarker": "SYNTH-CURSOR-PAGE-2",
+      "syncToken": "SYNTH-SYNC-TOKEN-002"
+    }
+  }
+}

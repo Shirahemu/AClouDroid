@@ -1,0 +1,65 @@
+{
+  "schema_version": 1,
+  "synthetic": true,
+  "case_id": "collections_changes_people_memories_ok",
+  "operation": "records_changes_collections",
+  "status": "ok",
+  "output": {
+    "success": true,
+    "syncToken": "SYNTH-COLL-TOKEN-1",
+    "moreComing": false,
+    "persons": [
+      {
+        "id": "SYNTH-PERSON-1",
+        "displayName": "Pet Example",
+        "verifiedType": 1,
+        "detectionType": 2
+      },
+      {
+        "id": "SYNTH-PERSON-ALIAS",
+        "verifiedType": -2,
+        "mergeTargetId": "SYNTH-PERSON-1"
+      }
+    ],
+    "faceCrops": [
+      {
+        "id": "SYNTH-CROP-1",
+        "personId": "SYNTH-PERSON-1",
+        "cropType": 12,
+        "thumbUrl": "https://cvws.icloud-content.com/SYNTH/face.jpg?sig=FAKE"
+      }
+    ],
+    "memories": [
+      {
+        "id": "SYNTH-MEM-1",
+        "title": "Spring",
+        "subtitle": "2026",
+        "createDate": 1741543203000,
+        "keyAssetId": "SYNTH-KEY-ASSET-0001",
+        "storyTitleCategory": "delightful",
+        "storyColorCategory": "motivational",
+        "assets": [
+          {
+            "assetId": "SYNTH-MEM-ASSET-0001",
+            "masterId": "SYNTH-MEM-MASTER-0001",
+            "position": 0,
+            "isRepresentative": true,
+            "isCurated": true,
+            "isKeyAsset": true
+          }
+        ]
+      }
+    ],
+    "assetFaceLinks": [
+      {
+        "assetId": "SYNTH-ASSET-FACE-1",
+        "personIds": [
+          "00000000-0000-4000-8000-0000000000AA"
+        ]
+      }
+    ],
+    "deletedMemoryIds": [
+      "SYNTH-MEM-DEL"
+    ]
+  }
+}

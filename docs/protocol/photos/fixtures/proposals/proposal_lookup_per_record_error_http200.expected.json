@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "synthetic": true,
+  "case_id": "proposal_lookup_per_record_error_http200",
+  "operation": "records_lookup_urls",
+  "status": "ok",
+  "output": {
+    "success": true,
+    "urls": {
+      "SYNTH-MASTER-OK": {
+        "thumbUrl": "https://cvws.icloud-content.com/SYNTH/ok.jpg?sig=FAKE"
+      }
+    },
+    "recordErrors": [
+      {
+        "recordName": "SYNTH-MASTER-GONE",
+        "serverErrorCode": "NOT_FOUND"
+      }
+    ]
+  }
+}

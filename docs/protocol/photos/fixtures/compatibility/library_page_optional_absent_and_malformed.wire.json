@@ -1,0 +1,82 @@
+{
+  "schema_version": 1,
+  "synthetic": true,
+  "case_id": "library_page_optional_absent_and_malformed",
+  "operation": "records_query_library",
+  "region": "Global",
+  "credential_scope": "Session(Global)",
+  "request": {
+    "method": "POST",
+    "url": "https://p99-ckdatabasews.icloud.com/database/1/com.apple.photos.cloud/production/private/records/query?clientBuildNumber=2422Hotfix23&clientMasteringNumber=2422Hotfix23&clientId=00000000-0000-4000-8000-000000000001&dsid=0000000001&remapEnums=true&getCurrentSyncToken=true",
+    "headers": {
+      "Origin": "https://www.icloud.com",
+      "Referer": "https://www.icloud.com/",
+      "Content-Type": "application/json",
+      "Accept": "*/*",
+      "Cookie": "X-APPLE-WEBAUTH-HSA-TRUST=FAKE_TRUST_NOT_REAL; X-APPLE-WEBAUTH-PCS-CloudKit=FAKE_PCS_NOT_REAL; X-APPLE-WEBAUTH-TOKEN=FAKE_TOKEN_NOT_REAL"
+    },
+    "body": {
+      "query": {
+        "recordType": "CPLAssetAndMasterByAssetDateWithoutHiddenOrDeleted"
+      },
+      "zoneID": {
+        "zoneName": "PrimarySync"
+      },
+      "resultsLimit": 50
+    }
+  },
+  "response": {
+    "http_status": 200,
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "body": {
+      "records": [
+        {
+          "recordName": "SYNTH-OPT-A1",
+          "recordType": "CPLAsset",
+          "fields": {
+            "masterRef": {
+              "value": "SYNTH-OPT-M1",
+              "type": "STRING"
+            },
+            "unknownFutureField": {
+              "value": {
+                "nested": [
+                  1,
+                  2,
+                  3
+                ]
+              },
+              "type": "UNKNOWN_TYPE"
+            }
+          }
+        },
+        {
+          "recordName": "SYNTH-OPT-M1",
+          "recordType": "CPLMaster",
+          "fields": {
+            "filenameEnc": {
+              "value": "!!!raw-not-base64.jpg",
+              "type": "ENCRYPTED_BYTES"
+            },
+            "resJPEGMedWidth": {
+              "value": 1536.0,
+              "type": "DOUBLE"
+            },
+            "resJPEGMedHeight": {
+              "value": 2048.0,
+              "type": "DOUBLE"
+            },
+            "resJPEGMedRes": {
+              "value": {
+                "downloadURL": "https://cvws.icloud-content.com/SYNTH/med.jpg?sig=FAKE",
+                "size": 9999
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,100 @@
+{
+  "schema_version": 1,
+  "synthetic": true,
+  "case_id": "album_assets_triplets_ok",
+  "operation": "records_query_album_assets",
+  "region": "Global",
+  "credential_scope": "Session(Global)",
+  "request": {
+    "method": "POST",
+    "url": "https://p99-ckdatabasews.icloud.com/database/1/com.apple.photos.cloud/production/private/records/query?clientBuildNumber=2422Hotfix23&clientMasteringNumber=2422Hotfix23&clientId=00000000-0000-4000-8000-000000000001&dsid=0000000001&remapEnums=true&getCurrentSyncToken=true",
+    "headers": {
+      "Origin": "https://www.icloud.com",
+      "Referer": "https://www.icloud.com/",
+      "Content-Type": "application/json",
+      "Accept": "*/*",
+      "Cookie": "X-APPLE-WEBAUTH-HSA-TRUST=FAKE_TRUST_NOT_REAL; X-APPLE-WEBAUTH-PCS-CloudKit=FAKE_PCS_NOT_REAL; X-APPLE-WEBAUTH-TOKEN=FAKE_TOKEN_NOT_REAL"
+    },
+    "body": {
+      "query": {
+        "recordType": "CPLContainerRelationLiveByAssetDate",
+        "filterBy": [
+          {
+            "fieldName": "parentId",
+            "comparator": "EQUALS",
+            "fieldValue": {
+              "type": "STRING",
+              "value": "SYNTH-ALBUM-1"
+            }
+          }
+        ]
+      },
+      "zoneID": {
+        "zoneName": "PrimarySync"
+      },
+      "resultsLimit": 50
+    }
+  },
+  "response": {
+    "http_status": 200,
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "body": {
+      "continuationMarker": "SYNTH-ALBUM-NEXT",
+      "records": [
+        {
+          "recordName": "SYNTH-ASSET-1-IN-SYNTH-ALBUM-1",
+          "recordType": "CPLContainerRelation",
+          "recordChangeTag": "rel-tag-1",
+          "fields": {
+            "containerId": {
+              "value": "SYNTH-ALBUM-1"
+            },
+            "itemId": {
+              "value": "SYNTH-ASSET-1"
+            },
+            "position": {
+              "value": 1024
+            },
+            "isKeyAsset": {
+              "value": 1
+            }
+          }
+        },
+        {
+          "recordName": "SYNTH-ASSET-1",
+          "recordType": "CPLAsset",
+          "recordChangeTag": "asset-tag-1",
+          "fields": {
+            "masterRef": {
+              "value": {
+                "recordName": "SYNTH-MASTER-1"
+              }
+            },
+            "assetDate": {
+              "value": 1700000000000
+            },
+            "isFavorite": {
+              "value": 1
+            }
+          }
+        },
+        {
+          "recordName": "SYNTH-MASTER-1",
+          "recordType": "CPLMaster",
+          "fields": {
+            "filenameEnc": {
+              "value": "QUxCVU1fMDAwMS5KUEc="
+            },
+            "resJPEGThumbRes": {
+              "value": {
+                "downloadURL": "https://cvws.icloud-content.com/SYNTH/alb-t.jpg?sig=FAKE"
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

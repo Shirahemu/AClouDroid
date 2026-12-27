@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "synthetic": true,
+  "case_id": "proposal_cdn_stale_url_410_refresh",
+  "operation": "cdn_media_download",
+  "status": "error",
+  "error": {
+    "errorCode": "UNKNOWN",
+    "httpStatus": 410,
+    "retryable": false,
+    "refreshSignedUrl": true,
+    "rebuildSession": false
+  },
+  "output": {
+    "success": false
+  }
+}

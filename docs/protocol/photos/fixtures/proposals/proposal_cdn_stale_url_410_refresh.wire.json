@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "synthetic": true,
+  "case_id": "proposal_cdn_stale_url_410_refresh",
+  "operation": "cdn_media_download",
+  "region": "Global",
+  "credential_scope": "CookieFree",
+  "request": {
+    "method": "GET",
+    "url": "https://cvws.icloud-content.com/SYNTH/expired-thumb.jpg?sig=FAKE_EXPIRED_SIG",
+    "headers": {
+      "Accept": "*/*"
+    }
+  },
+  "response": {
+    "http_status": 410,
+    "headers": {
+      "Content-Type": "text/plain"
+    },
+    "raw_body": "Gone"
+  }
+}

@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "synthetic": true,
+  "case_id": "library_page_minimal_still_ok",
+  "operation": "records_query_library",
+  "status": "ok",
+  "output": {
+    "success": true,
+    "hasMore": true,
+    "continuationMarker": "SYNTH-CURSOR-PAGE-2",
+    "syncToken": "SYNTH-SYNC-TOKEN-002",
+    "deletedIds": [],
+    "photos": [
+      {
+        "id": "SYNTH-ASSET-0001",
+        "masterId": "SYNTH-MASTER-0001",
+        "filename": "IMG_0001.HEIC",
+        "assetDate": 1700000000000,
+        "addedDate": 1700000001000,
+        "isFavorite": true,
+        "isHidden": false,
+        "duration": 0,
+        "mediaType": "IMAGE",
+        "itemType": "public.heic",
+        "width": 4032,
+        "height": 3024,
+        "size": 20480,
+        "thumbUrl": "https://cvws.icloud-content.com/SYNTH/thumb-0001.jpg?sig=FAKE_SIG_1",
+        "medUrl": "https://cvws.icloud-content.com/SYNTH/med-0001.jpg?sig=FAKE_SIG_2",
+        "originalUrl": "https://cvws.icloud-content.com/SYNTH/orig-0001.heic?sig=FAKE_SIG_3",
+        "recordChangeTag": "tag-001"
+      }
+    ]
+  }
+}

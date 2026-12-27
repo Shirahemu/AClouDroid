@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "synthetic": true,
+  "case_id": "session_validate_minimal_ok",
+  "operation": "session_validate",
+  "status": "ok",
+  "output": {
+    "success": true,
+    "dsid": "0000000001",
+    "ckDatabaseUrl": "https://p99-ckdatabasews.icloud.com:443",
+    "isChina": false
+  }
+}

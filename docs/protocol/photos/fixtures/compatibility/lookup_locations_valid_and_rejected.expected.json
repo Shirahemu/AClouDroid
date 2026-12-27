@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "synthetic": true,
+  "case_id": "lookup_locations_valid_and_rejected",
+  "operation": "records_lookup_locations",
+  "status": "ok",
+  "output": {
+    "success": true,
+    "items": {
+      "SYNTH-LOC-VALID": {
+        "latitude": 37.7749,
+        "longitude": -122.4194
+      }
+    }
+  }
+}

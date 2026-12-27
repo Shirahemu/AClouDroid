@@ -1,0 +1,298 @@
+{
+  "schema_version": 1,
+  "corpus_synthetic": true,
+  "live_compatibility_verified": false,
+  "notes": "Synthetic CloudKit Photos read-only protocol fixture corpus derived strictly from public Go/Kotlin/Rust code and tests. Live Apple endpoint compatibility is unverified.",
+  "cases": [
+    {
+      "case_id": "session_validate_minimal_ok",
+      "operation": "session_validate",
+      "expected_status": "ok",
+      "request_response_file": "fixtures/compatibility/session_validate_minimal_ok.wire.json",
+      "expected_output_file": "fixtures/compatibility/session_validate_minimal_ok.expected.json",
+      "evidence_source": "go-core/account.go:handleValidateResponse; go-core/session_test.go:TestNewSessionCookieParsing",
+      "evidence_type": "compatibility_verified",
+      "notes": "Minimal Global /setup/ws/1/validate response yielding DSID and ckdatabasews URL."
+    },
+    {
+      "case_id": "zones_list_primary_sync_ok",
+      "operation": "zones_list",
+      "expected_status": "ok",
+      "request_response_file": "fixtures/compatibility/zones_list_primary_sync_ok.wire.json",
+      "expected_output_file": "fixtures/compatibility/zones_list_primary_sync_ok.expected.json",
+      "evidence_source": "go-core/photos.go:CheckPrimaryZone; go-core/photos_test.go:TestCheckPrimaryZone",
+      "evidence_type": "compatibility_verified",
+      "notes": "zones/list containing PrimarySync and initial syncToken."
+    },
+    {
+      "case_id": "zones_list_missing_primary_sync",
+      "operation": "zones_list",
+      "expected_status": "error",
+      "request_response_file": "fixtures/compatibility/zones_list_missing_primary_sync.wire.json",
+      "expected_output_file": "fixtures/compatibility/zones_list_missing_primary_sync.expected.json",
+      "evidence_source": "go-core/photos.go:CheckPrimaryZone",
+      "evidence_type": "compatibility_verified",
+      "notes": "HTTP 200 zones/list with no PrimarySync entry maps to ZONE_MISSING."
+    },
+    {
+      "case_id": "library_page_minimal_still_ok",
+      "operation": "records_query_library",
+      "expected_status": "ok",
+      "request_response_file": "fixtures/compatibility/library_page_minimal_still_ok.wire.json",
+      "expected_output_file": "fixtures/compatibility/library_page_minimal_still_ok.expected.json",
+      "evidence_source": "go-core/photos.go:FetchPhotoPage,parseRecords; go-core/photos_test.go:TestFetchPhotoPageAndParse",
+      "evidence_type": "compatibility_verified",
+      "notes": "Minimal paginated still HEIC photo paired with its CPLMaster and continuationMarker."
+    },
+    {
+      "case_id": "library_page_paginated_terminal_empty",
+      "operation": "records_query_library",
+      "expected_status": "ok",
+      "request_response_file": "fixtures/compatibility/library_page_paginated_terminal_empty.wire.json",
+      "expected_output_file": "fixtures/compatibility/library_page_paginated_terminal_empty.expected.json",
+      "evidence_source": "go-core/photos.go:FetchPhotoPage",
+      "evidence_type": "compatibility_verified",
+      "notes": "Empty terminal page with absent continuationMarker sets hasMore=false."
+    },
+    {
+      "case_id": "library_page_media_types_video_and_live",
+      "operation": "records_query_library",
+      "expected_status": "ok",
+      "request_response_file": "fixtures/compatibility/library_page_media_types_video_and_live.wire.json",
+      "expected_output_file": "fixtures/compatibility/library_page_media_types_video_and_live.expected.json",
+      "evidence_source": "go-core/photos.go:parseRecordsWithOptions; go-core/photos_mediatype_test.go:TestMediaTypeMovieWithComplResIsVideo,TestMediaTypeLivePhotoStill,TestMediaTypeVideoByDurationOnly,TestMediaTypeQuickTimeMovie",
+      "evidence_type": "compatibility_verified",
+      "notes": "Verifies mediaType precedence: video UTI/duration wins over resOriginalVidComplRes; still+vidCompl is LIVE_PHOTO."
+    },
+    {
+      "case_id": "library_page_unpaired_and_duplicate_master",
+      "operation": "records_query_library",
+      "expected_status": "ok",
+      "request_response_file": "fixtures/compatibility/library_page_unpaired_and_duplicate_master.wire.json",
+      "expected_output_file": "fixtures/compatibility/library_page_unpaired_and_duplicate_master.expected.json",
+      "evidence_source": "go-core/photos.go:parseRecordsWithOptions; go-core/photos_test.go:TestOrphanMastersNotAdded; docs/PITFALLS.md#19",
+      "evidence_type": "compatibility_verified",
+      "notes": "Orphan CPLMaster is dropped; unpaired CPLAsset is kept with empty mediaType; two CPLAssets sharing one masterId both survive."
+    },
+    {
+      "case_id": "library_page_deleted_and_hidden",
+      "operation": "records_query_library",
+      "expected_status": "ok",
+      "request_response_file": "fixtures/compatibility/library_page_deleted_and_hidden.wire.json",
+      "expected_output_file": "fixtures/compatibility/library_page_deleted_and_hidden.expected.json",
+      "evidence_source": "go-core/photos.go:parseRecordsWithOptions; go-core/photos_test.go:TestFetchPhotoPageReportsDeletedIds",
+      "evidence_type": "compatibility_verified",
+      "notes": "isHidden=1 preserved on returned PhotoItem; isDeleted=1 omitted from photos and both asset+master IDs emitted in deletedIds."
+    },
+    {
+      "case_id": "library_page_optional_absent_and_malformed",
+      "operation": "records_query_library",
+      "expected_status": "ok",
+      "request_response_file": "fixtures/compatibility/library_page_optional_absent_and_malformed.wire.json",
+      "expected_output_file": "fixtures/compatibility/library_page_optional_absent_and_malformed.expected.json",
+      "evidence_source": "go-core/photos.go:CKField,decodeFilename,parseRecordsWithOptions",
+      "evidence_type": "compatibility_verified",
+      "notes": "Missing assetDate falls back to 0 (never now); missing resOriginalWidth falls back to resJPEGMedWidth; bad base64 filenameEnc falls back to raw string; unknown fields ignored."
+    },
+    {
+      "case_id": "changes_tombstone_and_soft_delete",
+      "operation": "records_changes_photos",
+      "expected_status": "ok",
+      "request_response_file": "fixtures/compatibility/changes_tombstone_and_soft_delete.wire.json",
+      "expected_output_file": "fixtures/compatibility/changes_tombstone_and_soft_delete.expected.json",
+      "evidence_source": "go-core/photos.go:FetchChanges; go-core/photos_test.go:TestFetchChanges",
+      "evidence_type": "compatibility_verified",
+      "notes": "/records/changes with tombstone (deleted=true), soft-deleted asset (isDeleted=1), and updated syncToken."
+    },
+    {
+      "case_id": "lookup_refresh_urls_ok",
+      "operation": "records_lookup_urls",
+      "expected_status": "ok",
+      "request_response_file": "fixtures/compatibility/lookup_refresh_urls_ok.wire.json",
+      "expected_output_file": "fixtures/compatibility/lookup_refresh_urls_ok.expected.json",
+      "evidence_source": "go-core/photos.go:RefreshAssetUrls; go-core/photos_test.go:TestRefreshAssetUrls,TestLivePhotoParsesVideoComplSize",
+      "evidence_type": "compatibility_verified",
+      "notes": "Batch /records/lookup re-minting signed CDN URLs and videoComplSize for a master."
+    },
+    {
+      "case_id": "lookup_metadata_exif_and_missing",
+      "operation": "records_lookup_metadata",
+      "expected_status": "ok",
+      "request_response_file": "fixtures/compatibility/lookup_metadata_exif_and_missing.wire.json",
+      "expected_output_file": "fixtures/compatibility/lookup_metadata_exif_and_missing.expected.json",
+      "evidence_source": "go-core/metadata.go:FetchPhotoMetadata,decodeMediaMetaData,parseGPS; go-core/metadata_test.go:TestDecodeMediaMetaData_FullRecord,TestDecodeMediaMetaData_GpsHemisphereSigns,TestDecodeMediaMetaData_CorruptInputs",
+      "evidence_type": "compatibility_verified",
+      "notes": "Decodes synthetic bplist00 CGImageProperties with S/E GPS hemisphere sign handling; corrupt/missing plist yields hasMetadata=false."
+    },
+    {
+      "case_id": "lookup_locations_valid_and_rejected",
+      "operation": "records_lookup_locations",
+      "expected_status": "ok",
+      "request_response_file": "fixtures/compatibility/lookup_locations_valid_and_rejected.wire.json",
+      "expected_output_file": "fixtures/compatibility/lookup_locations_valid_and_rejected.expected.json",
+      "evidence_source": "go-core/location_enc.go:FetchPhotoLocations,parseLocationEnc; go-core/location_enc_test.go:TestParseLocationEnc,TestParseLocationLookupRecords",
+      "evidence_type": "compatibility_verified",
+      "notes": "Valid synthetic bplist00 CLLocation decoded; (0,0) redacted and out-of-range coordinates rejected."
+    },
+    {
+      "case_id": "recently_deleted_page_ok",
+      "operation": "records_query_recently_deleted",
+      "expected_status": "ok",
+      "request_response_file": "fixtures/compatibility/recently_deleted_page_ok.wire.json",
+      "expected_output_file": "fixtures/compatibility/recently_deleted_page_ok.expected.json",
+      "evidence_source": "go-core/photos_trash.go:FetchRecentlyDeletedPhotos; go-core/photos_trash_test.go:TestFetchRecentlyDeletedPhotos_ParsesDateExpungedAndFiltersExpunged",
+      "evidence_type": "compatibility_verified",
+      "notes": "Recently Deleted query preserves soft-deleted assets with dateExpunged and moves isExpunged=1 to deletedIds."
+    },
+    {
+      "case_id": "albums_list_filters_roots_and_dedups",
+      "operation": "records_query_albums",
+      "expected_status": "ok",
+      "request_response_file": "fixtures/compatibility/albums_list_filters_roots_and_dedups.wire.json",
+      "expected_output_file": "fixtures/compatibility/albums_list_filters_roots_and_dedups.expected.json",
+      "evidence_source": "go-core/photos_collections.go:FetchPhotoAlbums,parseAlbumRecord; go-core/photos_collections_test.go:TestFetchPhotoAlbums_FiltersSystemRootsAndDecodesFolders",
+      "evidence_type": "compatibility_verified",
+      "notes": "Filters system virtual root folders, deduplicates repeated album IDs, decodes albumNameEnc, sorts by (position, name)."
+    },
+    {
+      "case_id": "album_assets_triplets_ok",
+      "operation": "records_query_album_assets",
+      "expected_status": "ok",
+      "request_response_file": "fixtures/compatibility/album_assets_triplets_ok.wire.json",
+      "expected_output_file": "fixtures/compatibility/album_assets_triplets_ok.expected.json",
+      "evidence_source": "go-core/photos_collections.go:FetchAlbumAssets,parseRelationRecord; go-core/photos_collections_test.go:TestFetchAlbumAssets_ParsesTripletsAndRelations",
+      "evidence_type": "compatibility_verified",
+      "notes": "CPLContainerRelationLiveByAssetDate returns CPLContainerRelation + CPLAsset + CPLMaster triplets."
+    },
+    {
+      "case_id": "smart_album_hidden_and_favorite_ok",
+      "operation": "records_query_smart_album",
+      "expected_status": "ok",
+      "request_response_file": "fixtures/compatibility/smart_album_hidden_and_favorite_ok.wire.json",
+      "expected_output_file": "fixtures/compatibility/smart_album_hidden_and_favorite_ok.expected.json",
+      "evidence_source": "go-core/photos_collections.go:FetchSmartAlbumPage; go-core/photos_collections_test.go:TestFetchSmartAlbumPage_ValidationAndRouting",
+      "evidence_type": "compatibility_verified",
+      "notes": "Smart album query with smartAlbum=FAVORITE filter returns matching PhotoPageResult."
+    },
+    {
+      "case_id": "collections_changes_people_memories_ok",
+      "operation": "records_changes_collections",
+      "expected_status": "ok",
+      "request_response_file": "fixtures/compatibility/collections_changes_people_memories_ok.wire.json",
+      "expected_output_file": "fixtures/compatibility/collections_changes_people_memories_ok.expected.json",
+      "evidence_source": "go-core/photos_people_memories.go:FetchCollectionsChangesPage; go-core/photos_collections_test.go:TestFetchCollectionsChangesPage_DecodesPeopleFacesAndMemories",
+      "evidence_type": "compatibility_verified",
+      "notes": "Decodes CPLPerson (verified + merged alias + bplist detectionTypeEnc), CPLFaceCrop, CPLMemory (assetList protobuf + graphData NSKeyedArchiver), CPLAsset.faces protobuf, and tombstone."
+    },
+    {
+      "case_id": "counts_hyperion_batch_ok",
+      "operation": "records_query_counts",
+      "expected_status": "ok",
+      "request_response_file": "fixtures/compatibility/counts_hyperion_batch_ok.wire.json",
+      "expected_output_file": "fixtures/compatibility/counts_hyperion_batch_ok.expected.json",
+      "evidence_source": "app/.../ICloudLibraryMetaFetcher.kt:parseHyperionCountMapResponse,mapHyperionCountsToSmartKeys; app/.../ICloudLibraryMetaFetcherTest.kt",
+      "evidence_type": "compatibility_verified",
+      "notes": "HyperionIndexCountLookup batch response parsing total and smart album counts."
+    },
+    {
+      "case_id": "error_auth_expired_401",
+      "operation": "records_query_library",
+      "expected_status": "error",
+      "request_response_file": "fixtures/compatibility/error_auth_expired_401.wire.json",
+      "expected_output_file": "fixtures/compatibility/error_auth_expired_401.expected.json",
+      "evidence_source": "go-core/errors.go:ClassifyHTTPStatus; rust-core/crates/icloud-types/src/lib.rs:classify_http_status",
+      "evidence_type": "compatibility_verified",
+      "notes": "HTTP 401 from CloudKit API maps to AUTH_EXPIRED."
+    },
+    {
+      "case_id": "error_auth_expired_421",
+      "operation": "records_query_library",
+      "expected_status": "error",
+      "request_response_file": "fixtures/compatibility/error_auth_expired_421.wire.json",
+      "expected_output_file": "fixtures/compatibility/error_auth_expired_421.expected.json",
+      "evidence_source": "go-core/errors.go:ClassifyHTTPStatus; rust-core/crates/icloud-types/src/lib.rs:classify_http_status",
+      "evidence_type": "compatibility_verified",
+      "notes": "HTTP 421 Misdirected Request maps to AUTH_EXPIRED."
+    },
+    {
+      "case_id": "error_rate_limited_429",
+      "operation": "records_query_library",
+      "expected_status": "error",
+      "request_response_file": "fixtures/compatibility/error_rate_limited_429.wire.json",
+      "expected_output_file": "fixtures/compatibility/error_rate_limited_429.expected.json",
+      "evidence_source": "go-core/errors.go:ClassifyHTTPStatus; rust-core/crates/icloud-types/src/lib.rs:classify_http_status; docs/AGENTS.md#7.1",
+      "evidence_type": "compatibility_verified",
+      "notes": "HTTP 429 maps to RATE_LIMITED; caller must back off and retry, never rebuild session."
+    },
+    {
+      "case_id": "error_malformed_json_parse",
+      "operation": "records_query_library",
+      "expected_status": "error",
+      "request_response_file": "fixtures/compatibility/error_malformed_json_parse.wire.json",
+      "expected_output_file": "fixtures/compatibility/error_malformed_json_parse.expected.json",
+      "evidence_source": "go-core/photos.go:FetchPhotoPage",
+      "evidence_type": "compatibility_verified",
+      "notes": "HTTP 200 with truncated/non-JSON body maps to PARSE."
+    },
+    {
+      "case_id": "proposal_lookup_per_record_error_http200",
+      "operation": "records_lookup_urls",
+      "expected_status": "ok",
+      "request_response_file": "fixtures/proposals/proposal_lookup_per_record_error_http200.wire.json",
+      "expected_output_file": "fixtures/proposals/proposal_lookup_per_record_error_http200.expected.json",
+      "evidence_source": "go-core/photos_collections.go:ckModifyOperations (modify analog); PROPOSAL for go-core/photos.go:RefreshAssetUrls",
+      "evidence_type": "proposal",
+      "notes": "PROPOSAL: HTTP 200 /records/lookup with per-record serverErrorCode=NOT_FOUND should report recordErrors separately instead of emitting empty URLs."
+    },
+    {
+      "case_id": "proposal_invalid_cursor_bad_request",
+      "operation": "records_query_library",
+      "expected_status": "error",
+      "request_response_file": "fixtures/proposals/proposal_invalid_cursor_bad_request.wire.json",
+      "expected_output_file": "fixtures/proposals/proposal_invalid_cursor_bad_request.expected.json",
+      "evidence_source": "docs/PITFALLS.md#14; docs/AGENTS.md#4.7; PROPOSAL for cursor/token invalidation",
+      "evidence_type": "proposal",
+      "notes": "PROPOSAL / PRIOR OBSERVATION: HTTP 400 BAD_REQUEST on invalid/expired continuationMarker or resultsLimit<=1; exact live CloudKit reason strings unverified."
+    },
+    {
+      "case_id": "proposal_cdn_stale_url_410_refresh",
+      "operation": "cdn_media_download",
+      "expected_status": "error",
+      "request_response_file": "fixtures/proposals/proposal_cdn_stale_url_410_refresh.wire.json",
+      "expected_output_file": "fixtures/proposals/proposal_cdn_stale_url_410_refresh.expected.json",
+      "evidence_source": "app/.../ICloudPhotoCoil.kt:ImageLoadFailure; docs/PITFALLS.md#3,#9.10; go-core/errors_test.go:TestClassifyHTTPStatus",
+      "evidence_type": "prior_observation",
+      "notes": "Signed CDN GET (CookieFree, no Cookie/Origin/Referer) returning 410 Gone signals stale signed URL -> trigger /records/lookup refresh, NOT session rebuild."
+    },
+    {
+      "case_id": "proposal_policy_cross_region_rejected",
+      "operation": "records_query_library",
+      "expected_status": "policy_violation",
+      "request_response_file": "fixtures/proposals/proposal_policy_cross_region_rejected.wire.json",
+      "expected_output_file": "fixtures/proposals/proposal_policy_cross_region_rejected.expected.json",
+      "evidence_source": "rust-core/crates/icloud-policy/src/lib.rs:validate; docs/RUST_SUITE.md",
+      "evidence_type": "proposal",
+      "notes": "Rust icloud-policy rejects Session(Global) request targeting MainlandChina host (.icloud.com.cn) before network I/O."
+    },
+    {
+      "case_id": "proposal_policy_untrusted_host_rejected",
+      "operation": "cdn_media_download",
+      "expected_status": "policy_violation",
+      "request_response_file": "fixtures/proposals/proposal_policy_untrusted_host_rejected.wire.json",
+      "expected_output_file": "fixtures/proposals/proposal_policy_untrusted_host_rejected.expected.json",
+      "evidence_source": "rust-core/crates/icloud-policy/src/lib.rs:validate; go-core/security_hardening_test.go:TestFetchDriveIconRejectsSpoofedAndCleartextURLs",
+      "evidence_type": "proposal",
+      "notes": "Rust icloud-policy rejects untrusted destination host before network I/O."
+    },
+    {
+      "case_id": "proposal_pagination_cursor_loop_detected",
+      "operation": "records_query_recently_deleted",
+      "expected_status": "error",
+      "request_response_file": "fixtures/proposals/proposal_pagination_cursor_loop_detected.wire.json",
+      "expected_output_file": "fixtures/proposals/proposal_pagination_cursor_loop_detected.expected.json",
+      "evidence_source": "go-core/photos.go:FetchRecentlyDeleted (unbounded loop gap); go-core/photos_collections.go:FetchPhotoAlbums (partial check); PROPOSAL for Rust bounded pager",
+      "evidence_type": "proposal",
+      "notes": "PROPOSAL: Bounded Rust pager detects repeated continuationMarker cursor and aborts with structured error instead of looping infinitely."
+    }
+  ]
+}
