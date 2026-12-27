@@ -2,7 +2,8 @@
 
 > **Status & Provenance Notice**
 > - **Synthetic evidence only:** Every fixture in `docs/protocol/photos/fixtures/` is synthetic, using unmistakably fake IDs, DSIDs, tokens, and signed-query strings.
-> - **Live compatibility unverified:** This contract is extracted from the public Go (`go-core/`), Kotlin (`app/`), Rust (`rust-core/crates/icloud-types`, `rust-core/crates/icloud-policy`), and repository documentation (`docs/RUST_SUITE.md`, `docs/PRIVACY.md`, `docs/REFERENCE.md`, `docs/AGENTS.md`, `docs/PITFALLS.md`). Passing fixtures does **not** prove current live Apple server behavior.
+> - **Live compatibility unverified:** This contract is extracted from the public Go (`go-core/`), Kotlin (`app/`), Rust (`rust-core/crates/icloud-types`, `rust-core/crates/icloud-policy`), and repository documentation (`docs/RUST_SUITE.md`, `docs/PRIVACY.md`, `docs/REFERENCE.md`, `docs/AGENTS.md`, `docs/PITFALLS.md`). Passing fixture validation does **not** prove current live Apple server behavior.
+> - **Validator & evidence boundary:** `validate_fixtures.py` checks **schemas, strict types, path containment, `CookieFree` header hygiene, and offline URL/region/path policy**; it does **not** run Go or Rust parsers against the fixtures. Evidence labeled `compatibility_verified` is **source-level** (traced to named Go/Kotlin/Rust functions and unit tests), not proof that a real Go parser/test run executed these exact synthetic JSON files unless explicitly demonstrated.
 > - **Architecture & Privacy Authority:** `docs/RUST_SUITE.md` and `docs/PRIVACY.md` are authoritative for Rust. Legacy Go/Kotlin behaviors (such as process-global `currentSession`, silent region failover, or test-host bypasses) are documented as legacy evidence, **not** carried forward into Rust.
 
 ## Evidence Classification Legend
@@ -11,7 +12,7 @@ Throughout this contract and `manifest.json`, every claim is tagged with one of 
 
 | Tag | Meaning |
 | --- | --- |
-| **Verified (Code/Tests)** | Directly proven by executable Go/Kotlin/Rust source code and unit tests in this checkout. |
+| **Verified (Source-Level Code/Tests)** | Source-level evidence directly traced to executable Go/Kotlin/Rust source code and unit tests in this checkout (not an execution of the Go parser on the synthetic JSON files themselves). |
 | **Prior Observation (Docs)** | Documented in `docs/REFERENCE.md`, `docs/AGENTS.md`, or `docs/PITFALLS.md` from earlier device/probe runs, but not independently re-verified against live Apple endpoints here. |
 | **Proposal (Rust Target)** | Recommended safety limit, stricter parsing rule, or architectural change for the future Rust Photos crate that differs from or extends Go behavior. |
 

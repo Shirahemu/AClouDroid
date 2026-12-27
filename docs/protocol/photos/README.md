@@ -1,6 +1,8 @@
 # Photos Read-Only Protocol Contract & Synthetic Fixtures
 
-> **Synthetic corpus notice:** All fixtures in this directory are **synthetic** and constructed solely from the public Go/Kotlin source code, unit tests, and repository documentation in this checkout. **Live Apple iCloud compatibility is unverified.** A passing fixture validation proves internal schema and contract consistency, not that Apple's undocumented web endpoints still behave identically today.
+> **Synthetic corpus & validation scope notice:** All fixtures in this directory are **synthetic** and constructed solely from the public Go/Kotlin/Rust source code, unit tests, and repository documentation in this checkout. **Live Apple iCloud compatibility is unverified.**
+> - `validate_fixtures.py` tests **fixture schemas, UTF-8/JSON validity, strict field types, relative path containment, `CookieFree` header hygiene, and offline URL/region/path policy** — it does **not** execute Go or Rust parsers on the fixtures.
+> - `evidence_type: "compatibility_verified"` indicates **source-level evidence** traced to existing Go/Kotlin/Rust parser logic and unit tests; exact normalized output equivalence is not demonstrated by an automated Go parser run over these synthetic JSON files unless explicitly executed and reported.
 
 This directory provides executable evidence assets for a future read-only Rust `icloud-photos` crate in `rust-suite` without copying Go's process-global `currentSession` model or performing any live Apple/account network requests.
 
