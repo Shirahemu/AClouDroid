@@ -24,3 +24,8 @@ local.properties
 /app/libs/icloudcore.aar
 /app/libs/icloudcore-sources.jar
 /app/build/
+
+# Rust build output and local signing/credential material
+/rust-core/target/
+/.local-test-signing/
+/.kotlin/
