@@ -734,7 +734,7 @@ impl<C: AuthHttpClient> WebAuthFlow<C> {
         let body_bytes = serde_json::to_vec(&payload).map_err(|_| AuthError::InvalidChallenge)?;
 
         let creds = SessionCredentials::new().with_region_origin(true);
-        let req = Request::post(validated_url)
+        let req = Request::post(validated_url.clone())
             .header(SafeHeaderName::UserAgent, DEFAULT_USER_AGENT)?
             .header(SafeHeaderName::Accept, "*/*")?
             .credentials(creds)
@@ -758,7 +758,7 @@ impl<C: AuthHttpClient> WebAuthFlow<C> {
         }
 
         let mut cookies = CookieSet::new();
-        cookies.apply_set_cookies(&resp.set_cookies)?;
+        cookies.apply_set_cookies_for_origin(&resp.set_cookies, &validated_url)?;
         if let Some(trust_tok) = pending.trust_token.as_ref()
             && !cookies.has_hsa_trust()
         {

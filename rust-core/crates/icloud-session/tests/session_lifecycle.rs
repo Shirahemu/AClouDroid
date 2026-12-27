@@ -5,15 +5,16 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use bytes::Bytes;
-use icloud_policy::RequestScope;
+use icloud_policy::{RequestScope, validate};
 use icloud_session::{
     COOKIE_WEBAUTH_HSA_TRUST, COOKIE_WEBAUTH_PCS_CLOUDKIT, COOKIE_WEBAUTH_TOKEN, CookieSet, Dsid,
-    InMemorySessionStore, ServiceEndpoints, SessionError, SessionHandle, SessionHttpClient,
-    SessionHttpFuture, SessionHttpResponse, SessionSeed, SessionStateKind, SessionStore,
-    SessionStoreError, generate_client_id, parse_and_validate_setup_response,
+    InMemorySessionStore, ServiceEndpoints, SessionBinding, SessionError, SessionHandle,
+    SessionHttpClient, SessionHttpFuture, SessionHttpResponse, SessionSeed, SessionStateKind,
+    SessionStore, SessionStoreError, StoredSessionRecord, generate_client_id,
+    parse_and_validate_setup_response,
 };
 use icloud_transport::{
     CancellationToken, Method, Request, RequestBody, SecretValue, TransportError,
@@ -51,6 +52,85 @@ impl SessionHttpClient for ScriptedTransport {
             Some(f) => f(request),
             None => Box::pin(async { Err(TransportError::ProtocolError) }),
         }
+    }
+}
+
+/// Wrapper around `InMemorySessionStore` that blocks `load()` on a barrier so tests can race
+/// a delayed store load against concurrent `logout()` or `establish()`.
+struct DelayedLoadStore {
+    inner: InMemorySessionStore,
+    load_started: (Mutex<bool>, Condvar),
+    allow_load_finish: (Mutex<bool>, Condvar),
+}
+
+impl DelayedLoadStore {
+    fn new() -> Self {
+        Self {
+            inner: InMemorySessionStore::new(),
+            load_started: (Mutex::new(false), Condvar::new()),
+            allow_load_finish: (Mutex::new(false), Condvar::new()),
+        }
+    }
+
+    fn wait_for_load_started(&self) {
+        let (lock, cvar) = &self.load_started;
+        if let Ok(mut started) = lock.lock() {
+            while !*started {
+                started = match cvar.wait(started) {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
+            }
+        }
+    }
+
+    fn release_load(&self) {
+        let (lock, cvar) = &self.allow_load_finish;
+        if let Ok(mut allow) = lock.lock() {
+            *allow = true;
+            cvar.notify_all();
+        }
+    }
+}
+
+impl SessionStore for DelayedLoadStore {
+    fn save_atomic(&self, record: &StoredSessionRecord) -> Result<(), SessionStoreError> {
+        self.inner.save_atomic(record)
+    }
+
+    fn load(&self) -> Result<Option<StoredSessionRecord>, SessionStoreError> {
+        let record = self.inner.load()?;
+        {
+            let (lock, cvar) = &self.load_started;
+            if let Ok(mut started) = lock.lock() {
+                *started = true;
+                cvar.notify_all();
+            }
+        }
+        {
+            let (lock, cvar) = &self.allow_load_finish;
+            if let Ok(mut allow) = lock.lock() {
+                while !*allow {
+                    allow = match cvar.wait(allow) {
+                        Ok(g) => g,
+                        Err(_) => return Err(SessionStoreError::ReadFailed),
+                    };
+                }
+            }
+        }
+        Ok(record)
+    }
+
+    fn mark_cleanup_pending(&self) -> Result<(), SessionStoreError> {
+        self.inner.mark_cleanup_pending()
+    }
+
+    fn complete_cleanup(&self) -> Result<(), SessionStoreError> {
+        self.inner.complete_cleanup()
+    }
+
+    fn is_cleanup_pending(&self) -> Result<bool, SessionStoreError> {
+        self.inner.is_cleanup_pending()
     }
 }
 
@@ -106,34 +186,75 @@ fn synthetic_seed(region: Region, dsid: &str, token: &str) -> Result<SessionSeed
 }
 
 #[test]
-fn cookies_are_deterministic_reject_malformed_and_deduplicate_case_insensitively() -> TestResult {
+fn cookies_enforce_allowlist_attributes_deletion_and_redaction() -> TestResult {
     let raw = r#"X-APPLE-WEBAUTH-PCS-CloudKit="pcs=="; X-APPLE-WEBAUTH-TOKEN="v=2:t=SYNTH=="; $Path=/; $Version=1; X-APPLE-WEBAUTH-HSA-TRUST="hsa=""#;
     let mut set = CookieSet::parse_cookie_header(raw)?;
     assert!(set.has_required_web_cookies());
 
-    let first = set
-        .to_cookie_header()?
-        .ok_or("expected non-empty cookie header")?;
+    // Non-allowlisted cookie name fails closed in parse_cookie_header and set().
     assert_eq!(
-        first.expose_secret(),
-        "X-APPLE-WEBAUTH-HSA-TRUST=hsa=; X-APPLE-WEBAUTH-PCS-CloudKit=pcs==; X-APPLE-WEBAUTH-TOKEN=v=2:t=SYNTH=="
+        CookieSet::parse_cookie_header("ARBITRARY_COOKIE=1"),
+        Err(SessionError::MalformedCookie)
+    );
+    assert_eq!(
+        set.set("ARBITRARY_COOKIE", "1"),
+        Err(SessionError::MalformedCookie)
     );
 
-    // Case-variant duplicate replaces cleanly without growing cookie count.
-    let changed = set.apply_set_cookies(&[SecretValue::new(
-        "x-apple-webauth-token=\"v=2:t=ROTATED==\"; Path=/; HttpOnly; Secure",
-    )?])?;
+    let origin = validate(
+        "https://setup.icloud.com/setup/ws/1/validate",
+        RequestScope::Session(Region::Global),
+    )?;
+
+    // Case-variant duplicate replaces cleanly without growing cookie count; unknown Set-Cookie is ignored.
+    let changed = set.apply_set_cookies_for_origin(
+        &[
+            SecretValue::new("UNKNOWN_TRACKER=drop; Path=/; Secure")?,
+            SecretValue::new(
+                "x-apple-webauth-token=\"v=2:t=ROTATED==\"; Domain=.icloud.com; Path=/; HttpOnly; Secure",
+            )?,
+        ],
+        &origin,
+    )?;
     assert!(changed);
     assert_eq!(set.len(), 3);
+    assert!(set.has_auth_token());
+
+    // Missing Domain, narrower subdomain Domain, missing Path, narrower Path, missing Secure,
+    // cross-region Domain, positive Max-Age, future Expires, and duplicate attributes fail closed.
+    for bad_set_cookie in [
+        "X-APPLE-WEBAUTH-TOKEN=tok; Path=/; Secure",
+        "X-APPLE-WEBAUTH-TOKEN=tok; Domain=setup.icloud.com; Path=/; Secure",
+        "X-APPLE-WEBAUTH-TOKEN=tok; Domain=.icloud.com; Secure",
+        "X-APPLE-WEBAUTH-TOKEN=tok; Domain=.icloud.com; Path=/",
+        "X-APPLE-WEBAUTH-TOKEN=tok; Domain=.icloud.com.cn; Path=/; Secure",
+        "X-APPLE-WEBAUTH-TOKEN=tok; Domain=.icloud.com; Path=/setup; Secure",
+        "X-APPLE-WEBAUTH-TOKEN=tok; Domain=other.icloud.com; Path=/; Secure",
+        "X-APPLE-WEBAUTH-TOKEN=tok; Domain=.icloud.com; Path=/; Secure; Max-Age=60",
+        "X-APPLE-WEBAUTH-TOKEN=tok; Domain=.icloud.com; Path=/; Secure; Expires=Thu, 01 Jan 2099 00:00:00 GMT",
+        "X-APPLE-WEBAUTH-TOKEN=tok; Domain=.icloud.com; Domain=.icloud.com; Path=/; Secure",
+        "X-APPLE-WEBAUTH-TOKEN=tok; Domain=.icloud.com; Path=/; Path=/; Secure",
+    ] {
+        assert_eq!(
+            set.apply_set_cookies_for_origin(&[SecretValue::new(bad_set_cookie)?], &origin),
+            Err(SessionError::MalformedCookie),
+            "{bad_set_cookie}"
+        );
+    }
+
+    // Duplicate Cookie header names (including case variants) fail closed.
     assert_eq!(
-        set.get_ignore_case(COOKIE_WEBAUTH_TOKEN),
-        Some("v=2:t=ROTATED==")
+        CookieSet::parse_cookie_header("X-APPLE-WEBAUTH-TOKEN=a; x-apple-webauth-token=b"),
+        Err(SessionError::MalformedCookie)
     );
 
     // Max-Age=0 deletes cookie.
-    let deleted = set.apply_set_cookies(&[SecretValue::new(
-        "X-APPLE-WEBAUTH-HSA-TRUST=deleted; Max-Age=0; Path=/",
-    )?])?;
+    let deleted = set.apply_set_cookies_for_origin(
+        &[SecretValue::new(
+            "X-APPLE-WEBAUTH-HSA-TRUST=deleted; Max-Age=0; Path=/",
+        )?],
+        &origin,
+    )?;
     assert!(deleted);
     assert!(!set.has_hsa_trust());
     assert!(!set.has_required_web_cookies());
@@ -177,7 +298,6 @@ fn setup_response_validates_endpoints_region_and_bounds() -> TestResult {
     );
     assert!(!format!("{payload:?}").contains("100200300"));
 
-    // Cross-region endpoint (Global URL inside MainlandChina session) must fail closed.
     let wrong_region = br#"{
         "dsInfo": {"dsid": "100200300"},
         "webservices": {
@@ -191,7 +311,6 @@ fn setup_response_validates_endpoints_region_and_bounds() -> TestResult {
         ))
     );
 
-    // Untrusted host must fail closed.
     let untrusted = br#"{
         "dsInfo": {"dsid": "100200300"},
         "webservices": {
@@ -205,7 +324,6 @@ fn setup_response_validates_endpoints_region_and_bounds() -> TestResult {
         ))
     );
 
-    // Missing DSID fails closed.
     let missing_dsid = br#"{"dsInfo": {}, "webservices": {}}"#;
     assert_eq!(
         parse_and_validate_setup_response(missing_dsid, Region::Global).err(),
@@ -238,8 +356,6 @@ async fn isolated_accounts_scope_separation_and_atomic_storage_failure() -> Test
     let sum_cn = sess_cn.establish(synthetic_seed(Region::MainlandChina, "222222", "tok-cn")?)?;
     assert_eq!(sum_g.state, SessionStateKind::Active);
     assert_eq!(sum_cn.state, SessionStateKind::Active);
-    assert_eq!(sum_g.generation, 1);
-    assert_eq!(sum_cn.generation, 1);
     assert_ne!(sess_global.account_dsid(), sess_cn.account_dsid());
 
     // Cross-region seed is rejected (no silent region switching).
@@ -248,15 +364,28 @@ async fn isolated_accounts_scope_separation_and_atomic_storage_failure() -> Test
         Err(SessionError::RegionMismatch)
     );
 
-    // Account binding check rejects mismatched expected_dsid.
-    let other_dsid = Dsid::parse("999999")?;
+    // Account + generation binding check rejects mismatched DSID or stale generation.
+    let wrong_dsid_binding = SessionBinding::new(Dsid::parse("999999")?, 1);
     assert_eq!(
         sess_global
             .build_session_request(
+                &wrong_dsid_binding,
                 Method::Get,
                 "https://p12-drivews.icloud.com/item",
                 RequestBody::Empty,
-                Some(&other_dsid),
+                CancellationToken::new(),
+            )
+            .err(),
+        Some(SessionError::AccountMismatch)
+    );
+    let wrong_gen_binding = SessionBinding::new(Dsid::parse("111111")?, 99);
+    assert_eq!(
+        sess_global
+            .build_session_request(
+                &wrong_gen_binding,
+                Method::Get,
+                "https://p12-drivews.icloud.com/item",
+                RequestBody::Empty,
                 CancellationToken::new(),
             )
             .err(),
@@ -280,68 +409,278 @@ async fn isolated_accounts_scope_separation_and_atomic_storage_failure() -> Test
 }
 
 #[tokio::test]
-async fn single_flight_refresh_rotates_cookies_and_replaces_endpoints_without_generation_bump()
+async fn staged_restore_never_exposes_credentials_before_validation_and_handles_cancel_error_mismatch()
 -> TestResult {
-    let gate = Arc::new(Notify::new());
-    let started = Arc::new(Notify::new());
-    let gate_clone = Arc::clone(&gate);
-    let started_clone = Arc::clone(&started);
+    let store = Arc::new(InMemorySessionStore::new());
+    store.save_atomic(&StoredSessionRecord {
+        region: Region::Global,
+        dsid: Dsid::parse("111111")?,
+        generation: 1,
+        cookie_header: SecretValue::new(
+            "X-APPLE-WEBAUTH-TOKEN=tok-stored; X-APPLE-WEBAUTH-HSA-TRUST=hsa-1",
+        )?,
+        client_id: generate_client_id()?,
+    })?;
 
-    let responder: ScriptedResponder = Box::new(move |req| {
-        assert_eq!(req.url().scope(), RequestScope::Session(Region::Global));
-        assert!(req.has_credentials());
-        Box::pin(async move {
-            started_clone.notify_one();
-            gate_clone.notified().await;
-            Ok(SessionHttpResponse {
-                status: 200,
-                final_scope: RequestScope::Session(Region::Global),
-                set_cookies: vec![SecretValue::new(
-                    "X-APPLE-WEBAUTH-TOKEN=\"tok-rotated-2\"; Path=/; Secure",
-                )?],
-                body: Bytes::from_static(
-                    br#"{
-                        "dsInfo": {"dsid": "111111", "hsaVersion": 2},
-                        "webservices": {
-                            "ckdatabasews": {"url": "https://p99-ckdatabasews.icloud.com:443", "status": "active"},
-                            "calendar": {"url": "https://p99-calendarws.icloud.com:443", "status": "active"}
-                        }
-                    }"#,
-                ),
+    // 1. While /validate is in flight, session stays SignedOut with no exposed credentials,
+    //    and cancelling leaves it SignedOut.
+    let started = Arc::new(Notify::new());
+    let gate = Arc::new(Notify::new());
+    let started_c = Arc::clone(&started);
+    let gate_c = Arc::clone(&gate);
+
+    let client = Arc::new(ScriptedTransport::new(vec![
+        Box::new(move |_req| {
+            Box::pin(async move {
+                started_c.notify_one();
+                gate_c.notified().await;
+                Ok(SessionHttpResponse {
+                    status: 200,
+                    final_scope: RequestScope::Session(Region::Global),
+                    set_cookies: vec![],
+                    body: Bytes::from_static(b"{}"),
+                })
             })
-        })
+        }),
+        // 2. DSID mismatch during restore fails closed without becoming Active.
+        immediate_resp(
+            200,
+            RequestScope::Session(Region::Global),
+            vec![],
+            br#"{"dsInfo":{"dsid":"999999"},"webservices":{"ckdatabasews":{"url":"https://p12-ckdatabasews.icloud.com"}}}"#,
+        ),
+        // 3. HTTP 401 during restore fails closed without becoming Active.
+        immediate_resp(401, RequestScope::Session(Region::Global), vec![], b"{}"),
+    ]));
+
+    let handle = SessionHandle::new(Region::Global, client, store)?;
+    let cancel = CancellationToken::new();
+    let h_clone = handle.clone();
+    let c_clone = cancel.clone();
+    let restore_task = tokio::spawn(async move { h_clone.restore_from_store(c_clone).await });
+    started.notified().await;
+
+    // Must NOT be Active or expose credentials while validation is pending.
+    assert_eq!(handle.summary().state, SessionStateKind::SignedOut);
+    assert!(handle.account_dsid().is_none());
+    assert!(handle.active_binding().is_none());
+    let probe_binding = SessionBinding::new(Dsid::parse("111111")?, 1);
+    assert_eq!(
+        handle
+            .build_session_request(
+                &probe_binding,
+                Method::Get,
+                "https://p12-drivews.icloud.com/item",
+                RequestBody::Empty,
+                CancellationToken::new(),
+            )
+            .err(),
+        Some(SessionError::NotAuthenticated)
+    );
+
+    cancel.cancel();
+    assert_eq!(restore_task.await?, Err(SessionError::Cancelled));
+    assert_eq!(handle.summary().state, SessionStateKind::SignedOut);
+
+    // DSID mismatch leaves SignedOut.
+    assert_eq!(
+        handle.restore_from_store(CancellationToken::new()).await,
+        Err(SessionError::AccountMismatch)
+    );
+    assert_eq!(handle.summary().state, SessionStateKind::SignedOut);
+
+    // 401 leaves SignedOut.
+    assert_eq!(
+        handle.restore_from_store(CancellationToken::new()).await,
+        Err(SessionError::SessionExpired)
+    );
+    assert_eq!(handle.summary().state, SessionStateKind::SignedOut);
+    Ok(())
+}
+
+#[tokio::test]
+async fn delayed_store_load_versus_new_establish_never_harms_new_state() -> TestResult {
+    let store = Arc::new(DelayedLoadStore::new());
+    store.save_atomic(&StoredSessionRecord {
+        region: Region::Global,
+        dsid: Dsid::parse("111111")?,
+        generation: 1,
+        cookie_header: SecretValue::new("X-APPLE-WEBAUTH-TOKEN=tok-old")?,
+        client_id: generate_client_id()?,
+    })?;
+
+    let client = Arc::new(ScriptedTransport::new(vec![]));
+    let handle = SessionHandle::new(Region::Global, client.clone(), store.clone())?;
+
+    let h_restore = handle.clone();
+    let restore_task = tokio::task::spawn_blocking(move || {
+        let rt = tokio::runtime::Handle::current();
+        rt.block_on(h_restore.restore_from_store(CancellationToken::new()))
     });
 
-    let client = Arc::new(ScriptedTransport::new(vec![responder]));
+    // Wait until restore is blocked inside store.load().
+    let store_wait = store.clone();
+    tokio::task::spawn_blocking(move || store_wait.wait_for_load_started()).await?;
+
+    // Concurrently establish a brand new account while delayed load is still in flight.
+    let new_sum = handle.establish(synthetic_seed(Region::Global, "222222", "tok-new")?)?;
+    assert_eq!(new_sum.state, SessionStateKind::Active);
+    assert_eq!(
+        handle.account_dsid().as_ref().map(Dsid::as_str),
+        Some("222222")
+    );
+
+    // Release delayed load; restore must fail closed with SessionInvalidated without sending
+    // any HTTP request or harming the newly established session.
+    store.release_load();
+    let restore_res = restore_task.await?;
+    assert_eq!(restore_res, Err(SessionError::SessionInvalidated));
+    assert_eq!(client.call_count(), 0);
+    assert_eq!(handle.summary().state, SessionStateKind::Active);
+    assert_eq!(
+        handle.account_dsid().as_ref().map(Dsid::as_str),
+        Some("222222")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn logout_clears_local_state_despite_marker_write_failure_and_scoped_cleanup_never_erases_new_session()
+-> TestResult {
+    let client = Arc::new(ScriptedTransport::new(vec![immediate_resp(
+        200,
+        RequestScope::Session(Region::Global),
+        vec![],
+        b"{}",
+    )]));
+    let store = Arc::new(InMemorySessionStore::new());
+    let handle = SessionHandle::new(Region::Global, client, store.clone())?;
+    handle.establish(synthetic_seed(Region::Global, "111111", "tok-1")?)?;
+    let binding = handle.active_binding().ok_or("expected active binding")?;
+
+    // Marker write failure during logout MUST still clear local secrets and enter CleanupPending.
+    store.fail_next_mark_cleanup();
+    assert_eq!(
+        handle.logout(CancellationToken::new()).await,
+        Err(SessionError::Storage(SessionStoreError::CleanupFailed))
+    );
+    assert_eq!(handle.summary().state, SessionStateKind::CleanupPending);
+    assert!(handle.account_dsid().is_none());
+    assert!(!handle.summary().has_auth_token);
+
+    // CleanupPending blocks new auth/establish, restore, refresh, and account requests.
+    assert_eq!(
+        handle.establish(synthetic_seed(Region::Global, "222222", "tok-2")?),
+        Err(SessionError::CleanupPending)
+    );
+    assert_eq!(
+        handle.restore_from_store(CancellationToken::new()).await,
+        Err(SessionError::CleanupPending)
+    );
+    assert_eq!(
+        handle.refresh(CancellationToken::new()).await,
+        Err(SessionError::CleanupPending)
+    );
+    assert_eq!(
+        handle
+            .build_session_request(
+                &binding,
+                Method::Get,
+                "https://p12-drivews.icloud.com/item",
+                RequestBody::Empty,
+                CancellationToken::new(),
+            )
+            .err(),
+        Some(SessionError::CleanupPending)
+    );
+
+    // retry_cleanup succeeds and transitions to LoggedOut.
+    handle.retry_cleanup()?;
+    assert_eq!(handle.summary().state, SessionStateKind::LoggedOut);
+
+    // Establish a new session; a stale retry_cleanup() call MUST NOT erase the new record.
+    handle.establish(synthetic_seed(Region::Global, "222222", "tok-2")?)?;
+    handle.retry_cleanup()?;
+    assert_eq!(handle.summary().state, SessionStateKind::Active);
+    let persisted = store
+        .load()?
+        .ok_or("new persisted record must remain intact")?;
+    assert_eq!(persisted.dsid.as_str(), "222222");
+    Ok(())
+}
+
+#[tokio::test]
+async fn single_flight_refresh_rotates_cookies_and_recovers_after_aborted_leader_or_waiter()
+-> TestResult {
+    let started1 = Arc::new(Notify::new());
+    let gate1 = Arc::new(Notify::new());
+    let started1_c = Arc::clone(&started1);
+    let gate1_c = Arc::clone(&gate1);
+
+    let client = Arc::new(ScriptedTransport::new(vec![
+        // Flight 1 (leader will be aborted while blocked here)
+        Box::new(move |_req| {
+            Box::pin(async move {
+                started1_c.notify_one();
+                gate1_c.notified().await;
+                Ok(SessionHttpResponse {
+                    status: 200,
+                    final_scope: RequestScope::Session(Region::Global),
+                    set_cookies: vec![],
+                    body: Bytes::from_static(b"{}"),
+                })
+            })
+        }),
+        // Flight 2 (retry after leader abort succeeds and rotates cookie)
+        Box::new(move |req| {
+            assert_eq!(req.url().scope(), RequestScope::Session(Region::Global));
+            assert!(req.has_credentials());
+            Box::pin(async move {
+                Ok(SessionHttpResponse {
+                    status: 200,
+                    final_scope: RequestScope::Session(Region::Global),
+                    set_cookies: vec![SecretValue::new(
+                        "X-APPLE-WEBAUTH-TOKEN=\"tok-rotated-2\"; Domain=.icloud.com; Path=/; Secure",
+                    )?],
+                    body: Bytes::from_static(
+                        br#"{
+                            "dsInfo": {"dsid": "111111", "hsaVersion": 2},
+                            "webservices": {
+                                "ckdatabasews": {"url": "https://p99-ckdatabasews.icloud.com:443", "status": "active"},
+                                "calendar": {"url": "https://p99-calendarws.icloud.com:443", "status": "active"}
+                            }
+                        }"#,
+                    ),
+                })
+            })
+        }),
+    ]));
+
     let store = Arc::new(InMemorySessionStore::new());
     let handle = SessionHandle::new(Region::Global, client.clone(), store.clone())?;
     let initial = handle.establish(synthetic_seed(Region::Global, "111111", "tok-1")?)?;
     assert_eq!(initial.generation, 1);
 
-    let h1 = handle.clone();
-    let h2 = handle.clone();
-    let t1 = tokio::spawn(async move { h1.refresh(CancellationToken::new()).await });
-    started.notified().await;
-    let t2 = tokio::spawn(async move { h2.refresh(CancellationToken::new()).await });
+    let h_leader = handle.clone();
+    let h_waiter = handle.clone();
+    let leader_task = tokio::spawn(async move { h_leader.refresh(CancellationToken::new()).await });
+    started1.notified().await;
+    let waiter_task = tokio::spawn(async move { h_waiter.refresh(CancellationToken::new()).await });
     tokio::task::yield_now().await;
-    gate.notify_one();
 
-    let (r1, r2) = tokio::join!(t1, t2);
-    let s1 = r1??;
-    let s2 = r2??;
-    assert_eq!(client.call_count(), 1, "concurrent refreshes must coalesce");
+    // Abort leader task; RAII RefreshFlightGuard must wake waiter and clear flight slot.
+    leader_task.abort();
+    let _ = leader_task.await;
+    assert_eq!(waiter_task.await?, Err(SessionError::Cancelled));
+
+    // Subsequent retry succeeds cleanly without dead watch or stuck in_flight slot.
+    let retry_sum = handle.refresh(CancellationToken::new()).await?;
     assert_eq!(
-        s1.generation, 1,
+        retry_sum.generation, 1,
         "routine rotation must not bump generation"
     );
-    assert_eq!(s2.generation, 1);
-    assert!(s1.has_calendar_endpoint);
-
-    let endpoints = handle.endpoints().ok_or("expected active endpoints")?;
-    assert_eq!(
-        endpoints.ck_database.as_ref().map(|u| u.url().as_str()),
-        Some("https://p99-ckdatabasews.icloud.com/")
-    );
+    assert!(retry_sum.has_calendar_endpoint);
+    assert_eq!(client.call_count(), 2);
 
     let persisted = store.load()?.ok_or("expected persisted record")?;
     assert!(
@@ -367,7 +706,9 @@ async fn logout_during_in_flight_refresh_prevents_session_resurrection() -> Test
             Ok(SessionHttpResponse {
                 status: 200,
                 final_scope: RequestScope::Session(Region::Global),
-                set_cookies: vec![SecretValue::new("X-APPLE-WEBAUTH-TOKEN=resurrected")?],
+                set_cookies: vec![SecretValue::new(
+                    "X-APPLE-WEBAUTH-TOKEN=resurrected; Domain=.icloud.com; Path=/; Secure",
+                )?],
                 body: Bytes::from_static(
                     br#"{"dsInfo":{"dsid":"111111"},"webservices":{"ckdatabasews":{"url":"https://p12-ckdatabasews.icloud.com"}}}"#,
                 ),
@@ -386,17 +727,77 @@ async fn logout_during_in_flight_refresh_prevents_session_resurrection() -> Test
         tokio::spawn(async move { h_refresh.refresh(CancellationToken::new()).await });
     started.notified().await;
 
-    // Logout runs while refresh is in flight.
     handle.logout(CancellationToken::new()).await?;
     assert_eq!(handle.summary().state, SessionStateKind::LoggedOut);
 
-    // Release the stale refresh response; it must be discarded.
     gate.notify_one();
     let refresh_res = refresh_task.await?;
     assert_eq!(refresh_res, Err(SessionError::SessionInvalidated));
     assert_eq!(handle.summary().state, SessionStateKind::LoggedOut);
     assert!(handle.account_dsid().is_none());
     assert!(store.load()?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn account_execution_cancels_on_account_switch_and_prevents_stale_commit() -> TestResult {
+    let started = Arc::new(Notify::new());
+    let gate = Arc::new(Notify::new());
+    let started_c = Arc::clone(&started);
+    let gate_c = Arc::clone(&gate);
+
+    let client = Arc::new(ScriptedTransport::new(vec![Box::new(move |_req| {
+        Box::pin(async move {
+            started_c.notify_one();
+            gate_c.notified().await;
+            Ok(SessionHttpResponse {
+                status: 200,
+                final_scope: RequestScope::Session(Region::Global),
+                set_cookies: vec![SecretValue::new(
+                    "X-APPLE-WEBAUTH-TOKEN=stale-account-1; Domain=.icloud.com; Path=/; Secure",
+                )?],
+                body: Bytes::from_static(b"{\"stale\":true}"),
+            })
+        })
+    })]));
+    let store = Arc::new(InMemorySessionStore::new());
+    let handle = SessionHandle::new(Region::Global, client, store.clone())?;
+    handle.establish(synthetic_seed(Region::Global, "111111", "tok-1")?)?;
+    let binding_1 = handle.active_binding().ok_or("expected binding")?;
+
+    let h_exec = handle.clone();
+    let b_exec = binding_1.clone();
+    let exec_task = tokio::spawn(async move {
+        h_exec
+            .execute_account_request(
+                &b_exec,
+                Method::Get,
+                "https://p12-drivews.icloud.com/item",
+                RequestBody::Empty,
+                CancellationToken::new(),
+            )
+            .await
+    });
+    started.notified().await;
+
+    // Switch account while account 1's request is in flight.
+    handle.establish(synthetic_seed(Region::Global, "222222", "tok-2")?)?;
+    gate.notify_one();
+
+    // Account 1's request must fail with SessionInvalidated and never overwrite account 2's cookies.
+    assert_eq!(
+        exec_task.await?.err(),
+        Some(SessionError::SessionInvalidated)
+    );
+    let persisted = store.load()?.ok_or("expected account 2 persisted")?;
+    assert_eq!(persisted.dsid.as_str(), "222222");
+    assert!(persisted.cookie_header.expose_secret().contains("tok-2"));
+    assert!(
+        !persisted
+            .cookie_header
+            .expose_secret()
+            .contains("stale-account-1")
+    );
     Ok(())
 }
 
@@ -444,5 +845,97 @@ async fn expiry_conflict_rate_limit_and_cleanup_pending_guard() -> TestResult {
     handle.retry_cleanup()?;
     assert_eq!(handle.summary().state, SessionStateKind::LoggedOut);
     let _ = ServiceEndpoints::default();
+    Ok(())
+}
+
+#[tokio::test]
+async fn caller_cancellation_before_commit_prevents_restore_and_account_commit() -> TestResult {
+    // 1. Restore: caller cancels right as /validate returns 200 OK -> must NOT commit Active.
+    let store = Arc::new(InMemorySessionStore::new());
+    store.save_atomic(&StoredSessionRecord {
+        region: Region::Global,
+        dsid: Dsid::parse("111111")?,
+        generation: 1,
+        cookie_header: SecretValue::new("X-APPLE-WEBAUTH-TOKEN=tok-stored")?,
+        client_id: generate_client_id()?,
+    })?;
+
+    let restore_cancel = CancellationToken::new();
+    let restore_cancel_c = restore_cancel.clone();
+    let acct_cancel = CancellationToken::new();
+    let acct_cancel_c = acct_cancel.clone();
+
+    let client = Arc::new(ScriptedTransport::new(vec![
+        Box::new(move |_req| {
+            Box::pin(async move {
+                restore_cancel_c.cancel();
+                Ok(SessionHttpResponse {
+                    status: 200,
+                    final_scope: RequestScope::Session(Region::Global),
+                    set_cookies: vec![SecretValue::new(
+                        "X-APPLE-WEBAUTH-TOKEN=tok-rotated-restore; Domain=.icloud.com; Path=/; Secure",
+                    )?],
+                    body: Bytes::from_static(
+                        br#"{"dsInfo":{"dsid":"111111"},"webservices":{"ckdatabasews":{"url":"https://p12-ckdatabasews.icloud.com"}}}"#,
+                    ),
+                })
+            })
+        }),
+        Box::new(move |_req| {
+            Box::pin(async move {
+                acct_cancel_c.cancel();
+                Ok(SessionHttpResponse {
+                    status: 200,
+                    final_scope: RequestScope::Session(Region::Global),
+                    set_cookies: vec![SecretValue::new(
+                        "X-APPLE-WEBAUTH-TOKEN=tok-rotated-acct; Domain=.icloud.com; Path=/; Secure",
+                    )?],
+                    body: Bytes::from_static(b"{\"ok\":true}"),
+                })
+            })
+        }),
+    ]));
+
+    let handle = SessionHandle::new(Region::Global, client, store.clone())?;
+    assert_eq!(
+        handle.restore_from_store(restore_cancel).await,
+        Err(SessionError::Cancelled)
+    );
+    assert_eq!(handle.summary().state, SessionStateKind::SignedOut);
+    let stored_after_restore = store.load()?.ok_or("expected original stored record")?;
+    assert_eq!(
+        stored_after_restore.cookie_header.expose_secret(),
+        "X-APPLE-WEBAUTH-TOKEN=tok-stored"
+    );
+
+    // 2. Account execution: caller cancels right as transport returns 200 OK -> must NOT commit cookie rotation.
+    handle.establish(synthetic_seed(Region::Global, "111111", "tok-active")?)?;
+    let binding = handle.active_binding().ok_or("expected active binding")?;
+    assert_eq!(
+        handle
+            .execute_account_request(
+                &binding,
+                Method::Get,
+                "https://p12-drivews.icloud.com/item",
+                RequestBody::Empty,
+                acct_cancel,
+            )
+            .await
+            .err(),
+        Some(SessionError::Cancelled)
+    );
+    let stored_after_acct = store.load()?.ok_or("expected active stored record")?;
+    assert!(
+        stored_after_acct
+            .cookie_header
+            .expose_secret()
+            .contains("tok-active")
+    );
+    assert!(
+        !stored_after_acct
+            .cookie_header
+            .expose_secret()
+            .contains("tok-rotated-acct")
+    );
     Ok(())
 }

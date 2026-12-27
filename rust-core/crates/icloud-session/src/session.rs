@@ -5,17 +5,30 @@
 //!   isolated sessions/accounts may coexist in the same process.
 //! - Region selection is explicit (`Region::Global` or `Region::MainlandChina`); this crate
 //!   never performs silent cross-region fallback.
-//! - Credential scope is strictly separated from endpoint discovery and cookie-free transfers.
-//! - Single-flight `/setup/ws/1/validate` refresh prevents retry storms and checks a monotonic
-//!   invalidation epoch before committing, preventing session resurrection after logout or
-//!   account replacement.
-//! - UI-safe [`SessionSummary`] never exposes cookies, DSIDs, or raw Apple URLs.
+//! - **Single lock order (`state` -> `store`):** All state-and-store mutations acquire
+//!   `SessionInner::state` before calling [`SessionStore`] methods, preventing check-then-act
+//!   races and lock-order inversion.
+//! - **Staged restore:** [`SessionHandle::restore_from_store`] never transitions to `Active`
+//!   or exposes restored credentials until `/setup/ws/1/validate` succeeds and the captured
+//!   lifecycle epoch still matches.
+//! - **Fail-closed logout & cleanup:** [`SessionHandle::logout`] clears/zeroizes local state,
+//!   cancels in-flight work, and enters `CleanupPending` even if persisting the cleanup marker
+//!   fails. [`SessionHandle::retry_cleanup`] is scoped to `CleanupPending` and the active
+//!   cleanup epoch so stale cleanup calls cannot erase newer sessions.
+//! - **Drop-safe single-flight refresh:** Each `/setup/ws/1/validate` flight has a unique
+//!   monotonic `flight_id` owned by an RAII [`RefreshFlightGuard`]; aborting/dropping a leader
+//!   future cleanly notifies waiters and clears only its own flight slot.
+//! - **Account + generation binding:** Account operations require a [`SessionBinding`]
+//!   (bound DSID + generation), cancel on logout/account switch, and discard stale responses
+//!   before local commit. Note that local cancellation stops waiting, aborts the local
+//!   transport stream, and prevents stale local state commits, but cannot un-send bytes
+//!   already transmitted onto the network or undo server-side side effects already processed.
 
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
-use icloud_policy::{RequestScope, validate};
+use icloud_policy::{RequestScope, ValidatedUrl, validate};
 use icloud_transport::{
     CancellationToken, Method, Request, RequestBody, SafeHeaderName, SecretValue,
     SessionCredentials,
@@ -23,7 +36,7 @@ use icloud_transport::{
 use icloud_types::Region;
 use tokio::sync::watch;
 
-use crate::client::SessionHttpClient;
+use crate::client::{SessionHttpClient, SessionHttpResponse};
 use crate::cookies::{COOKIE_WEBAUTH_HSA_TRUST, CookieSet};
 use crate::endpoints::{Dsid, ServiceEndpoints, parse_and_validate_setup_response};
 use crate::error::SessionError;
@@ -63,6 +76,38 @@ pub struct SessionSummary {
     pub has_photos_upload_endpoint: bool,
 }
 
+/// Bound account + session generation token required for authenticated account operations.
+///
+/// Redacts DSID in `Debug`.
+#[derive(Clone, Eq, PartialEq)]
+pub struct SessionBinding {
+    dsid: Dsid,
+    generation: u64,
+}
+
+impl SessionBinding {
+    pub fn new(dsid: Dsid, generation: u64) -> Self {
+        Self { dsid, generation }
+    }
+
+    pub fn dsid(&self) -> &Dsid {
+        &self.dsid
+    }
+
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
+impl fmt::Debug for SessionBinding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionBinding")
+            .field("dsid", &self.dsid)
+            .field("generation", &self.generation)
+            .finish()
+    }
+}
+
 /// Validated authenticated session seed produced by the web authentication flow.
 pub struct SessionSeed {
     pub region: Region,
@@ -84,6 +129,7 @@ impl fmt::Debug for SessionSeed {
 }
 
 struct InFlightRefresh {
+    flight_id: u64,
     epoch: u64,
     done_rx: watch::Receiver<Option<Result<SessionSummary, SessionError>>>,
     flight_cancel: CancellationToken,
@@ -93,8 +139,12 @@ struct SessionState {
     kind: SessionStateKind,
     region: Region,
     generation: u64,
-    /// Monotonic invalidation epoch bumped on establish, logout, and clear.
+    /// Monotonic invalidation epoch bumped on establish, restore commit, logout, and cleanup.
     epoch: u64,
+    /// Monotonic identifier assigned to each single-flight refresh.
+    next_flight_id: u64,
+    /// Lifecycle-wide cancellation token cancelled on logout or account/session replacement.
+    session_cancel: CancellationToken,
     dsid: Option<Dsid>,
     cookies: CookieSet,
     endpoints: ServiceEndpoints,
@@ -125,12 +175,66 @@ impl SessionState {
         self.cookies.clear();
         self.endpoints = ServiceEndpoints::default();
     }
+
+    fn cancel_active_operations(&mut self) {
+        self.session_cancel.cancel();
+        self.session_cancel = CancellationToken::new();
+        if let Some(in_flight) = self.in_flight.take() {
+            in_flight.flight_cancel.cancel();
+        }
+    }
 }
 
 struct SessionInner<C, S> {
     client: Arc<C>,
     store: Arc<S>,
     state: Mutex<SessionState>,
+}
+
+/// Drop-safe RAII guard owning a single-flight refresh slot identified by `flight_id`.
+///
+/// If the leader future is aborted or dropped before calling [`Self::complete`], `Drop`
+/// cancels the underlying transport token, clears `SessionState::in_flight` *only* when
+/// `flight_id` still matches (preventing a stale guard from clearing a newer flight), and
+/// wakes coalesced waiters with `Err(SessionError::Cancelled)`.
+struct RefreshFlightGuard<C, S> {
+    inner: Arc<SessionInner<C, S>>,
+    flight_id: u64,
+    flight_cancel: CancellationToken,
+    done_tx: Option<watch::Sender<Option<Result<SessionSummary, SessionError>>>>,
+}
+
+impl<C, S> RefreshFlightGuard<C, S> {
+    fn complete(mut self, result: Result<SessionSummary, SessionError>) {
+        if let Ok(mut guard) = self.inner.state.lock()
+            && guard
+                .in_flight
+                .as_ref()
+                .is_some_and(|f| f.flight_id == self.flight_id)
+        {
+            guard.in_flight = None;
+        }
+        if let Some(tx) = self.done_tx.take() {
+            let _ = tx.send(Some(result));
+        }
+    }
+}
+
+impl<C, S> Drop for RefreshFlightGuard<C, S> {
+    fn drop(&mut self) {
+        if let Some(tx) = self.done_tx.take() {
+            self.flight_cancel.cancel();
+            if let Ok(mut guard) = self.inner.state.lock()
+                && guard
+                    .in_flight
+                    .as_ref()
+                    .is_some_and(|f| f.flight_id == self.flight_id)
+            {
+                guard.in_flight = None;
+            }
+            let _ = tx.send(Some(Err(SessionError::Cancelled)));
+        }
+    }
 }
 
 /// Owned, concurrency-safe handle to a single Apple account session bound to one [`Region`].
@@ -181,8 +285,8 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
     /// Creates a new owned session handle bound to an explicit [`Region`].
     ///
     /// If the backing store reports a pending logout cleanup marker, the handle starts in
-    /// [`SessionStateKind::CleanupPending`] and blocks restoration or new sign-in until
-    /// [`Self::retry_cleanup`] succeeds.
+    /// [`SessionStateKind::CleanupPending`] and blocks restoration, requests, or new sign-in
+    /// until [`Self::retry_cleanup`] succeeds.
     pub fn new(region: Region, client: Arc<C>, store: Arc<S>) -> Result<Self, SessionError> {
         let cleanup_pending = store.is_cleanup_pending()?;
         let kind = if cleanup_pending {
@@ -200,6 +304,8 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
                     region,
                     generation: 0,
                     epoch: 0,
+                    next_flight_id: 0,
+                    session_cancel: CancellationToken::new(),
                     dsid: None,
                     cookies: CookieSet::new(),
                     endpoints: ServiceEndpoints::default(),
@@ -215,14 +321,22 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
         self.summary_snapshot()
     }
 
-    /// Returns a copy of the bound account DSID when active (redacted in `Debug`).
-    pub fn account_dsid(&self) -> Option<Dsid> {
+    /// Returns the active `(dsid, generation)` binding required for account operations.
+    pub fn active_binding(&self) -> Option<SessionBinding> {
         let guard = self.inner.state.lock().ok()?;
         if guard.kind == SessionStateKind::Active {
-            guard.dsid.clone()
+            guard
+                .dsid
+                .clone()
+                .map(|dsid| SessionBinding::new(dsid, guard.generation))
         } else {
             None
         }
+    }
+
+    /// Returns a copy of the bound account DSID when active (redacted in `Debug`).
+    pub fn account_dsid(&self) -> Option<Dsid> {
+        self.active_binding().map(|b| b.dsid)
     }
 
     /// Returns a snapshot of the validated regional service endpoints when active.
@@ -238,9 +352,9 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
     /// Establishes an active session from a validated [`SessionSeed`] (produced by
     /// `icloud-auth` after `/setup/ws/1/accountLogin`).
     ///
-    /// Persists atomically to [`SessionStore`] *before* committing in-memory active state so
-    /// a storage failure never leaves a partial valid session. Increments `generation` and
-    /// invalidates any prior in-flight refresh.
+    /// Acquires `state` lock before calling [`SessionStore`] (single lock order), persists
+    /// atomically *before* committing in-memory active state, cancels any prior session
+    /// operations, and bumps both `epoch` and `generation`.
     pub fn establish(&self, seed: SessionSeed) -> Result<SessionSummary, SessionError> {
         if !seed.cookies.has_auth_token() {
             return Err(SessionError::MissingRequiredCookies);
@@ -281,11 +395,8 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
         // Persist atomically before mutating active session state.
         self.inner.store.save_atomic(&record)?;
 
-        // Cancel any stale in-flight refresh from a prior account/session.
-        if let Some(in_flight) = guard.in_flight.take() {
-            in_flight.flight_cancel.cancel();
-        }
-
+        // Cancel any stale in-flight refresh or account operations from a prior session.
+        guard.cancel_active_operations();
         guard.epoch = guard.epoch.saturating_add(1);
         guard.generation = next_generation;
         guard.kind = SessionStateKind::Active;
@@ -297,11 +408,14 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
         Ok(guard.summary())
     }
 
-    /// Restores a previously stored session record and validates it against Apple's regional
-    /// `/setup/ws/1/validate` endpoint.
+    /// Restores a previously stored session record using staged validation.
     ///
-    /// Fails closed if a cleanup marker is pending, if the stored region mismatches, if
-    /// required cookies are absent, or if `/validate` rejects the session.
+    /// - Never transitions to `Active` or exposes restored credentials until
+    ///   `/setup/ws/1/validate` succeeds, endpoints/DSID validate, and the captured lifecycle
+    ///   epoch still matches.
+    /// - If `logout()` or `establish()` runs concurrently during a delayed store load or
+    ///   in-flight `/validate`, the staged restore is discarded with `SessionInvalidated`
+    ///   without exposing old credentials or harming the new state.
     pub async fn restore_from_store(
         &self,
         cancel: CancellationToken,
@@ -309,74 +423,179 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
         if cancel.is_cancelled() {
             return Err(SessionError::Cancelled);
         }
-        if self.inner.store.is_cleanup_pending()? {
-            if let Ok(mut guard) = self.inner.state.lock() {
-                guard.kind = SessionStateKind::CleanupPending;
-            }
-            return Err(SessionError::CleanupPending);
-        }
 
-        let Some(record) = self.inner.store.load()? else {
-            return Err(SessionError::NotAuthenticated);
-        };
-
-        let cookies = CookieSet::parse_cookie_header(record.cookie_header.expose_secret())?;
-        if !cookies.has_auth_token() {
-            return Err(SessionError::MissingRequiredCookies);
-        }
-        if !is_valid_client_id(&record.client_id) {
-            return Err(SessionError::InvalidValidationResponse);
-        }
-
-        {
+        let (restore_epoch, region, lifecycle_cancel) = {
             let mut guard = self
                 .inner
                 .state
                 .lock()
                 .map_err(|_| SessionError::Conflict)?;
-            if record.region != guard.region {
-                return Err(SessionError::RegionMismatch);
+            if guard.kind == SessionStateKind::CleanupPending
+                || self.inner.store.is_cleanup_pending()?
+            {
+                guard.kind = SessionStateKind::CleanupPending;
+                return Err(SessionError::CleanupPending);
             }
-            if let Some(in_flight) = guard.in_flight.take() {
-                in_flight.flight_cancel.cancel();
+            if guard.kind == SessionStateKind::Active {
+                return Err(SessionError::Conflict);
             }
-            guard.epoch = guard.epoch.saturating_add(1);
-            guard.generation = record.generation.max(guard.generation.saturating_add(1));
-            guard.kind = SessionStateKind::Active;
-            guard.dsid = Some(record.dsid);
-            guard.cookies = cookies;
-            guard.endpoints = ServiceEndpoints::default();
-            guard.client_id = record.client_id;
+            (guard.epoch, guard.region, guard.session_cancel.clone())
+        };
+
+        // Load outside the state lock so a slow store does not block logout/establish;
+        // epoch checks below discard any stale result.
+        let Some(record) = self.inner.store.load()? else {
+            return Err(SessionError::NotAuthenticated);
+        };
+
+        if cancel.is_cancelled() {
+            return Err(SessionError::Cancelled);
+        }
+        if record.region != region {
+            return Err(SessionError::RegionMismatch);
+        }
+        if !is_valid_client_id(&record.client_id) {
+            return Err(SessionError::InvalidValidationResponse);
         }
 
-        match self.refresh(cancel).await {
-            Ok(summary) => Ok(summary),
-            Err(err) => {
-                if let Ok(mut guard) = self.inner.state.lock()
-                    && guard.endpoints.ck_database.is_none()
-                    && guard.kind == SessionStateKind::Active
-                {
-                    guard.clear_secrets();
-                    guard.kind = SessionStateKind::Expired;
-                }
-                Err(err)
+        let mut staged_cookies =
+            CookieSet::parse_cookie_header(record.cookie_header.expose_secret())?;
+        if !staged_cookies.has_auth_token() {
+            return Err(SessionError::MissingRequiredCookies);
+        }
+        let Some(cookie_header) = staged_cookies.to_cookie_header()? else {
+            return Err(SessionError::MissingRequiredCookies);
+        };
+
+        // Fail fast if logout or establish raced with store.load().
+        {
+            let guard = self
+                .inner
+                .state
+                .lock()
+                .map_err(|_| SessionError::Conflict)?;
+            if guard.kind == SessionStateKind::CleanupPending {
+                return Err(SessionError::CleanupPending);
+            }
+            if guard.epoch != restore_epoch || guard.kind == SessionStateKind::Active {
+                return Err(SessionError::SessionInvalidated);
             }
         }
+
+        let validate_url = build_validate_url(region, &record.client_id)?;
+        let req_cancel = CancellationToken::new();
+        let request = Request::post(validate_url.clone())
+            .header(SafeHeaderName::UserAgent, DEFAULT_USER_AGENT)?
+            .header(SafeHeaderName::Accept, "*/*")?
+            .credentials(
+                SessionCredentials::new()
+                    .with_cookie(cookie_header)
+                    .with_region_origin(true),
+            )
+            .body(RequestBody::json(Bytes::from_static(b"{}")))
+            .cancellation(req_cancel.clone())
+            .build()?;
+
+        let response = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                req_cancel.cancel();
+                return Err(SessionError::Cancelled);
+            }
+            () = lifecycle_cancel.cancelled() => {
+                req_cancel.cancel();
+                return Err(SessionError::SessionInvalidated);
+            }
+            res = self.inner.client.send(request) => res?,
+        };
+
+        match response.status {
+            200 => {}
+            401 | 421 => return Err(SessionError::SessionExpired),
+            409 => return Err(SessionError::Conflict),
+            429 => return Err(SessionError::RateLimited),
+            status => return Err(SessionError::HttpStatus(status)),
+        }
+
+        if response.final_scope != RequestScope::Session(region) {
+            return Err(SessionError::RegionMismatch);
+        }
+
+        let payload = parse_and_validate_setup_response(&response.body, region)?;
+        if payload.dsid != record.dsid {
+            return Err(SessionError::AccountMismatch);
+        }
+
+        let mut cookies_changed =
+            staged_cookies.apply_set_cookies_for_origin(&response.set_cookies, &validate_url)?;
+        if let Some(first_trust) = payload.trust_tokens.first()
+            && staged_cookies.set(COOKIE_WEBAUTH_HSA_TRUST, first_trust.expose_secret())?
+        {
+            cookies_changed = true;
+        }
+        if !staged_cookies.has_auth_token() {
+            return Err(SessionError::MissingRequiredCookies);
+        }
+
+        // Single lock order (state -> store) with strict cancellation and epoch checks before commit.
+        let mut guard = self
+            .inner
+            .state
+            .lock()
+            .map_err(|_| SessionError::Conflict)?;
+
+        if cancel.is_cancelled() {
+            return Err(SessionError::Cancelled);
+        }
+        if guard.kind == SessionStateKind::CleanupPending
+            || self.inner.store.is_cleanup_pending()?
+        {
+            guard.kind = SessionStateKind::CleanupPending;
+            return Err(SessionError::CleanupPending);
+        }
+        if guard.epoch != restore_epoch || guard.kind == SessionStateKind::Active {
+            return Err(SessionError::SessionInvalidated);
+        }
+
+        let next_generation = record.generation.max(guard.generation.saturating_add(1));
+        if cookies_changed {
+            let Some(serialized) = staged_cookies.to_cookie_header()? else {
+                return Err(SessionError::MissingRequiredCookies);
+            };
+            let updated = StoredSessionRecord {
+                region,
+                dsid: record.dsid.clone(),
+                generation: next_generation,
+                cookie_header: serialized,
+                client_id: record.client_id.clone(),
+            };
+            self.inner.store.save_atomic(&updated)?;
+        }
+
+        guard.epoch = guard.epoch.saturating_add(1);
+        guard.generation = next_generation;
+        guard.kind = SessionStateKind::Active;
+        guard.dsid = Some(record.dsid);
+        guard.cookies = staged_cookies;
+        guard.endpoints = payload.endpoints;
+        guard.client_id = record.client_id;
+
+        Ok(guard.summary())
     }
 
-    /// Performs a single-flight `/setup/ws/1/validate` refresh for the active session.
+    /// Performs a drop-safe single-flight `/setup/ws/1/validate` refresh for the active session.
     ///
-    /// - Concurrent callers coalesce onto a single network request (no retry storms).
-    /// - Never performs silent cross-region fallback.
-    /// - Checks the invalidation epoch before committing so logout or account switch during
-    ///   an in-flight refresh can never resurrect the old session.
+    /// - Concurrent callers coalesce onto one in-flight request (no retry storms).
+    /// - Aborting or dropping the leader future cleans up the flight slot via RAII
+    ///   [`RefreshFlightGuard`] and wakes coalesced waiters so subsequent retries succeed.
+    /// - Never performs silent cross-region fallback; checks `epoch` before committing.
     /// - Routine cookie rotation does not bump `generation`.
     pub async fn refresh(&self, cancel: CancellationToken) -> Result<SessionSummary, SessionError> {
         if cancel.is_cancelled() {
             return Err(SessionError::Cancelled);
         }
 
-        enum RefreshAction {
+        enum RefreshAction<C, S> {
             Wait(watch::Receiver<Option<Result<SessionSummary, SessionError>>>),
             Lead {
                 captured_epoch: u64,
@@ -385,7 +604,7 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
                 client_id: String,
                 cookie_header: SecretValue,
                 flight_cancel: CancellationToken,
-                done_tx: watch::Sender<Option<Result<SessionSummary, SessionError>>>,
+                flight_guard: RefreshFlightGuard<C, S>,
             },
         }
 
@@ -417,14 +636,24 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
                     return Err(SessionError::NotAuthenticated);
                 };
 
+                guard.next_flight_id = guard.next_flight_id.saturating_add(1);
+                let flight_id = guard.next_flight_id;
                 let flight_cancel = CancellationToken::new();
                 let (done_tx, done_rx) = watch::channel(None);
                 let epoch = guard.epoch;
                 guard.in_flight = Some(InFlightRefresh {
+                    flight_id,
                     epoch,
                     done_rx,
                     flight_cancel: flight_cancel.clone(),
                 });
+
+                let flight_guard = RefreshFlightGuard {
+                    inner: Arc::clone(&self.inner),
+                    flight_id,
+                    flight_cancel: flight_cancel.clone(),
+                    done_tx: Some(done_tx),
+                };
 
                 RefreshAction::Lead {
                     captured_epoch: epoch,
@@ -433,34 +662,41 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
                     client_id: guard.client_id.clone(),
                     cookie_header,
                     flight_cancel,
-                    done_tx,
+                    flight_guard,
                 }
             }
         };
 
-        let (captured_epoch, region, bound_dsid, client_id, cookie_header, flight_cancel, done_tx) =
-            match action {
-                RefreshAction::Wait(mut rx) => {
-                    return await_coalesced_refresh(&mut rx, cancel).await;
-                }
-                RefreshAction::Lead {
-                    captured_epoch,
-                    region,
-                    bound_dsid,
-                    client_id,
-                    cookie_header,
-                    flight_cancel,
-                    done_tx,
-                } => (
-                    captured_epoch,
-                    region,
-                    bound_dsid,
-                    client_id,
-                    cookie_header,
-                    flight_cancel,
-                    done_tx,
-                ),
-            };
+        let (
+            captured_epoch,
+            region,
+            bound_dsid,
+            client_id,
+            cookie_header,
+            flight_cancel,
+            flight_guard,
+        ) = match action {
+            RefreshAction::Wait(mut rx) => {
+                return await_coalesced_refresh(&mut rx, cancel).await;
+            }
+            RefreshAction::Lead {
+                captured_epoch,
+                region,
+                bound_dsid,
+                client_id,
+                cookie_header,
+                flight_cancel,
+                flight_guard,
+            } => (
+                captured_epoch,
+                region,
+                bound_dsid,
+                client_id,
+                cookie_header,
+                flight_cancel,
+                flight_guard,
+            ),
+        };
 
         let result = self
             .execute_validate_flight(
@@ -474,16 +710,7 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
             )
             .await;
 
-        // Clear in-flight slot and notify any coalesced waiters.
-        if let Ok(mut guard) = self.inner.state.lock()
-            && guard
-                .in_flight
-                .as_ref()
-                .is_some_and(|f| f.epoch == captured_epoch)
-        {
-            guard.in_flight = None;
-        }
-        let _ = done_tx.send(Some(result));
+        flight_guard.complete(result);
         result
     }
 
@@ -498,16 +725,12 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
         flight_cancel: CancellationToken,
         leader_cancel: CancellationToken,
     ) -> Result<SessionSummary, SessionError> {
-        let validate_url_str = format!(
-            "{}/setup/ws/1/validate?clientBuildNumber={CLIENT_BUILD_NUMBER}&clientMasteringNumber={CLIENT_MASTERING_NUMBER}&clientId={client_id}&clientVersion=2.1",
-            region.setup_url()
-        );
-        let validated_url = validate(&validate_url_str, RequestScope::Session(region))?;
+        let validate_url = build_validate_url(region, &client_id)?;
         let creds = SessionCredentials::new()
             .with_cookie(cookie_header)
             .with_region_origin(true);
 
-        let request = Request::post(validated_url)
+        let request = Request::post(validate_url.clone())
             .header(SafeHeaderName::UserAgent, DEFAULT_USER_AGENT)?
             .header(SafeHeaderName::Accept, "*/*")?
             .credentials(creds)
@@ -561,6 +784,10 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
             .lock()
             .map_err(|_| SessionError::Conflict)?;
 
+        if leader_cancel.is_cancelled() {
+            return Err(SessionError::Cancelled);
+        }
+
         // Anti-resurrection guard: discard result if logout or account switch occurred.
         if guard.epoch != captured_epoch
             || guard.kind != SessionStateKind::Active
@@ -572,7 +799,8 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
         // Apply rotated cookies onto a staged copy first so malformed Set-Cookie headers
         // never corrupt active session state.
         let mut next_cookies = guard.cookies.clone();
-        let mut cookies_changed = next_cookies.apply_set_cookies(&response.set_cookies)?;
+        let mut cookies_changed =
+            next_cookies.apply_set_cookies_for_origin(&response.set_cookies, &validate_url)?;
         if let Some(first_trust) = payload.trust_tokens.first()
             && next_cookies.set(COOKIE_WEBAUTH_HSA_TRUST, first_trust.expose_secret())?
         {
@@ -601,17 +829,19 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
         Ok(guard.summary())
     }
 
-    /// Builds an authenticated `Session(region)` request bound to this session's account and
-    /// explicit region.
+    /// Builds an authenticated `Session(region)` request bound to an explicit
+    /// [`SessionBinding`] (mandatory expected DSID and generation).
     ///
-    /// Fails closed if the session is not active, missing required auth token, or if
-    /// `expected_dsid` does not match the bound account.
+    /// Fails closed if the session is not active, missing required auth token, or if either
+    /// DSID or generation does not match. Prefer [`Self::execute_account_request`] when
+    /// executing requests directly so cancellation and stale-response rejection are enforced
+    /// across the full request lifecycle.
     pub fn build_session_request(
         &self,
+        binding: &SessionBinding,
         method: Method,
         raw_url: &str,
         body: RequestBody,
-        expected_dsid: Option<&Dsid>,
         cancel: CancellationToken,
     ) -> Result<Request, SessionError> {
         let (region, cookie_header) = {
@@ -620,22 +850,7 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
                 .state
                 .lock()
                 .map_err(|_| SessionError::Conflict)?;
-            match guard.kind {
-                SessionStateKind::CleanupPending => return Err(SessionError::CleanupPending),
-                SessionStateKind::Expired => return Err(SessionError::SessionExpired),
-                SessionStateKind::SignedOut | SessionStateKind::LoggedOut => {
-                    return Err(SessionError::NotAuthenticated);
-                }
-                SessionStateKind::Active => {}
-            }
-            if let Some(expected) = expected_dsid
-                && guard.dsid.as_ref() != Some(expected)
-            {
-                return Err(SessionError::AccountMismatch);
-            }
-            if !guard.cookies.has_auth_token() {
-                return Err(SessionError::MissingRequiredCookies);
-            }
+            verify_active_binding(&guard, binding)?;
             let Some(cookie_header) = guard.cookies.to_cookie_header()? else {
                 return Err(SessionError::MissingRequiredCookies);
             };
@@ -656,6 +871,114 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
             .build()?)
     }
 
+    /// Executes an authenticated account request bound to [`SessionBinding`] (mandatory
+    /// expected DSID + generation).
+    ///
+    /// - Binds cancellation to both caller `cancel` and the session lifecycle token (cancelled
+    ///   immediately on `logout()` or `establish()`).
+    /// - Re-verifies `(Active, epoch, dsid, generation)` after the response arrives so stale
+    ///   responses or cookie rotations from an invalidated/replaced account are discarded with
+    ///   `SessionInvalidated` rather than committed locally.
+    /// - **Already-sent request limit:** Cancelling an in-flight request aborts the local
+    ///   stream and prevents stale local commits, but cannot un-send bytes already transmitted
+    ///   onto the network or undo server-side side effects already processed by Apple.
+    pub async fn execute_account_request(
+        &self,
+        binding: &SessionBinding,
+        method: Method,
+        raw_url: &str,
+        body: RequestBody,
+        cancel: CancellationToken,
+    ) -> Result<SessionHttpResponse, SessionError> {
+        if cancel.is_cancelled() {
+            return Err(SessionError::Cancelled);
+        }
+
+        let (captured_epoch, region, cookie_header, lifecycle_cancel) = {
+            let guard = self
+                .inner
+                .state
+                .lock()
+                .map_err(|_| SessionError::Conflict)?;
+            verify_active_binding(&guard, binding)?;
+            let Some(cookie_header) = guard.cookies.to_cookie_header()? else {
+                return Err(SessionError::MissingRequiredCookies);
+            };
+            (
+                guard.epoch,
+                guard.region,
+                cookie_header,
+                guard.session_cancel.clone(),
+            )
+        };
+
+        let validated_url = validate(raw_url, RequestScope::Session(region))?;
+        let req_cancel = CancellationToken::new();
+        let request = Request::builder(method, validated_url.clone())
+            .header(SafeHeaderName::UserAgent, DEFAULT_USER_AGENT)?
+            .header(SafeHeaderName::Accept, "*/*")?
+            .credentials(
+                SessionCredentials::new()
+                    .with_cookie(cookie_header)
+                    .with_region_origin(true),
+            )
+            .body(body)
+            .cancellation(req_cancel.clone())
+            .build()?;
+
+        let response = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                req_cancel.cancel();
+                return Err(SessionError::Cancelled);
+            }
+            () = lifecycle_cancel.cancelled() => {
+                req_cancel.cancel();
+                return Err(SessionError::SessionInvalidated);
+            }
+            res = self.inner.client.send(request) => res?,
+        };
+
+        let mut guard = self
+            .inner
+            .state
+            .lock()
+            .map_err(|_| SessionError::Conflict)?;
+
+        if cancel.is_cancelled() {
+            return Err(SessionError::Cancelled);
+        }
+        if guard.epoch != captured_epoch || verify_active_binding(&guard, binding).is_err() {
+            return Err(SessionError::SessionInvalidated);
+        }
+
+        if response.final_scope == RequestScope::Session(region) && !response.set_cookies.is_empty()
+        {
+            let mut next_cookies = guard.cookies.clone();
+            let changed =
+                next_cookies.apply_set_cookies_for_origin(&response.set_cookies, &validated_url)?;
+            if changed {
+                if !next_cookies.has_auth_token() {
+                    return Err(SessionError::MissingRequiredCookies);
+                }
+                let Some(serialized) = next_cookies.to_cookie_header()? else {
+                    return Err(SessionError::MissingRequiredCookies);
+                };
+                let record = StoredSessionRecord {
+                    region: guard.region,
+                    dsid: binding.dsid.clone(),
+                    generation: guard.generation,
+                    cookie_header: serialized,
+                    client_id: guard.client_id.clone(),
+                };
+                self.inner.store.save_atomic(&record)?;
+                guard.cookies = next_cookies;
+            }
+        }
+
+        Ok(response)
+    }
+
     /// Builds an explicit `CookieFree` transfer request that NEVER attaches session cookies
     /// or account headers, even while a session is active.
     pub fn build_cookie_free_request(
@@ -673,27 +996,21 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
     }
 
     /// Signs out of the session:
-    /// 1. Marks durable cleanup pending in [`SessionStore`].
-    /// 2. Immediately bumps the invalidation epoch, cancels any in-flight refresh, clears and
-    ///    zeroizes in-memory secrets, and transitions to `CleanupPending`.
-    /// 3. Performs a best-effort `POST /setup/ws/1/logout?trustBrowsers=false&allBrowsers=false`
-    ///    using the snapshotted cookies (failures do not block local sign-out).
-    /// 4. Completes cleanup in [`SessionStore`] and transitions to `LoggedOut`. If cleanup
-    ///    completion fails, the handle stays in `CleanupPending` so restoration/new login is
-    ///    blocked until [`Self::retry_cleanup`] succeeds.
+    /// 1. Under `state` lock (single lock order `state` -> `store`), immediately cancels all
+    ///    in-flight refresh/account operations, bumps `epoch`, clears/zeroizes local secrets,
+    ///    transitions to `CleanupPending`, and persists the durable cleanup marker.
+    ///    **Even if persisting the marker fails**, local state is already cleared and remains
+    ///    in `CleanupPending` (blocking new auth, requests, and restore).
+    /// 2. Performs a best-effort `POST /setup/ws/1/logout?trustBrowsers=false&allBrowsers=false`
+    ///    using the snapshotted cookies.
+    /// 3. Completes cleanup scoped to `cleanup_epoch` via [`Self::retry_cleanup_at_epoch`].
     pub async fn logout(&self, cancel: CancellationToken) -> Result<(), SessionError> {
-        self.inner.store.mark_cleanup_pending()?;
-
-        let logout_snapshot = {
+        let (cleanup_epoch, logout_snapshot, marker_result) = {
             let mut guard = self
                 .inner
                 .state
                 .lock()
                 .map_err(|_| SessionError::Conflict)?;
-
-            if let Some(in_flight) = guard.in_flight.take() {
-                in_flight.flight_cancel.cancel();
-            }
 
             let snapshot = if guard.cookies.has_auth_token() {
                 guard
@@ -706,10 +1023,14 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
                 None
             };
 
+            guard.cancel_active_operations();
             guard.epoch = guard.epoch.saturating_add(1);
+            let cleanup_epoch = guard.epoch;
             guard.clear_secrets();
             guard.kind = SessionStateKind::CleanupPending;
-            snapshot
+
+            let marker_result = self.inner.store.mark_cleanup_pending();
+            (cleanup_epoch, snapshot, marker_result)
         };
 
         if let Some((region, client_id, cookie_header)) = logout_snapshot
@@ -740,21 +1061,80 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
             }
         }
 
-        self.retry_cleanup()
+        if let Err(err) = marker_result {
+            return Err(SessionError::Storage(err));
+        }
+
+        self.retry_cleanup_at_epoch(Some(cleanup_epoch))
     }
 
-    /// Retries completing a pending logout cleanup marker.
+    /// Retries completing a pending logout cleanup marker when in `CleanupPending`.
+    ///
+    /// Scoped under the `state` lock (`state` -> `store`): if the session is no longer in
+    /// `CleanupPending` (e.g., already cleaned up or a newer session is active), this is a
+    /// fail-closed no-op/rejection that never touches the backing store.
     pub fn retry_cleanup(&self) -> Result<(), SessionError> {
-        self.inner.store.complete_cleanup()?;
+        self.retry_cleanup_at_epoch(None)
+    }
+
+    fn retry_cleanup_at_epoch(&self, expected_epoch: Option<u64>) -> Result<(), SessionError> {
         let mut guard = self
             .inner
             .state
             .lock()
             .map_err(|_| SessionError::Conflict)?;
+
+        if guard.kind != SessionStateKind::CleanupPending {
+            return if expected_epoch.is_some() {
+                Err(SessionError::SessionInvalidated)
+            } else {
+                Ok(())
+            };
+        }
+        if expected_epoch.is_some_and(|e| e != guard.epoch) {
+            return Err(SessionError::SessionInvalidated);
+        }
+
+        // Ensure store marker is cleared and any previously unpersisted logout is wiped.
+        if !self.inner.store.is_cleanup_pending()? {
+            self.inner.store.mark_cleanup_pending()?;
+        }
+        self.inner.store.complete_cleanup()?;
+
+        guard.epoch = guard.epoch.saturating_add(1);
         guard.clear_secrets();
         guard.kind = SessionStateKind::LoggedOut;
         Ok(())
     }
+}
+
+fn verify_active_binding(
+    guard: &SessionState,
+    binding: &SessionBinding,
+) -> Result<(), SessionError> {
+    match guard.kind {
+        SessionStateKind::CleanupPending => return Err(SessionError::CleanupPending),
+        SessionStateKind::Expired => return Err(SessionError::SessionExpired),
+        SessionStateKind::SignedOut | SessionStateKind::LoggedOut => {
+            return Err(SessionError::NotAuthenticated);
+        }
+        SessionStateKind::Active => {}
+    }
+    if guard.dsid.as_ref() != Some(&binding.dsid) || guard.generation != binding.generation {
+        return Err(SessionError::AccountMismatch);
+    }
+    if !guard.cookies.has_auth_token() {
+        return Err(SessionError::MissingRequiredCookies);
+    }
+    Ok(())
+}
+
+fn build_validate_url(region: Region, client_id: &str) -> Result<ValidatedUrl, SessionError> {
+    let validate_url_str = format!(
+        "{}/setup/ws/1/validate?clientBuildNumber={CLIENT_BUILD_NUMBER}&clientMasteringNumber={CLIENT_MASTERING_NUMBER}&clientId={client_id}&clientVersion=2.1",
+        region.setup_url()
+    );
+    Ok(validate(&validate_url_str, RequestScope::Session(region))?)
 }
 
 async fn await_coalesced_refresh(

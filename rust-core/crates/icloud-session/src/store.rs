@@ -72,6 +72,7 @@ struct InMemoryState {
     record: Option<StoredSessionRecord>,
     cleanup_pending: bool,
     fail_next_save: bool,
+    fail_next_mark_cleanup: bool,
     fail_next_cleanup: bool,
 }
 
@@ -94,6 +95,13 @@ impl InMemorySessionStore {
     pub fn fail_next_save(&self) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.fail_next_save = true;
+        }
+    }
+
+    /// Test helper: causes the next [`SessionStore::mark_cleanup_pending`] call to fail.
+    pub fn fail_next_mark_cleanup(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.fail_next_mark_cleanup = true;
         }
     }
 
@@ -158,6 +166,10 @@ impl SessionStore for InMemorySessionStore {
             .inner
             .lock()
             .map_err(|_| SessionStoreError::CleanupFailed)?;
+        if guard.fail_next_mark_cleanup {
+            guard.fail_next_mark_cleanup = false;
+            return Err(SessionStoreError::CleanupFailed);
+        }
         guard.cleanup_pending = true;
         guard.record = None;
         Ok(())

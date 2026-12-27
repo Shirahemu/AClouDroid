@@ -360,8 +360,12 @@ async fn trusted_device_2fa_flow_establishes_validated_session() -> TestResult {
                     status: 200,
                     final_scope: RequestScope::Session(Region::MainlandChina),
                     set_cookies: vec![
-                        SecretValue::new("X-APPLE-WEBAUTH-TOKEN=\"tok-cn-1\"; Path=/")?,
-                        SecretValue::new("X-APPLE-WEBAUTH-PCS-CloudKit=\"pcs-cn-1\"; Path=/")?,
+                        SecretValue::new(
+                            "X-APPLE-WEBAUTH-TOKEN=\"tok-cn-1\"; Domain=.icloud.com.cn; Path=/; Secure",
+                        )?,
+                        SecretValue::new(
+                            "X-APPLE-WEBAUTH-PCS-CloudKit=\"pcs-cn-1\"; Domain=.icloud.com.cn; Path=/; Secure",
+                        )?,
                     ],
                     body: Bytes::from_static(
                         br#"{
