@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  AClouDroid Material 3 design library manifest.
+  Intentionally declares zero Android permissions, zero exported components,
+  and zero network or background service hooks.
+-->
+<manifest />

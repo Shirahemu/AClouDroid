@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  English default UI strings for the AClouDroid Material 3 design library.
+  All resource keys are prefixed with suite_design_ so host apps can safely
+  provide localized overrides (for example, values-ru/strings.xml) without
+  resource name collisions.
+-->
+<resources>
+    <!-- Navigation and Top App Bar -->
+    <string name="suite_design_nav_back">Navigate up</string>
+    <string name="suite_design_nav_more_options">More options</string>
+    <string name="suite_design_nav_badge_count">%1$d notifications</string>
+    <string name="suite_design_nav_badge_overflow">99+ notifications</string>
+
+    <!-- Loading state -->
+    <string name="suite_design_loading_title">Loading</string>
+    <string name="suite_design_loading_message">Please wait while content is prepared.</string>
+    <string name="suite_design_loading_cancel">Cancel</string>
+    <string name="suite_design_loading_progress_description">Loading in progress</string>
+
+    <!-- Empty state -->
+    <string name="suite_design_empty_title">Nothing here yet</string>
+    <string name="suite_design_empty_message">Items will appear here when available.</string>
+
+    <!-- Error state -->
+    <string name="suite_design_error_badge">Error</string>
+    <string name="suite_design_error_title">Something went wrong</string>
+    <string name="suite_design_error_message">The requested action could not be completed. Try again in a moment.</string>
+    <string name="suite_design_error_retry">Try again</string>
+
+    <!-- Offline state -->
+    <string name="suite_design_offline_badge">Offline</string>
+    <string name="suite_design_offline_title">You are offline</string>
+    <string name="suite_design_offline_message">Check your network connection. Only items already stored on this device are available.</string>
+    <string name="suite_design_offline_retry">Check connection</string>
+
+    <!-- Destructive confirmation dialog -->
+    <string name="suite_design_confirm_destructive_warning_badge">Permanent action</string>
+    <string name="suite_design_confirm_cancel">Cancel</string>
+    <string name="suite_design_confirm_delete">Delete</string>
+
+    <!-- Privacy and account status -->
+    <string name="suite_design_account_section_label">Account status</string>
+    <string name="suite_design_account_signed_out_badge">Not signed in</string>
+    <string name="suite_design_account_signed_out_title">No account connected</string>
+    <string name="suite_design_account_signed_out_message">Sign in to connect this app. No account data is stored until you choose to connect.</string>
+    <string name="suite_design_account_signed_in_badge">Connected</string>
+    <string name="suite_design_account_signed_in_title">Account connected</string>
+    <string name="suite_design_account_local_only_badge">On-device only</string>
+    <string name="suite_design_account_local_only_title">Local mode</string>
+    <string name="suite_design_account_local_only_message">Data stays on this device unless synchronization is enabled.</string>
+    <string name="suite_design_account_attention_badge">Action needed</string>
+    <string name="suite_design_account_attention_title">Account attention required</string>
+    <string name="suite_design_account_attention_message">Review your account settings or sign in again to continue.</string>
+    <string name="suite_design_account_region_prefix">Region: %1$s</string>
+    <string name="suite_design_account_privacy_note">Account identifiers are hidden unless explicitly provided by this app.</string>
+
+    <!-- List cells and switches -->
+    <string name="suite_design_state_enabled">On</string>
+    <string name="suite_design_state_disabled">Off</string>
+    <string name="suite_design_state_unavailable">Unavailable</string>
+
+    <!-- Responsive media grid -->
+    <string name="suite_design_media_grid_description">Media grid</string>
+    <string name="suite_design_media_tile_selected">Selected</string>
+    <string name="suite_design_media_tile_not_selected">Not selected</string>
+    <string name="suite_design_media_tile_video_duration">Video, duration %1$s</string>
+    <string name="suite_design_media_tile_offline_available">Available offline</string>
+</resources>
