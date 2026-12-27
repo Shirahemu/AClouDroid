@@ -1,0 +1,25 @@
+[package]
+name = "icloud-session"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Typed, concurrency-safe iCloud account/session state machine for the AClouDroid Rust suite."
+
+[dependencies]
+bytes = "1.10"
+getrandom = "0.2"
+icloud-policy.workspace = true
+icloud-transport.workspace = true
+icloud-types.workspace = true
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.44", features = ["macros", "rt", "sync", "time"] }
+zeroize = "1.8"
+
+[dev-dependencies]
+tokio = { version = "1.44", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+
+[lints]
+workspace = true

@@ -269,6 +269,9 @@ impl RequestBuilder {
 
     /// Validates all request invariants and builds the [`Request`].
     pub fn build(self) -> Result<Request, TransportError> {
+        if matches!(self.url.scope(), RequestScope::Auth) {
+            return Err(TransportError::AuthScopeRequiresAuthRequest);
+        }
         if matches!(self.url.scope(), RequestScope::CookieFree) && self.credentials.is_some() {
             return Err(TransportError::CredentialsNotAllowedInScope);
         }

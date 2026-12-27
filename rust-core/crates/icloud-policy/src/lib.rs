@@ -15,6 +15,18 @@ const TRUSTED_SUFFIXES: &[&str] = &[
     "mzstatic.com",
 ];
 
+const IDMS_AUTH_HOST: &str = "idmsa.apple.com";
+const IDMS_AUTH_EXACT_PATHS: &[&str] = &[
+    "/appleauth/auth/signin/init",
+    "/appleauth/auth/signin/complete",
+    "/appleauth/auth",
+    "/appleauth/auth/verify/trusteddevice/securitycode",
+    "/appleauth/auth/verify/trusteddevice",
+    "/appleauth/auth/verify/phone",
+    "/appleauth/auth/verify/phone/securitycode",
+    "/appleauth/auth/2sv/trust",
+];
+
 /// The caller must explicitly select a credential scope for each new request.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RequestScope {
@@ -22,6 +34,10 @@ pub enum RequestScope {
     Session(Region),
     /// Public or signed-transfer URL, never carry account cookies or auth headers.
     CookieFree,
+    /// Dedicated Apple IDMS web authentication scope, strictly limited to `idmsa.apple.com`
+    /// and the allowlisted `/appleauth/auth*` endpoints. Never carries session cookies and
+    /// never survives any redirect.
+    Auth,
 }
 
 /// Details deliberately omit URLs, query strings and credentials.
@@ -34,6 +50,7 @@ pub enum Violation {
     Port,
     UntrustedHost,
     WrongRegion,
+    DisallowedAuthTarget,
     RedirectLimit,
 }
 
@@ -53,6 +70,7 @@ impl std::fmt::Display for Violation {
             Self::Port => "Non-standard ports are not permitted",
             Self::UntrustedHost => "Untrusted destination",
             Self::WrongRegion => "Destination is outside the account region",
+            Self::DisallowedAuthTarget => "Destination is not an allowed authentication endpoint",
             Self::RedirectLimit => "Too many redirects",
         })
     }
@@ -86,8 +104,13 @@ impl ValidatedUrl {
         matches!(self.scope, RequestScope::Session(_))
     }
 
+    pub const fn allows_auth_headers(&self) -> bool {
+        matches!(self.scope, RequestScope::Auth)
+    }
+
     /// Resolve Location relative to this URL. Don't blindly copy headers:
-    /// cross-origin redirects permanently drop the session scope for the chain.
+    /// cross-origin redirects permanently drop the session scope for the chain,
+    /// and `RequestScope::Auth` never survives any redirect (even same-origin).
     /// The caller passes the number of redirects already followed (zero initially).
     pub fn redirect(&self, location: &str, followed: usize) -> Result<Self, Violation> {
         if followed >= MAX_REDIRECTS {
@@ -107,10 +130,11 @@ impl ValidatedUrl {
         };
         // Revalidate even same-origin targets, including fragments and malformed hosts.
         let next = validate_parsed(next, RequestScope::CookieFree)?;
-        let scope = if self.url.origin() == next.url.origin() {
-            self.scope
-        } else {
-            RequestScope::CookieFree
+        let scope = match self.scope {
+            RequestScope::Auth => RequestScope::CookieFree,
+            RequestScope::CookieFree => RequestScope::CookieFree,
+            RequestScope::Session(_) if self.url.origin() == next.url.origin() => self.scope,
+            RequestScope::Session(_) => RequestScope::CookieFree,
         };
         validate_parsed(next.url, scope)
     }
@@ -192,14 +216,31 @@ fn validate_parsed(url: Url, scope: RequestScope) -> Result<ValidatedUrl, Violat
     if !valid_dns_name(host) || !TRUSTED_SUFFIXES.iter().any(|s| matches_suffix(host, s)) {
         return Err(Violation::UntrustedHost);
     }
-    if let RequestScope::Session(region) = scope {
-        let suffix = match region {
-            Region::Global => "icloud.com",
-            Region::MainlandChina => "icloud.com.cn",
-        };
-        if !matches_suffix(host, suffix) {
-            return Err(Violation::WrongRegion);
+    match scope {
+        RequestScope::Session(region) => {
+            let suffix = match region {
+                Region::Global => "icloud.com",
+                Region::MainlandChina => "icloud.com.cn",
+            };
+            if !matches_suffix(host, suffix) {
+                return Err(Violation::WrongRegion);
+            }
         }
+        RequestScope::Auth => {
+            if host != IDMS_AUTH_HOST {
+                return Err(Violation::DisallowedAuthTarget);
+            }
+            let path = url.path();
+            if !IDMS_AUTH_EXACT_PATHS.contains(&path) {
+                return Err(Violation::DisallowedAuthTarget);
+            }
+            match (path, url.query()) {
+                ("/appleauth/auth/signin/complete", Some("isRememberMeEnabled=true")) => {}
+                (_, None) if path != "/appleauth/auth/signin/complete" => {}
+                _ => return Err(Violation::DisallowedAuthTarget),
+            }
+        }
+        RequestScope::CookieFree => {}
     }
     Ok(ValidatedUrl { url, scope })
 }

@@ -124,3 +124,108 @@ fn debug_and_errors_do_not_contain_secrets() -> Result<(), Violation> {
     assert_eq!(Violation::UserInfo.code(), ErrorCode::PolicyViolation);
     Ok(())
 }
+
+#[test]
+fn auth_scope_allows_only_exact_idmsa_endpoints() -> Result<(), Violation> {
+    let allowed = [
+        "https://idmsa.apple.com/appleauth/auth/signin/init",
+        "https://idmsa.apple.com/appleauth/auth/signin/complete?isRememberMeEnabled=true",
+        "https://idmsa.apple.com/appleauth/auth",
+        "https://idmsa.apple.com/appleauth/auth/verify/trusteddevice/securitycode",
+        "https://idmsa.apple.com/appleauth/auth/verify/trusteddevice",
+        "https://idmsa.apple.com/appleauth/auth/verify/phone",
+        "https://idmsa.apple.com/appleauth/auth/verify/phone/securitycode",
+        "https://idmsa.apple.com/appleauth/auth/2sv/trust",
+    ];
+    for raw in allowed {
+        let validated = validate(raw, RequestScope::Auth)?;
+        assert!(validated.allows_auth_headers(), "{raw}");
+        assert!(!validated.allows_session_headers(), "{raw}");
+    }
+    Ok(())
+}
+
+#[test]
+fn auth_scope_rejects_other_hosts_paths_and_queries() {
+    for (raw, expected) in [
+        (
+            "https://apple.com/appleauth/auth/signin/init",
+            Violation::DisallowedAuthTarget,
+        ),
+        (
+            "https://sub.idmsa.apple.com/appleauth/auth/signin/init",
+            Violation::DisallowedAuthTarget,
+        ),
+        (
+            "https://setup.icloud.com/setup/ws/1/accountLogin",
+            Violation::DisallowedAuthTarget,
+        ),
+        (
+            "https://setup.icloud.com.cn/setup/ws/1/accountLogin",
+            Violation::DisallowedAuthTarget,
+        ),
+        ("https://idmsa.apple.com/", Violation::DisallowedAuthTarget),
+        (
+            "https://idmsa.apple.com/appleauth/auth/signin/init/",
+            Violation::DisallowedAuthTarget,
+        ),
+        (
+            "https://idmsa.apple.com/appleauth/auth/signin/init?extra=1",
+            Violation::DisallowedAuthTarget,
+        ),
+        (
+            "https://idmsa.apple.com/appleauth/auth/signin/complete",
+            Violation::DisallowedAuthTarget,
+        ),
+        (
+            "https://idmsa.apple.com/appleauth/auth/signin/complete?isRememberMeEnabled=false",
+            Violation::DisallowedAuthTarget,
+        ),
+        (
+            "https://idmsa.apple.com/appleauth/auth/other",
+            Violation::DisallowedAuthTarget,
+        ),
+        (
+            "https://evil-idmsa.apple.com.attacker.invalid/appleauth/auth/signin/init",
+            Violation::UntrustedHost,
+        ),
+        (
+            "http://idmsa.apple.com/appleauth/auth/signin/init",
+            Violation::InsecureScheme,
+        ),
+        (
+            "https://idmsa.apple.com:8443/appleauth/auth/signin/init",
+            Violation::Port,
+        ),
+        (
+            "https://user@idmsa.apple.com/appleauth/auth/signin/init",
+            Violation::UserInfo,
+        ),
+    ] {
+        assert_eq!(
+            validate(raw, RequestScope::Auth).err(),
+            Some(expected),
+            "{raw}"
+        );
+    }
+}
+
+#[test]
+fn auth_scope_never_survives_any_redirect_including_same_origin() -> Result<(), Violation> {
+    let start = validate(
+        "https://idmsa.apple.com/appleauth/auth/signin/init",
+        RequestScope::Auth,
+    )?;
+    assert!(start.allows_auth_headers());
+
+    let same_origin = start.redirect("/appleauth/auth", 0)?;
+    assert_eq!(same_origin.scope(), RequestScope::CookieFree);
+    assert!(!same_origin.allows_auth_headers());
+    assert!(!same_origin.allows_session_headers());
+
+    let cross_origin = start.redirect("https://setup.icloud.com/setup/ws/1/validate", 0)?;
+    assert_eq!(cross_origin.scope(), RequestScope::CookieFree);
+    assert!(!cross_origin.allows_auth_headers());
+    assert!(!cross_origin.allows_session_headers());
+    Ok(())
+}

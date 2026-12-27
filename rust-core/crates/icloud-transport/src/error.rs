@@ -37,6 +37,8 @@ impl fmt::Display for TimeoutStage {
 pub enum TransportError {
     Policy(Violation),
     CredentialsNotAllowedInScope,
+    AuthScopeRequiresAuthRequest,
+    AuthRedirectBlocked,
     ForbiddenHeader,
     InvalidHeader,
     InvalidRequest,
@@ -64,6 +66,8 @@ impl TransportError {
         match self {
             Self::Policy(v) => v.code(),
             Self::CredentialsNotAllowedInScope
+            | Self::AuthScopeRequiresAuthRequest
+            | Self::AuthRedirectBlocked
             | Self::ForbiddenHeader
             | Self::InvalidHeader
             | Self::InvalidRequest
@@ -98,6 +102,12 @@ impl fmt::Display for TransportError {
             Self::Policy(v) => write!(f, "Policy violation: {v}"),
             Self::CredentialsNotAllowedInScope => {
                 f.write_str("Session credentials are not permitted in CookieFree scope")
+            }
+            Self::AuthScopeRequiresAuthRequest => {
+                f.write_str("Auth-scoped URLs must be executed via AuthRequest")
+            }
+            Self::AuthRedirectBlocked => {
+                f.write_str("Redirects are not permitted for authentication requests")
             }
             Self::ForbiddenHeader => f.write_str("Header override is not permitted"),
             Self::InvalidHeader => f.write_str("Header name or value is invalid"),
