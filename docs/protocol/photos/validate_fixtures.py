@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import stat
 import sys
 from pathlib import Path
 from typing import Any
@@ -554,8 +555,28 @@ def validate_corpus(root: Path) -> list[str]:
     manifest_path = root / "manifest.json"
     fixtures_root = root / "fixtures"
 
-    if not fixtures_root.is_dir():
+    try:
+        fixtures_lstat = os.lstat(fixtures_root)
+    except (OSError, RuntimeError, ValueError):
         errors.append(f"fixtures directory missing at {fixtures_root}")
+        return sorted(errors)
+
+    if stat.S_ISLNK(fixtures_lstat.st_mode):
+        errors.append("fixtures root must not be a symlink")
+        return sorted(errors)
+    if not stat.S_ISDIR(fixtures_lstat.st_mode):
+        errors.append("fixtures root must be a directory")
+        return sorted(errors)
+
+    try:
+        resolved_root = root.resolve(strict=True)
+        resolved_fixtures = fixtures_root.resolve(strict=True)
+    except (OSError, RuntimeError, ValueError) as exc:
+        errors.append(f"failed to resolve fixtures root: {exc}")
+        return sorted(errors)
+
+    if not resolved_fixtures.is_relative_to(resolved_root) or resolved_fixtures == resolved_root:
+        errors.append("fixtures root must be contained within corpus root")
         return sorted(errors)
 
     manifest = _load_json(manifest_path, "manifest.json", errors)
@@ -661,14 +682,69 @@ def validate_corpus(root: Path) -> list[str]:
                     errors,
                 )
 
-    # Check for unreferenced files anywhere under fixtures/.
+    # Check for unsafe entries and unreferenced files anywhere under fixtures/
+    # without following symlinks outside the corpus or crashing on ELOOP.
+    try:
+        resolved_root = root.resolve(strict=True)
+        resolved_fixtures = fixtures_root.resolve(strict=True)
+    except (OSError, RuntimeError, ValueError) as exc:
+        errors.append(f"failed to resolve fixtures root: {exc}")
+        return sorted(errors)
+
     actual_files: set[Path] = set()
-    for dirpath, _dirnames, filenames in os.walk(fixtures_root):
+    for dirpath, dirnames, filenames in os.walk(fixtures_root, followlinks=False):
+        dir_path = Path(dirpath)
+        safe_dirnames: list[str] = []
+        for dname in sorted(dirnames):
+            d_entry = dir_path / dname
+            try:
+                d_rel = d_entry.relative_to(root).as_posix()
+            except ValueError:
+                d_rel = str(d_entry)
+            try:
+                d_st = os.lstat(d_entry)
+            except (OSError, RuntimeError, ValueError):
+                errors.append(f"unreadable fixture directory: {d_rel}")
+                continue
+            if stat.S_ISLNK(d_st.st_mode):
+                errors.append(f"unsafe symlink directory under fixtures: {d_rel}")
+                continue
+            if not stat.S_ISDIR(d_st.st_mode):
+                errors.append(f"non-directory entry under fixtures: {d_rel}")
+                continue
+            safe_dirnames.append(dname)
+        dirnames[:] = safe_dirnames
+
         for fname in sorted(filenames):
-            actual_files.add((Path(dirpath) / fname).resolve())
+            entry = dir_path / fname
+            try:
+                rel = entry.relative_to(root).as_posix()
+            except ValueError:
+                rel = str(entry)
+            try:
+                st = os.lstat(entry)
+            except (OSError, RuntimeError, ValueError):
+                errors.append(f"unreadable fixture entry: {rel}")
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                errors.append(f"unsafe symlink under fixtures: {rel}")
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                errors.append(f"non-regular file under fixtures: {rel}")
+                continue
+            try:
+                resolved_entry = entry.resolve(strict=True)
+            except (OSError, RuntimeError, ValueError):
+                errors.append(f"unresolvable fixture file: {rel}")
+                continue
+            if not resolved_entry.is_relative_to(resolved_root) or not resolved_entry.is_relative_to(
+                resolved_fixtures
+            ):
+                errors.append(f"fixture file escapes fixtures root: {rel}")
+                continue
+            actual_files.add(resolved_entry)
 
     unreferenced = sorted(actual_files - referenced_files)
-    resolved_root = root.resolve()
     for orphan in unreferenced:
         try:
             rel = orphan.relative_to(resolved_root).as_posix()

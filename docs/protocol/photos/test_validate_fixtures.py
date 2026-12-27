@@ -8,6 +8,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import validate_fixtures
 
@@ -438,6 +439,113 @@ class ValidateFixturesTests(unittest.TestCase):
                 any("is invalid or does not exist" in e for e in errors),
                 errors,
             )
+
+    def test_unreferenced_symlink_loop_dir_and_fifo_are_rejected_deterministically(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            outer = Path(tmp)
+            root = outer / "corpus"
+            _build_minimal_corpus(root)
+
+            # Unreferenced symlink loop must never raise RuntimeError(ELOOP) during enumeration.
+            loop_a = root / "fixtures/compatibility/unreg_loop_a.wire.json"
+            loop_b = root / "fixtures/compatibility/unreg_loop_b.wire.json"
+            os.symlink(loop_b, loop_a)
+            os.symlink(loop_a, loop_b)
+
+            # Unreferenced symlink directory pointing outside corpus must not be traversed.
+            outside_dir = outer / "outside_dir"
+            outside_dir.mkdir()
+            _write_json(outside_dir / "secret.json", {"secret": True})
+            os.symlink(outside_dir, root / "fixtures/compatibility/escape_dir")
+
+            # Non-regular file (FIFO) under fixtures must be rejected deterministically.
+            fifo_path = root / "fixtures/compatibility/pipe.wire.json"
+            if hasattr(os, "mkfifo"):
+                os.mkfifo(fifo_path)
+
+            errors = validate_fixtures.validate_corpus(root)
+            self.assertTrue(
+                any("unsafe symlink under fixtures: fixtures/compatibility/unreg_loop_a.wire.json" in e for e in errors),
+                errors,
+            )
+            self.assertTrue(
+                any("unsafe symlink directory under fixtures: fixtures/compatibility/escape_dir" in e for e in errors),
+                errors,
+            )
+            self.assertFalse(
+                any("secret.json" in e for e in errors),
+                f"validator followed symlink directory outside corpus: {errors}",
+            )
+            if hasattr(os, "mkfifo"):
+                self.assertTrue(
+                    any("non-regular file under fixtures: fixtures/compatibility/pipe.wire.json" in e for e in errors),
+                    errors,
+                )
+
+    def test_enumeration_resolve_runtime_error_is_reported_deterministically(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _build_minimal_corpus(root)
+            orig_resolve = Path.resolve
+
+            def flaky_resolve(self: Path, strict: bool = False) -> Path:
+                if self.name == "sample_ok.wire.json" and strict:
+                    raise RuntimeError("Symlink loop from simulated ELOOP")
+                return orig_resolve(self, strict=strict)
+
+            with mock.patch.object(Path, "resolve", flaky_resolve):
+                errors = validate_fixtures.validate_corpus(root)
+            self.assertTrue(
+                any("unresolvable fixture file: fixtures/compatibility/sample_ok.wire.json" in e for e in errors),
+                errors,
+            )
+
+    def test_fixtures_root_symlink_and_non_directory_are_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            outer = Path(tmp)
+            outside_fixtures = outer / "outside_fixtures"
+            _write_json(
+                outside_fixtures / "compatibility/sample_ok.wire.json",
+                {"schema_version": 1, "synthetic": True},
+            )
+            _write_json(
+                outside_fixtures / "compatibility/secret_outside.json",
+                {"secret": True},
+            )
+
+            root = outer / "corpus"
+            root.mkdir()
+            os.symlink(outside_fixtures, root / "fixtures")
+            _write_json(
+                root / "manifest.json",
+                {
+                    "schema_version": 1,
+                    "corpus_synthetic": True,
+                    "live_compatibility_verified": False,
+                    "notes": "Test corpus with symlinked fixtures root.",
+                    "cases": [
+                        {
+                            "case_id": "sample_ok",
+                            "operation": "zones_list",
+                            "expected_status": "ok",
+                            "request_response_file": "fixtures/compatibility/sample_ok.wire.json",
+                            "expected_output_file": "fixtures/compatibility/sample_ok.expected.json",
+                            "evidence_source": "go-core/photos.go:CheckPrimaryZone",
+                            "evidence_type": "compatibility_verified",
+                            "notes": "Sample test case.",
+                        }
+                    ],
+                },
+            )
+
+            errors = validate_fixtures.validate_corpus(root)
+            self.assertEqual(errors, ["fixtures root must not be a symlink"])
+
+            # Non-directory regular file at fixtures/ must also be rejected before walking.
+            (root / "fixtures").unlink()
+            (root / "fixtures").write_text("not a dir", encoding="utf-8")
+            errors = validate_fixtures.validate_corpus(root)
+            self.assertEqual(errors, ["fixtures root must be a directory"])
 
     def test_symlink_escape_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
