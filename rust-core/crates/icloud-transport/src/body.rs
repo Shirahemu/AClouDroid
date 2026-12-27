@@ -17,6 +17,7 @@ use icloud_policy::RequestScope;
 use icloud_types::{ErrorCode, classify_http_status};
 use tokio::time::Instant;
 
+use crate::auth::AuthResponseHeaders;
 use crate::cancel::CancellationToken;
 use crate::connector::ConnGuard;
 use crate::error::{TimeoutStage, TransportError};
@@ -328,6 +329,7 @@ pub struct ResponseHead {
     retry_after: Option<Duration>,
     etag: Option<String>,
     set_cookies: Vec<SecretValue>,
+    auth_headers: Option<AuthResponseHeaders>,
 }
 
 impl ResponseHead {
@@ -366,6 +368,12 @@ impl ResponseHead {
             }
         }
 
+        let auth_headers = if matches!(final_scope, RequestScope::Auth) {
+            Some(AuthResponseHeaders::from_http(headers))
+        } else {
+            None
+        };
+
         Self {
             status,
             final_scope,
@@ -376,6 +384,7 @@ impl ResponseHead {
             retry_after,
             etag,
             set_cookies,
+            auth_headers,
         }
     }
 
@@ -430,9 +439,15 @@ impl ResponseHead {
     }
 
     /// Raw `Set-Cookie` values from a `Session`-scoped response (always empty in `CookieFree`
-    /// scope). The transport never stores or automatically replays cookies.
+    /// and `Auth` scopes). The transport never stores or automatically replays cookies.
     pub fn set_cookies(&self) -> &[SecretValue] {
         &self.set_cookies
+    }
+
+    /// Redacted IDMS authentication response headers (present only for `RequestScope::Auth`
+    /// responses).
+    pub fn auth_headers(&self) -> Option<&AuthResponseHeaders> {
+        self.auth_headers.as_ref()
     }
 }
 
@@ -447,6 +462,7 @@ impl fmt::Debug for ResponseHead {
             .field("content_range", &self.content_range)
             .field("retry_after", &self.retry_after)
             .field("set_cookie_count", &self.set_cookies.len())
+            .field("has_auth_headers", &self.auth_headers.is_some())
             .finish()
     }
 }
@@ -545,6 +561,10 @@ impl Response {
 
     pub fn set_cookies(&self) -> &[SecretValue] {
         self.head.set_cookies()
+    }
+
+    pub fn auth_headers(&self) -> Option<&AuthResponseHeaders> {
+        self.head.auth_headers()
     }
 
     /// Splits this response into its metadata and an incremental bounded stream suitable

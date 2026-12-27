@@ -4,6 +4,8 @@ members = [
     "crates/icloud-types",
     "crates/icloud-policy",
     "crates/icloud-transport",
+    "crates/icloud-session",
+    "crates/icloud-auth",
     "crates/icloud-photos",
 ]
 
@@ -16,6 +18,7 @@ repository = "https://github.com/Shirahemu/AClouDroid"
 
 [workspace.dependencies]
 icloud-policy = { path = "crates/icloud-policy" }
+icloud-session = { path = "crates/icloud-session" }
 icloud-transport = { path = "crates/icloud-transport" }
 icloud-types = { path = "crates/icloud-types" }
 url = "2.5.8"

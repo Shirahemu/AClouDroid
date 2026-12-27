@@ -12,9 +12,10 @@ use icloud_policy::{RequestScope, Violation, validate};
 use icloud_types::{ErrorCode, Region};
 
 use icloud_transport::{
-    AppleHeaderName, BodyLimits, CancellationToken, Request, RequestBody, ResponseEncodingPolicy,
-    SafeHeaderName, SafeHeaders, SecretValue, SessionCredentials, TimeoutConfig, TimeoutStage,
-    TransportConfig, TransportError, filter_public_addrs, is_public_ip,
+    AppleHeaderName, AuthEndpoint, AuthRequest, AuthSessionHeaders, BodyLimits, CancellationToken,
+    Request, RequestBody, ResponseEncodingPolicy, SafeHeaderName, SafeHeaders, SecretValue,
+    SessionCredentials, TimeoutConfig, TimeoutStage, TransportConfig, TransportError,
+    filter_public_addrs, is_public_ip,
 };
 
 const GLOBAL: RequestScope = RequestScope::Session(Region::Global);
@@ -336,4 +337,64 @@ fn cancellation_token_propagates_state_across_clones() {
     token.cancel();
     assert!(token.is_cancelled());
     assert!(clone.is_cancelled());
+}
+
+#[test]
+fn auth_request_enforces_endpoint_method_frame_id_and_scope_separation() -> TestResult {
+    // General Request cannot use RequestScope::Auth.
+    let auth_url = validate(
+        "https://idmsa.apple.com/appleauth/auth/signin/init",
+        RequestScope::Auth,
+    )?;
+    assert_eq!(
+        Request::post(auth_url).build().err(),
+        Some(TransportError::AuthScopeRequiresAuthRequest)
+    );
+
+    // GET auth endpoint rejects body.
+    assert_eq!(
+        AuthRequest::builder(AuthEndpoint::AuthOptions, Region::Global, "frame-1")
+            .body(RequestBody::json(Bytes::from_static(b"{}")))
+            .build()
+            .err(),
+        Some(TransportError::InvalidRequest)
+    );
+
+    // Invalid frame_id (empty or header-injection chars) is rejected.
+    for bad_frame in ["", "frame\r\nX-Evil: 1", "frame with spaces"] {
+        assert_eq!(
+            AuthRequest::builder(AuthEndpoint::AuthOptions, Region::Global, bad_frame)
+                .build()
+                .err(),
+            Some(TransportError::InvalidHeader),
+            "{bad_frame:?}"
+        );
+    }
+
+    // Debug output redacts secrets and body.
+    let req = AuthRequest::builder(
+        AuthEndpoint::SignInComplete,
+        Region::Global,
+        "frame-redaction-1",
+    )
+    .session_headers(
+        AuthSessionHeaders::new()
+            .with_scnt(SecretValue::new("TOPSECRET-SCNT")?)
+            .with_apple_id_session_id(SecretValue::new("TOPSECRET-SID")?),
+    )
+    .body(RequestBody::json(Bytes::from_static(
+        b"{\"m1\":\"TOPSECRET-PROOF\"}",
+    )))
+    .build()?;
+    let dbg = format!("{req:?}");
+    assert!(!dbg.contains("TOPSECRET"));
+    assert_eq!(
+        TransportError::AuthRedirectBlocked.code(),
+        ErrorCode::PolicyViolation
+    );
+    assert_eq!(
+        TransportError::AuthScopeRequiresAuthRequest.code(),
+        ErrorCode::PolicyViolation
+    );
+    Ok(())
 }

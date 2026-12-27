@@ -26,6 +26,7 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tokio_rustls::TlsAcceptor;
 
+use crate::auth::{AuthEndpoint, AuthRequest, AuthSessionHeaders, ICLOUD_WEB_WIDGET_KEY};
 use crate::body::BodySource;
 use crate::cancel::CancellationToken;
 use crate::client::Transport;
@@ -1530,5 +1531,220 @@ async fn typed_content_range_and_bounded_retry_after_parsing() -> TestResult {
     let r_416 = transport.send(Request::get(cdn_url).build()?).await?;
     assert_eq!(r_416.status(), 416);
     assert_eq!(r_416.content_range(), None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn auth_requests_emit_only_allowlisted_headers_and_extract_auth_response_headers()
+-> TestResult {
+    let executor = Arc::new(MockExecutor::new(vec![Box::new(|wire| {
+        assert_eq!(wire.host, "idmsa.apple.com");
+        assert_eq!(wire.port, 443);
+        assert_eq!(wire.method, http::Method::POST);
+        assert_eq!(
+            wire.path_and_query,
+            "/appleauth/auth/signin/complete?isRememberMeEnabled=true"
+        );
+        assert_eq!(
+            wire.headers
+                .get(http::header::ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("https://idmsa.apple.com")
+        );
+        assert_eq!(
+            wire.headers
+                .get(http::header::REFERER)
+                .and_then(|v| v.to_str().ok()),
+            Some("https://idmsa.apple.com/")
+        );
+        assert_eq!(
+            wire.headers
+                .get("x-apple-widget-key")
+                .and_then(|v| v.to_str().ok()),
+            Some(ICLOUD_WEB_WIDGET_KEY)
+        );
+        assert_eq!(
+            wire.headers
+                .get("x-apple-oauth-redirect-uri")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://www.icloud.com.cn")
+        );
+        assert_eq!(
+            wire.headers
+                .get("x-apple-frame-id")
+                .and_then(|v| v.to_str().ok()),
+            Some("frame-synthetic-01")
+        );
+        assert!(wire.headers.get(http::header::COOKIE).is_none());
+        assert!(wire.headers.get(http::header::AUTHORIZATION).is_none());
+
+        let scnt = wire
+            .headers
+            .get("scnt")
+            .ok_or(TransportError::ProtocolError)?;
+        assert!(scnt.is_sensitive());
+        assert_eq!(scnt.to_str().ok(), Some("synthetic-scnt-in"));
+
+        let sid = wire
+            .headers
+            .get("x-apple-id-session-id")
+            .ok_or(TransportError::ProtocolError)?;
+        assert!(sid.is_sensitive());
+        assert_eq!(sid.to_str().ok(), Some("synthetic-sid-in"));
+
+        let mut resp_headers = HeaderMap::new();
+        resp_headers.insert("scnt", HeaderValue::from_static("synthetic-scnt-out"));
+        resp_headers.insert(
+            "x-apple-id-session-id",
+            HeaderValue::from_static("synthetic-sid-out"),
+        );
+        resp_headers.insert(
+            "x-apple-session-token",
+            HeaderValue::from_static("synthetic-sess-tok"),
+        );
+        resp_headers.insert(
+            "x-apple-twosv-trust-token",
+            HeaderValue::from_static("synthetic-trust-tok"),
+        );
+        resp_headers.insert(
+            http::header::SET_COOKIE,
+            HeaderValue::from_static("SHOULD_NOT_BE_COLLECTED=1"),
+        );
+        Ok(WireResponse {
+            status: StatusCode::OK,
+            headers: resp_headers,
+            body: channel_body(vec![Ok(Bytes::from_static(b"{}"))]),
+        })
+    })]));
+
+    let transport = Transport::with_executor(TransportConfig::default(), executor)?;
+    let req = AuthRequest::builder(
+        AuthEndpoint::SignInComplete,
+        Region::MainlandChina,
+        "frame-synthetic-01",
+    )
+    .session_headers(
+        AuthSessionHeaders::new()
+            .with_scnt(SecretValue::new("synthetic-scnt-in")?)
+            .with_apple_id_session_id(SecretValue::new("synthetic-sid-in")?),
+    )
+    .body(RequestBody::json(Bytes::from_static(b"{\"m1\":\"abc\"}")))
+    .build()?;
+
+    let resp = transport.send_auth(req).await?;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.final_scope(), RequestScope::Auth);
+    assert!(resp.set_cookies().is_empty());
+
+    let auth_hdrs = resp.auth_headers().ok_or(TransportError::ProtocolError)?;
+    assert_eq!(
+        auth_hdrs.scnt().map(SecretValue::expose_secret),
+        Some("synthetic-scnt-out")
+    );
+    assert_eq!(
+        auth_hdrs
+            .apple_id_session_id()
+            .map(SecretValue::expose_secret),
+        Some("synthetic-sid-out")
+    );
+    assert_eq!(
+        auth_hdrs
+            .apple_session_token()
+            .map(SecretValue::expose_secret),
+        Some("synthetic-sess-tok")
+    );
+    assert_eq!(
+        auth_hdrs
+            .apple_twosv_trust_token()
+            .map(SecretValue::expose_secret),
+        Some("synthetic-trust-tok")
+    );
+    assert!(!auth_hdrs.has_hashcash_challenge());
+
+    let dbg = format!("{auth_hdrs:?}");
+    assert!(!dbg.contains("synthetic-scnt-out"));
+    assert!(!dbg.contains("synthetic-sess-tok"));
+    assert!(!dbg.contains("synthetic-trust-tok"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn auth_requests_reject_all_redirects_without_following() -> TestResult {
+    for status in [
+        StatusCode::MOVED_PERMANENTLY,
+        StatusCode::FOUND,
+        StatusCode::SEE_OTHER,
+        StatusCode::TEMPORARY_REDIRECT,
+        StatusCode::PERMANENT_REDIRECT,
+    ] {
+        let executor = Arc::new(MockExecutor::new(vec![redirect_response(
+            status,
+            "https://idmsa.apple.com/appleauth/auth",
+        )]));
+        let transport = Transport::with_executor(TransportConfig::default(), executor.clone())?;
+        let req = AuthRequest::builder(
+            AuthEndpoint::SignInInit,
+            Region::Global,
+            "frame-redirect-test",
+        )
+        .body(RequestBody::json(Bytes::from_static(b"{\"a\":\"abc\"}")))
+        .build()?;
+
+        let err = transport.send_auth(req).await.err();
+        assert_eq!(err, Some(TransportError::AuthRedirectBlocked), "{status}");
+        assert_eq!(executor.recorded().len(), 1, "must not follow redirect");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn auth_response_headers_are_isolated_from_session_and_cookie_free_and_detect_hashcash()
+-> TestResult {
+    // 1. Hashcash challenge headers are flagged without exposing values.
+    let hc_executor = Arc::new(MockExecutor::new(vec![Box::new(|_| {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-apple-hc-bits", HeaderValue::from_static("12"));
+        headers.insert(
+            "x-apple-hc-challenge",
+            HeaderValue::from_static("SECRET-HC-NONCE"),
+        );
+        Ok(WireResponse {
+            status: StatusCode::FORBIDDEN,
+            headers,
+            body: channel_body(vec![Ok(Bytes::from_static(b"{}"))]),
+        })
+    })]));
+    let hc_transport = Transport::with_executor(TransportConfig::default(), hc_executor)?;
+    let hc_req = AuthRequest::builder(AuthEndpoint::SignInInit, Region::Global, "frame-hc")
+        .body(RequestBody::json(Bytes::from_static(b"{}")))
+        .build()?;
+    let hc_resp = hc_transport.send_auth(hc_req).await?;
+    let hc_hdrs = hc_resp
+        .auth_headers()
+        .ok_or(TransportError::ProtocolError)?;
+    assert!(hc_hdrs.has_hashcash_challenge());
+    assert!(!format!("{hc_hdrs:?}").contains("SECRET-HC-NONCE"));
+
+    // 2. Session-scoped responses never expose auth_headers.
+    let sess_executor = Arc::new(MockExecutor::new(vec![Box::new(|_| {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-apple-session-token",
+            HeaderValue::from_static("should-be-ignored-in-session-scope"),
+        );
+        Ok(WireResponse {
+            status: StatusCode::OK,
+            headers,
+            body: channel_body(vec![Ok(Bytes::from_static(b"{}"))]),
+        })
+    })]));
+    let sess_transport = Transport::with_executor(TransportConfig::default(), sess_executor)?;
+    let sess_req = Request::get(validate(
+        "https://setup.icloud.com/setup/ws/1/validate",
+        GLOBAL,
+    )?)
+    .build()?;
+    let sess_resp = sess_transport.send(sess_req).await?;
+    assert!(sess_resp.auth_headers().is_none());
     Ok(())
 }

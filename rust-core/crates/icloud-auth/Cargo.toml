@@ -1,0 +1,29 @@
+[package]
+name = "icloud-auth"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "IDMS Web SRP-6a and typed 2FA authentication state machine for the AClouDroid Rust suite."
+
+[dependencies]
+aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys", "alloc"] }
+base64 = "0.22"
+bytes = "1.10"
+crypto-bigint = { version = "0.6.1", default-features = false, features = ["zeroize"] }
+icloud-policy.workspace = true
+icloud-session.workspace = true
+icloud-transport.workspace = true
+icloud-types.workspace = true
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+subtle = "2.6"
+tokio = { version = "1.44", features = ["macros", "rt", "sync", "time"] }
+zeroize = "1.8"
+
+[dev-dependencies]
+tokio = { version = "1.44", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+
+[lints]
+workspace = true

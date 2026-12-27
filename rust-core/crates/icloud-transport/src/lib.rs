@@ -6,6 +6,7 @@
 //! header stripping, finite timeouts, cooperative cancellation, and bounded response reading.
 #![forbid(unsafe_code)]
 
+mod auth;
 mod body;
 mod cancel;
 mod client;
@@ -19,6 +20,10 @@ mod request;
 #[cfg(test)]
 mod tests;
 
+pub use crate::auth::{
+    AuthEndpoint, AuthMethod, AuthRequest, AuthRequestBuilder, AuthResponseHeaders,
+    AuthSessionHeaders, ICLOUD_WEB_WIDGET_KEY,
+};
 pub use crate::body::{
     BoundedResponseStream, ContentRange, MAX_RETRY_AFTER, Response, ResponseHead,
 };

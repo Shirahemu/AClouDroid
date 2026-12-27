@@ -9,6 +9,7 @@ use http::{HeaderMap, StatusCode};
 use icloud_policy::{RequestScope, ValidatedUrl};
 use tokio::time::Instant;
 
+use crate::auth::AuthRequest;
 use crate::body::{
     ContentEncoding, Response, ResponseHead, StreamConfig, parse_content_length,
     parse_content_range,
@@ -72,6 +73,9 @@ impl Transport {
         } = request;
 
         // Re-check scope/credential and body limits defensively before any network I/O.
+        if matches!(url.scope(), RequestScope::Auth) {
+            return Err(TransportError::AuthScopeRequiresAuthRequest);
+        }
         if matches!(url.scope(), RequestScope::CookieFree) && credentials.is_some() {
             return Err(TransportError::CredentialsNotAllowedInScope);
         }
@@ -213,6 +217,104 @@ impl Transport {
             );
         }
     }
+
+    /// Executes a narrowly scoped Apple IDMS authentication request.
+    ///
+    /// - Only accepts [`AuthRequest`] targeting allowlisted `idmsa.apple.com` endpoints.
+    /// - Never attaches session cookies or arbitrary headers.
+    /// - Rejects all redirects fail-closed (`AuthRedirectBlocked`) so authentication
+    ///   secrets and bodies can never be replayed or downgraded across hops.
+    pub async fn send_auth(&self, request: AuthRequest) -> Result<Response, TransportError> {
+        if !request.url.allows_auth_headers() {
+            return Err(TransportError::AuthScopeRequiresAuthRequest);
+        }
+        if !request.method().allows_body() && !request.body.is_empty() {
+            return Err(TransportError::InvalidRequest);
+        }
+        if request.body.len() > self.config.limits.max_request_bytes {
+            return Err(TransportError::RequestBodyTooLarge);
+        }
+
+        let total_deadline = Instant::now()
+            .checked_add(self.config.timeouts.total)
+            .ok_or(TransportError::InvalidRequest)?;
+
+        if request.cancel.is_cancelled() {
+            return Err(TransportError::Cancelled);
+        }
+
+        let encoding_policy = request.encoding_policy;
+        let max_response_bytes = request.max_response_bytes;
+        let cancel = request.cancel.clone();
+        let url_scope = request.url.scope();
+        let wire_req = build_auth_wire_request(&request)?;
+
+        // Drop auth request secrets immediately before awaiting network I/O.
+        drop(request);
+
+        let wire_resp = self
+            .executor
+            .execute(
+                wire_req,
+                self.config.timeouts,
+                total_deadline,
+                cancel.clone(),
+            )
+            .await?;
+
+        if is_redirect_status(wire_resp.status) {
+            drop(wire_resp.body);
+            return Err(TransportError::AuthRedirectBlocked);
+        }
+
+        let encoding = ContentEncoding::from_headers(&wire_resp.headers)?;
+        if encoding_policy == ResponseEncodingPolicy::IdentityOnly
+            && encoding != ContentEncoding::Identity
+        {
+            drop(wire_resp.body);
+            return Err(TransportError::UnsupportedEncoding);
+        }
+
+        let content_length = parse_content_length(&wire_resp.headers)?;
+        let status_code = wire_resp.status.as_u16();
+        let is_non_2xx = !(200..=299).contains(&status_code);
+        let is_bodiless = status_code == 204 || status_code == 304;
+
+        let ceiling = if is_non_2xx {
+            self.config
+                .limits
+                .max_error_response_bytes
+                .min(self.config.limits.max_response_bytes)
+        } else {
+            self.config.limits.max_response_bytes
+        };
+        let effective_max_bytes = match max_response_bytes {
+            Some(override_max) => override_max.min(ceiling),
+            None => ceiling,
+        };
+
+        let head = ResponseHead::from_http(
+            status_code,
+            &wire_resp.headers,
+            url_scope,
+            0,
+            content_length,
+            None,
+        );
+
+        Response::new(
+            head,
+            wire_resp.body,
+            StreamConfig {
+                encoding,
+                max_bytes: effective_max_bytes,
+                is_bodiless,
+                body_idle_timeout: self.config.timeouts.body_idle,
+                total_deadline,
+                cancel,
+            },
+        )
+    }
 }
 
 impl fmt::Debug for Transport {
@@ -299,6 +401,51 @@ fn build_wire_request(
         path_and_query,
         headers,
         body: body_bytes,
+    })
+}
+
+fn build_auth_wire_request(request: &AuthRequest) -> Result<WireRequest, TransportError> {
+    let parsed = request.url.url();
+    let host = parsed
+        .host_str()
+        .ok_or(TransportError::Policy(icloud_policy::Violation::Malformed))?
+        .to_owned();
+    let port = parsed
+        .port_or_known_default()
+        .ok_or(TransportError::Policy(icloud_policy::Violation::Port))?;
+
+    let mut path_and_query = parsed.path().to_owned();
+    if path_and_query.is_empty() {
+        path_and_query.push('/');
+    }
+    if let Some(query) = parsed.query() {
+        path_and_query.push('?');
+        path_and_query.push_str(query);
+    }
+
+    let mut headers = HeaderMap::new();
+    let accept_encoding = match request.encoding_policy {
+        ResponseEncodingPolicy::AllowGzip => HeaderValue::from_static("gzip, identity"),
+        ResponseEncodingPolicy::IdentityOnly => HeaderValue::from_static("identity"),
+    };
+    headers.insert(HeaderName::from_static("accept-encoding"), accept_encoding);
+
+    if let Some(content_type) = request.body.content_type() {
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static(content_type),
+        );
+    }
+
+    request.write_allowlisted_headers(&mut headers)?;
+
+    Ok(WireRequest {
+        method: request.method().to_http(),
+        host,
+        port,
+        path_and_query,
+        headers,
+        body: request.body.as_bytes(),
     })
 }
 
