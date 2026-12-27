@@ -1,12 +1,16 @@
 package app.acloudroid.suite.design.components
 
 import androidx.annotation.StringRes
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.calculateEndPadding
+import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -23,14 +27,21 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
 import app.acloudroid.suite.design.R
+import app.acloudroid.suite.design.theme.SuiteSpacing
+import java.util.Locale
 
 /**
  * Typed navigation destination rendered by [SuiteAppShell].
@@ -50,8 +61,13 @@ data class SuiteDestination(
  *
  * Automatically switches between a bottom [NavigationBar] on compact widths (< 600dp) and a
  * side [NavigationRail] on medium/expanded widths (>= 600dp) whenever at least two destinations
- * are provided. Receives all state and callbacks from the host app without owning navigation
- * backstacks or business logic.
+ * are provided.
+ *
+ * Floating action button placement:
+ * - [floatingActionButton] is always rendered by the [Scaffold] independently of [railHeader]
+ *   unless [railFloatingActionButton] is explicitly provided on rail widths.
+ * - Supply [railFloatingActionButton] only when you want a dedicated rail-hosted FAB on
+ *   medium/expanded screens instead of the scaffold FAB.
  */
 @Composable
 fun SuiteAppShell(
@@ -62,11 +78,14 @@ fun SuiteAppShell(
     windowSizeOverride: SuiteWindowSize? = null,
     topBar: @Composable () -> Unit = {},
     floatingActionButton: @Composable () -> Unit = {},
+    railFloatingActionButton: (@Composable () -> Unit)? = null,
     snackbarHost: @Composable () -> Unit = {},
     railHeader: @Composable (() -> Unit)? = null,
     contentWindowInsets: WindowInsets = WindowInsets.safeDrawing,
     content: @Composable (PaddingValues) -> Unit,
 ) {
+    val layoutDirection = LocalLayoutDirection.current
+
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
         val effectiveWidthDp = when (windowSizeOverride) {
             SuiteWindowSize.Compact -> 360
@@ -78,6 +97,8 @@ fun SuiteAppShell(
             widthDp = effectiveWidthDp,
             destinationCount = destinations.size,
         )
+        val useDedicatedRailFab =
+            navigationType == SuiteNavigationType.NavigationRail && railFloatingActionButton != null
 
         Scaffold(
             modifier = Modifier.fillMaxSize(),
@@ -92,7 +113,7 @@ fun SuiteAppShell(
                 }
             },
             floatingActionButton = {
-                if (navigationType != SuiteNavigationType.NavigationRail || railHeader == null) {
+                if (!useDedicatedRailFab) {
                     floatingActionButton()
                 }
             },
@@ -102,21 +123,30 @@ fun SuiteAppShell(
             contentColor = MaterialTheme.colorScheme.onBackground,
         ) { innerPadding ->
             if (navigationType == SuiteNavigationType.NavigationRail) {
+                val railStartInset = innerPadding.calculateStartPadding(layoutDirection)
+                val contentPadding = PaddingValues(
+                    start = 0.dp,
+                    top = innerPadding.calculateTopPadding(),
+                    end = innerPadding.calculateEndPadding(layoutDirection),
+                    bottom = innerPadding.calculateBottomPadding(),
+                )
                 Row(modifier = Modifier.fillMaxSize()) {
                     SuiteSideNavigationRail(
                         destinations = destinations,
                         selectedDestinationId = selectedDestinationId,
                         onDestinationSelected = onDestinationSelected,
                         header = railHeader,
+                        railFloatingActionButton = railFloatingActionButton,
                         modifier = Modifier
                             .fillMaxHeight()
                             .padding(
+                                start = railStartInset,
                                 top = innerPadding.calculateTopPadding(),
                                 bottom = innerPadding.calculateBottomPadding(),
                             ),
                     )
                     Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
-                        content(innerPadding)
+                        content(contentPadding)
                     }
                 }
             } else {
@@ -171,11 +201,26 @@ private fun SuiteSideNavigationRail(
     selectedDestinationId: String?,
     onDestinationSelected: ((SuiteDestination) -> Unit)?,
     header: @Composable (() -> Unit)?,
+    railFloatingActionButton: (@Composable () -> Unit)?,
     modifier: Modifier = Modifier,
 ) {
+    val combinedHeader: (@Composable () -> Unit)? = if (header != null || railFloatingActionButton != null) {
+        {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(SuiteSpacing.sm),
+            ) {
+                header?.invoke()
+                railFloatingActionButton?.invoke()
+            }
+        }
+    } else {
+        null
+    }
+
     NavigationRail(
         modifier = modifier.testTag("suite_navigation_rail"),
-        header = header?.let { { it() } },
+        header = combinedHeader?.let { { it() } },
     ) {
         Spacer(modifier = Modifier.weight(0.1f, fill = false))
         destinations.forEach { destination ->
@@ -213,21 +258,31 @@ private fun SuiteDestinationIcon(
     destination: SuiteDestination,
     selected: Boolean,
 ) {
-    val count = destination.badgeCount?.takeIf { it > 0 }
+    val configuration = LocalConfiguration.current
+    val locale = if (configuration.locales.isEmpty) Locale.getDefault() else configuration.locales[0]
+    val formattedBadge = destination.badgeCount?.let { SuiteBadgeFormatter.format(it, locale = locale) }
     val iconVector = if (selected) destination.selectedIcon else destination.icon
-    if (count != null) {
-        val badgeText = if (count > 99) "99+" else count.toString()
-        val badgeDescription = if (count > 99) {
-            stringResource(R.string.suite_design_nav_badge_overflow)
+
+    if (formattedBadge != null) {
+        val badgeText = if (formattedBadge.isOverflow) {
+            stringResource(
+                R.string.suite_design_nav_badge_overflow_short,
+                formattedBadge.displayCountText,
+            )
         } else {
-            stringResource(R.string.suite_design_nav_badge_count, count)
+            formattedBadge.displayCountText
         }
+        val badgeDescription = pluralStringResource(
+            id = R.plurals.suite_design_nav_badge_count,
+            count = formattedBadge.rawCount,
+            formattedBadge.exactCountText,
+        )
         BadgedBox(
             badge = {
                 Badge(
-                    modifier = Modifier.semantics {
-                        contentDescription = badgeDescription
-                    },
+                    modifier = Modifier
+                        .testTag("suite_nav_badge_${destination.id}")
+                        .semantics { contentDescription = badgeDescription },
                 ) {
                     Text(text = badgeText)
                 }

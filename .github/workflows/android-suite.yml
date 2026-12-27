@@ -1,0 +1,91 @@
+name: Android Suite verification
+on:
+  push:
+    branches: [rust-suite, "agent/material-ui-*"]
+    paths:
+      - "android-suite/**"
+      - ".github/workflows/android-suite.yml"
+      - "gradlew"
+      - "gradle/wrapper/**"
+  pull_request:
+    paths:
+      - "android-suite/**"
+      - ".github/workflows/android-suite.yml"
+      - "gradlew"
+      - "gradle/wrapper/**"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  design:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
+        with:
+          cmdline-tools-version: '17093898'
+          packages: platform-tools
+          log-accepted-android-sdk-licenses: false
+      - name: Install pinned Android SDK packages
+        run: sdkmanager 'platforms;android-37.0' 'build-tools;36.0.0' 'build-tools;37.0.0'
+      - name: Build, unit test, lint, and compile instrumentation tests
+        run: |
+          ./gradlew -p android-suite --no-daemon --max-workers=1 \
+            :design:assembleDebug \
+            :design:assembleRelease \
+            :design:testDebugUnitTest \
+            :design:lintDebug \
+            :design:assembleDebugAndroidTest
+      - name: Enforce zero permissions and zero exported components in merged release manifest
+        run: |
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          import zipfile
+          from pathlib import Path
+
+          ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
+          FORBIDDEN_PERMS = {"uses-permission", "uses-permission-sdk-23", "permission", "permission-tree", "permission-group"}
+          COMPONENT_TAGS = {"activity", "activity-alias", "service", "receiver", "provider"}
+
+          def check_manifest(label: str, xml_bytes: bytes) -> None:
+              root = ET.fromstring(xml_bytes)
+              for elem in root.iter():
+                  tag = elem.tag.split("}")[-1]
+                  if tag in FORBIDDEN_PERMS:
+                      raise AssertionError(f"{label}: forbidden permission element <{tag}>")
+                  if tag in COMPONENT_TAGS:
+                      exported = elem.attrib.get(f"{ANDROID_NS}exported")
+                      raise AssertionError(
+                          f"{label}: unexpected Android component <{tag}> (exported={exported!r})"
+                      )
+                  if elem.attrib.get(f"{ANDROID_NS}exported") == "true":
+                      raise AssertionError(f"{label}: element <{tag}> sets android:exported=true")
+              print(f"{label}: verified 0 permissions and 0 exported components.")
+
+          merged_candidates = sorted(
+              Path("android-suite/design/build/intermediates/merged_manifest/release").rglob("AndroidManifest.xml")
+          )
+          if not merged_candidates:
+              raise AssertionError("Merged release AndroidManifest.xml not found")
+          for path in merged_candidates:
+              check_manifest(str(path), path.read_bytes())
+
+          aar_path = Path("android-suite/design/build/outputs/aar/design-release.aar")
+          if not aar_path.is_file():
+              raise AssertionError(f"Release AAR not found at {aar_path}")
+          with zipfile.ZipFile(aar_path) as zf:
+              check_manifest(f"{aar_path}!AndroidManifest.xml", zf.read("AndroidManifest.xml"))
+          PY
+      - name: Run instrumentation tests when an emulator/device is attached
+        run: |
+          if command -v adb >/dev/null 2>&1 && adb devices | awk 'NR>1 && $2=="device" {found=1} END {exit !found}'; then
+            ./gradlew -p android-suite --no-daemon --max-workers=1 :design:connectedDebugAndroidTest
+          else
+            echo "No Android emulator/device attached on runner; instrumentation tests were compiled via :design:assembleDebugAndroidTest but not executed."
+          fi

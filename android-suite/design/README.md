@@ -22,7 +22,7 @@ This module is strictly a UI library:
 Run from the repository root:
 
 ```sh
-./gradlew -p android-suite --no-daemon :design:assembleDebug
+./gradlew -p android-suite --no-daemon :design:assembleDebug :design:assembleRelease
 ./gradlew -p android-suite --no-daemon :design:testDebugUnitTest
 ./gradlew -p android-suite --no-daemon :design:lintDebug
 ```
@@ -34,6 +34,8 @@ To compile (or run on a connected Android emulator/device) the Compose instrumen
 ./gradlew -p android-suite --no-daemon :design:connectedDebugAndroidTest
 ```
 
+A dedicated CI workflow (`.github/workflows/android-suite.yml`) runs these tasks with pinned JDK 25 / SDK `platforms;android-37.0` / Build Tools `36.0.0` & `37.0.0`, verifies that the merged release manifest and `design-release.aar` contain zero permissions and zero exported components, and clearly distinguishes instrumentation compilation (`assembleDebugAndroidTest`) from emulator execution (`connectedDebugAndroidTest`).
+
 ## Dependency Decisions
 
 Versions in `android-suite/gradle/libs.versions.toml` are aligned with the root repository's verified toolchain:
@@ -42,8 +44,9 @@ Versions in `android-suite/gradle/libs.versions.toml` are aligned with the root 
 | --- | --- | --- |
 | Android Gradle Plugin (`com.android.library`) | `9.4.1` | Matches root AGP; uses AGP 9 built-in Kotlin support without legacy `kotlin-android`. |
 | Kotlin Compose Compiler (`org.jetbrains.kotlin.plugin.compose`) | `2.4.20` | Matches root Kotlin toolchain. |
-| Jetpack Compose BOM (`androidx.compose:compose-bom`) | `2026.09.00` | Matches root Compose BOM; manages `foundation`, `ui`, `ui-graphics`, `material3`, `material-icons-extended`, and `ui-test-junit4` consistently without pinning an alpha Material 3 override. |
+| Jetpack Compose BOM (`androidx.compose:compose-bom`) | `2026.09.00` | Declared with `api(platform(...))`, `debugImplementation(platform(...))`, and `androidTestImplementation(platform(...))` so `foundation`, `ui`, `ui-graphics`, `material3`, `material-icons-core`, `material-icons-extended`, `ui-tooling`, `ui-test-manifest`, and `ui-test-junit4` all resolve consistently from Google Maven. |
 | `androidx.activity:activity-compose` | `1.13.0` | Provides `enableEdgeToEdge` and `SystemBarStyle` for host-app system bar integration. |
+| `androidx.lifecycle:lifecycle-runtime-ktx` | `2.11.0` | Explicit lifecycle/savedstate alignment with `activity-compose:1.13.0` and root toolchain. |
 | `androidx.core:core-ktx` | `1.15.0` | Standard AndroidX core extensions. |
 | `junit:junit` / `androidx.test.ext:junit` / `espresso-core` | `4.13.2` / `1.2.1` / `3.6.1` | Standard JVM and Android instrumentation test runners. |
 
@@ -69,7 +72,7 @@ All components are stateless, receive typed `@Immutable` state and explicit call
 | Component | Package | Key State / Callbacks |
 | --- | --- | --- |
 | `SuiteTheme` | `...design.theme` | `themeMode`, `dynamicColor`, `contrastMode`, `reducedMotion`, `applyEdgeToEdge` |
-| `SuiteAppShell` | `...design.components` | `destinations: List<SuiteDestination>`, `selectedDestinationId`, `onDestinationSelected`, `windowSizeOverride`, `topBar`, `floatingActionButton`, `snackbarHost`, `railHeader` |
+| `SuiteAppShell` | `...design.components` | `destinations: List<SuiteDestination>`, `selectedDestinationId`, `onDestinationSelected`, `windowSizeOverride`, `topBar`, `floatingActionButton` (independent of `railHeader`), `railFloatingActionButton`, `snackbarHost`, `railHeader`, `contentWindowInsets` |
 | `SuiteTopAppBar` | `...design.components` | `title`, `subtitle`, `navigationAction: SuiteIconAction?`, `actions: List<SuiteIconAction>`, `scrollBehavior` |
 | `SuiteLoadingState` | `...design.components` | `title`, `message`, `progress: Float?`, `onCancel: (() -> Unit)?` |
 | `SuiteEmptyState` | `...design.components` | `icon`, `title`, `message`, `primaryAction`, `secondaryAction` |
@@ -95,7 +98,9 @@ Each independent app module (e.g., future `:photos`, `:drive`, `:notes`, `:calen
 
 ## English Localization & RTL Strategy
 
-- `design/src/main/res/values/strings.xml` provides the mandatory, complete English default for all built-in labels, status badges, and TalkBack descriptions.
+- `design/src/main/res/values/strings.xml` provides the mandatory, complete English default for all built-in labels, plurals, status badges, and TalkBack descriptions.
+- Navigation badges use `SuiteBadgeFormatter` (`java.text.NumberFormat.getIntegerInstance(locale)`) with localized overflow formatting (`suite_design_nav_badge_overflow_short`) and `<plurals name="suite_design_nav_badge_count">` so TalkBack announces the exact formatted count even when visual display caps at `99+`.
+- `SuiteResourcesTest` audits production source files separately from `preview/` to prevent hardcoded visible UI literals from entering production components.
 - Every resource key is prefixed with `suite_design_` to prevent collisions with host app resources and allow clean future translations (for example, `values-ru/strings.xml`).
 - No hardcoded CJK text or raw exception strings appear in UI resources or defaults.
 - Directional icons use `Icons.AutoMirrored.Rounded.*` and layouts use `Start`/`End` spacing for RTL compatibility.

@@ -9,8 +9,11 @@
     <!-- Navigation and Top App Bar -->
     <string name="suite_design_nav_back">Navigate up</string>
     <string name="suite_design_nav_more_options">More options</string>
-    <string name="suite_design_nav_badge_count">%1$d notifications</string>
-    <string name="suite_design_nav_badge_overflow">99+ notifications</string>
+    <string name="suite_design_nav_badge_overflow_short">%1$s+</string>
+    <plurals name="suite_design_nav_badge_count">
+        <item quantity="one">%1$s notification</item>
+        <item quantity="other">%1$s notifications</item>
+    </plurals>
 
     <!-- Loading state -->
     <string name="suite_design_loading_title">Loading</string>
