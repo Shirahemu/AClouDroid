@@ -28,4 +28,4 @@ pub use crate::error::{TimeoutStage, TransportError};
 pub use crate::headers::{
     AppleHeaderName, SafeHeaderName, SafeHeaders, SecretValue, SessionCredentials,
 };
-pub use crate::request::{Method, Request, RequestBody, RequestBuilder};
+pub use crate::request::{Method, Request, RequestBody, RequestBuilder, ResponseEncodingPolicy};

@@ -1,7 +1,8 @@
 //! Public-API contract tests for `icloud-transport`.
 //!
-//! Exercises header validation, forbidden overrides, credential redaction, DNS IP
-//! classification, scope enforcement, and error redaction without any test-only hooks.
+//! Exercises header validation, forbidden overrides, credential and SafeHeaders redaction,
+//! adversarial timeout bounds, DNS IP classification, scope enforcement, and error redaction
+//! without any test-only hooks.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
@@ -11,13 +12,15 @@ use icloud_policy::{RequestScope, Violation, validate};
 use icloud_types::{ErrorCode, Region};
 
 use icloud_transport::{
-    AppleHeaderName, BodyLimits, CancellationToken, Request, RequestBody, SafeHeaderName,
-    SafeHeaders, SecretValue, SessionCredentials, TimeoutConfig, TimeoutStage, TransportConfig,
-    TransportError, filter_public_addrs, is_public_ip,
+    AppleHeaderName, BodyLimits, CancellationToken, Request, RequestBody, ResponseEncodingPolicy,
+    SafeHeaderName, SafeHeaders, SecretValue, SessionCredentials, TimeoutConfig, TimeoutStage,
+    TransportConfig, TransportError, filter_public_addrs, is_public_ip,
 };
 
 const GLOBAL: RequestScope = RequestScope::Session(Region::Global);
 const COOKIE_FREE: RequestScope = RequestScope::CookieFree;
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 #[test]
 fn forbidden_header_overrides_and_header_injection_are_rejected() {
@@ -87,8 +90,35 @@ fn apple_header_name_requires_apple_or_icloud_prefix() -> Result<(), TransportEr
 }
 
 #[test]
-fn credentials_request_body_and_errors_are_redacted_in_debug_and_display()
--> Result<(), Box<dyn std::error::Error>> {
+fn safe_headers_debug_redacts_values_and_cross_origin_allowlist_is_minimal()
+-> Result<(), TransportError> {
+    let mut headers = SafeHeaders::new();
+    headers.insert(SafeHeaderName::Accept, "application/json")?;
+    headers.insert(SafeHeaderName::Range, "bytes=0-1023")?;
+    headers.insert(SafeHeaderName::IfMatch, "\"SECRET-ETAG-1\"")?;
+    headers.insert(SafeHeaderName::IfNoneMatch, "\"SECRET-ETAG-2\"")?;
+    headers.insert(SafeHeaderName::AcceptLanguage, "en-US-PRIVATE-LOCALE")?;
+    headers.insert(SafeHeaderName::UserAgent, "PRIVATE-UA-STRING")?;
+
+    let dbg = format!("{headers:?}");
+    assert!(dbg.contains("accept"));
+    assert!(dbg.contains("if-match"));
+    assert!(!dbg.contains("SECRET-ETAG-1"));
+    assert!(!dbg.contains("SECRET-ETAG-2"));
+    assert!(!dbg.contains("PRIVATE-LOCALE"));
+    assert!(!dbg.contains("PRIVATE-UA-STRING"));
+
+    let cross = headers.retain_cross_origin();
+    let retained: Vec<SafeHeaderName> = cross.iter().map(|(k, _)| k).collect();
+    assert_eq!(
+        retained,
+        vec![SafeHeaderName::Accept, SafeHeaderName::Range]
+    );
+    Ok(())
+}
+
+#[test]
+fn credentials_request_body_and_errors_are_redacted() -> TestResult {
     let secret = SecretValue::new("TOPSECRET-SESSION-COOKIE-VALUE")?;
     assert!(!format!("{secret:?}").contains("TOPSECRET"));
 
@@ -107,11 +137,14 @@ fn credentials_request_body_and_errors_are_redacted_in_debug_and_display()
         GLOBAL,
     )?;
     let req = Request::post(url)
+        .header(SafeHeaderName::IfMatch, "\"TOPSECRET-ETAG\"")?
         .credentials(creds)
         .body(RequestBody::json(Bytes::from_static(
             b"{\"password\":\"TOPSECRET-BODY\"}",
         )))
+        .identity_only()
         .build()?;
+    assert_eq!(req.encoding_policy(), ResponseEncodingPolicy::IdentityOnly);
     let req_dbg = format!("{req:?}");
     assert!(!req_dbg.contains("TOPSECRET"));
 
@@ -141,9 +174,11 @@ fn credentials_request_body_and_errors_are_redacted_in_debug_and_display()
 }
 
 #[test]
-fn request_builder_rejects_invalid_scope_and_method_combinations()
--> Result<(), Box<dyn std::error::Error>> {
-    let cookie_free_url = validate("https://cvws.icloud-content.com/asset?sig=fake", COOKIE_FREE)?;
+fn request_builder_rejects_invalid_scope_and_method_combinations() -> TestResult {
+    let cookie_free_url = validate(
+        "https://cvws.icloud-content.com/asset?sig=fake",
+        COOKIE_FREE,
+    )?;
     assert_eq!(
         Request::get(cookie_free_url)
             .credentials(SessionCredentials::new())
@@ -171,21 +206,49 @@ fn request_builder_rejects_invalid_scope_and_method_combinations()
 }
 
 #[test]
-fn transport_config_rejects_zero_timeouts_or_excessive_redirects() {
+fn adversarial_deadlines_and_invalid_config_are_rejected_without_panic() {
     let mut cfg = TransportConfig::default();
     assert!(cfg.validate().is_ok());
 
     cfg.max_redirects = TransportConfig::MAX_ALLOWED_REDIRECTS + 1;
     assert_eq!(cfg.validate(), Err(TransportError::InvalidRequest));
 
-    let zero_timeout = TransportConfig {
-        timeouts: TimeoutConfig {
+    for bad_timeout in [
+        TimeoutConfig {
             connect: Duration::ZERO,
             ..TimeoutConfig::default()
         },
-        ..TransportConfig::default()
-    };
-    assert_eq!(zero_timeout.validate(), Err(TransportError::InvalidRequest));
+        TimeoutConfig {
+            total: Duration::ZERO,
+            ..TimeoutConfig::default()
+        },
+        TimeoutConfig {
+            dns: Duration::MAX,
+            ..TimeoutConfig::default()
+        },
+        TimeoutConfig {
+            total: Duration::MAX,
+            ..TimeoutConfig::default()
+        },
+        TimeoutConfig {
+            total: Duration::from_secs(u64::MAX),
+            ..TimeoutConfig::default()
+        },
+        TimeoutConfig {
+            response_headers: TimeoutConfig::MAX_STAGE_TIMEOUT + Duration::from_secs(1),
+            ..TimeoutConfig::default()
+        },
+        TimeoutConfig {
+            total: TimeoutConfig::MAX_TOTAL_TIMEOUT + Duration::from_secs(1),
+            ..TimeoutConfig::default()
+        },
+    ] {
+        let bad_cfg = TransportConfig {
+            timeouts: bad_timeout,
+            ..TransportConfig::default()
+        };
+        assert_eq!(bad_cfg.validate(), Err(TransportError::InvalidRequest));
+    }
 
     let zero_limit = TransportConfig {
         limits: BodyLimits {
@@ -198,59 +261,52 @@ fn transport_config_rejects_zero_timeouts_or_excessive_redirects() {
 }
 
 #[test]
-fn dns_ip_classification_blocks_all_non_public_ranges_and_allows_public()
--> Result<(), TransportError> {
+fn dns_ip_classification_blocks_non_public_and_allows_public() -> Result<(), TransportError> {
     let blocked: &[IpAddr] = &[
         IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)),
         IpAddr::V4(Ipv4Addr::new(0, 1, 2, 3)),
         IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-        IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)), // CGNAT
+        IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)),
         IpAddr::V4(Ipv4Addr::new(100, 127, 255, 254)),
         IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
-        IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)), // link-local / IMDS
+        IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
         IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1)),
-        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),       // TEST-NET-1
+        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
         IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
-        IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)),      // benchmarking
-        IpAddr::V4(Ipv4Addr::new(224, 0, 0, 1)),       // multicast
-        IpAddr::V4(Ipv4Addr::new(240, 0, 0, 1)),       // reserved
-        IpAddr::V4(Ipv4Addr::new(255, 255, 255, 255)), // broadcast
+        IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)),
+        IpAddr::V4(Ipv4Addr::new(224, 0, 0, 1)),
+        IpAddr::V4(Ipv4Addr::new(240, 0, 0, 1)),
+        IpAddr::V4(Ipv4Addr::new(255, 255, 255, 255)),
         IpAddr::V6(Ipv6Addr::UNSPECIFIED),
         IpAddr::V6(Ipv6Addr::LOCALHOST),
-        IpAddr::V6(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 1)), // ULA
-        IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)), // link-local
-        IpAddr::V6(Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1)), // multicast
-        IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1)), // documentation
-        // IPv4-mapped IPv6 non-public variants
+        IpAddr::V6(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 1)),
+        IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)),
+        IpAddr::V6(Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1)),
+        IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1)),
         IpAddr::V6(Ipv4Addr::new(127, 0, 0, 1).to_ipv6_mapped()),
         IpAddr::V6(Ipv4Addr::new(10, 0, 0, 1).to_ipv6_mapped()),
         IpAddr::V6(Ipv4Addr::new(100, 64, 0, 1).to_ipv6_mapped()),
         IpAddr::V6(Ipv4Addr::new(169, 254, 169, 254).to_ipv6_mapped()),
-        // NAT64 wrapping non-public IPv4
         IpAddr::V6(Ipv6Addr::new(0x0064, 0xff9b, 0, 0, 0, 0, 0x7f00, 0x0001)),
         IpAddr::V6(Ipv6Addr::new(0x0064, 0xff9b, 1, 0, 0, 0, 0x11fd, 0x900a)),
     ];
 
     for ip in blocked {
-        assert!(!is_public_ip(*ip), "expected non-public IP to be blocked: {ip}");
+        assert!(!is_public_ip(*ip), "expected non-public IP blocked: {ip}");
     }
 
     let allowed: &[IpAddr] = &[
         IpAddr::V4(Ipv4Addr::new(17, 253, 144, 10)),
         IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
         IpAddr::V6(Ipv6Addr::new(0x2620, 0x0149, 0x0a44, 0, 0, 0, 0, 1)),
-        // IPv4-mapped public IPv4
         IpAddr::V6(Ipv4Addr::new(17, 253, 144, 10).to_ipv6_mapped()),
-        // NAT64 well-known prefix wrapping public IPv4 (17.253.144.10)
         IpAddr::V6(Ipv6Addr::new(0x0064, 0xff9b, 0, 0, 0, 0, 0x11fd, 0x900a)),
     ];
 
     for ip in allowed {
-        assert!(is_public_ip(*ip), "expected public IP to be allowed: {ip}");
+        assert!(is_public_ip(*ip), "expected public IP allowed: {ip}");
     }
 
-    // Multiple A/AAAA answers: empty -> DnsResolutionFailed, all-private -> BlockedAddress,
-    // mixed -> keeps only public addresses.
     assert_eq!(
         filter_public_addrs(Vec::new()),
         Err(TransportError::DnsResolutionFailed)

@@ -16,6 +16,10 @@ const MAX_APPLE_HEADERS: usize = 8;
 ///
 /// Deliberately does not implement `Clone` or `Display` to prevent accidental duplication
 /// or formatting into logs and error messages.
+///
+/// Zeroization clears the owned `String` buffer on drop, but cannot scrub copies made
+/// outside this wrapper (for example in `http::HeaderValue`, hyper/TLS I/O buffers,
+/// kernel socket buffers, or allocator reallocations before wrapping).
 pub struct SecretValue {
     inner: String,
 }
@@ -34,8 +38,13 @@ impl SecretValue {
         &self.inner
     }
 
-    pub(crate) fn to_header_value(&self) -> Result<HeaderValue, TransportError> {
-        HeaderValue::from_str(&self.inner).map_err(|_| TransportError::InvalidHeader)
+    /// Converts this secret into an `http::HeaderValue` marked sensitive so HTTP/2 HPACK
+    /// encoders do not index it and `HeaderMap` debug output redacts it.
+    pub(crate) fn to_sensitive_header_value(&self) -> Result<HeaderValue, TransportError> {
+        let mut hv =
+            HeaderValue::from_str(&self.inner).map_err(|_| TransportError::InvalidHeader)?;
+        hv.set_sensitive(true);
+        Ok(hv)
     }
 }
 
@@ -83,17 +92,12 @@ impl SafeHeaderName {
     }
 
     /// Whether this header may be forwarded across origins on a validated redirect.
+    ///
+    /// Only `Accept` and `Range` are forwarded cross-origin. Conditionals (`If-Match`,
+    /// `If-None-Match`, `If-Modified-Since`), language (`Accept-Language`), and metadata
+    /// (`Cache-Control`, `User-Agent`) are stripped on cross-origin transitions.
     pub const fn allowed_cross_origin(self) -> bool {
-        match self {
-            Self::Accept
-            | Self::AcceptLanguage
-            | Self::CacheControl
-            | Self::IfModifiedSince
-            | Self::IfNoneMatch
-            | Self::Range
-            | Self::UserAgent => true,
-            Self::IfMatch => false,
-        }
+        matches!(self, Self::Accept | Self::Range)
     }
 
     /// Parses a header name string, rejecting forbidden overrides and invalid tokens.
@@ -119,7 +123,9 @@ impl SafeHeaderName {
 }
 
 /// Validated collection of non-credential caller headers.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+///
+/// `Debug` prints only configured header names and redacts all header values.
+#[derive(Clone, Default, Eq, PartialEq)]
 pub struct SafeHeaders {
     entries: Vec<(SafeHeaderName, String)>,
 }
@@ -164,6 +170,13 @@ impl SafeHeaders {
         self.entries.iter().map(|(k, v)| (*k, v.as_str()))
     }
 
+    /// Returns `true` if a `Range` header is present.
+    pub fn has_range(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|(k, _)| *k == SafeHeaderName::Range)
+    }
+
     /// Returns a filtered copy containing only headers allowlisted for cross-origin hops.
     pub fn retain_cross_origin(&self) -> Self {
         Self {
@@ -174,6 +187,15 @@ impl SafeHeaders {
                 .cloned()
                 .collect(),
         }
+    }
+}
+
+impl fmt::Debug for SafeHeaders {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names: Vec<&str> = self.entries.iter().map(|(k, _)| k.as_str()).collect();
+        f.debug_struct("SafeHeaders")
+            .field("names", &names)
+            .finish()
     }
 }
 
@@ -208,7 +230,8 @@ impl AppleHeaderName {
 
 /// Per-request session credentials attached only when `RequestScope::Session(_)` is active.
 ///
-/// Deliberately non-`Clone` and redacted in `Debug`. All secret values are zeroized on drop.
+/// Deliberately non-`Clone` and redacted in `Debug`. All secret values are zeroized on drop
+/// and marked sensitive when serialized to wire headers.
 #[derive(Default)]
 pub struct SessionCredentials {
     cookie: Option<SecretValue>,

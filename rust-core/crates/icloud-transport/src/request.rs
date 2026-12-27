@@ -34,6 +34,17 @@ impl Method {
     }
 }
 
+/// Controls the `Accept-Encoding` header and accepted response content encodings.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ResponseEncodingPolicy {
+    /// Advertise `gzip, identity` (suitable for JSON/metadata API calls).
+    #[default]
+    AllowGzip,
+    /// Advertise `identity` only and reject compressed responses (suitable for
+    /// already-compressed media downloads or byte-range transfers).
+    IdentityOnly,
+}
+
 /// Bounded request payload.
 ///
 /// `Debug` redacts payload contents to prevent leaking private request fields or tokens.
@@ -105,6 +116,7 @@ pub struct Request {
     pub(crate) credentials: Option<SessionCredentials>,
     pub(crate) body: RequestBody,
     pub(crate) max_response_bytes: Option<u64>,
+    pub(crate) encoding_policy: ResponseEncodingPolicy,
     pub(crate) cancel: CancellationToken,
 }
 
@@ -118,6 +130,7 @@ impl Request {
             credentials: None,
             body: RequestBody::Empty,
             max_response_bytes: None,
+            encoding_policy: ResponseEncodingPolicy::AllowGzip,
             cancel: CancellationToken::new(),
         }
     }
@@ -152,6 +165,10 @@ impl Request {
     pub fn has_credentials(&self) -> bool {
         self.credentials.is_some()
     }
+
+    pub const fn encoding_policy(&self) -> ResponseEncodingPolicy {
+        self.encoding_policy
+    }
 }
 
 impl fmt::Debug for Request {
@@ -159,9 +176,11 @@ impl fmt::Debug for Request {
         f.debug_struct("Request")
             .field("method", &self.method)
             .field("url", &self.url)
+            .field("headers", &self.headers)
             .field("has_credentials", &self.credentials.is_some())
             .field("body", &self.body)
             .field("max_response_bytes", &self.max_response_bytes)
+            .field("encoding_policy", &self.encoding_policy)
             .field("cancel", &self.cancel)
             .finish()
     }
@@ -175,6 +194,7 @@ pub struct RequestBuilder {
     credentials: Option<SessionCredentials>,
     body: RequestBody,
     max_response_bytes: Option<u64>,
+    encoding_policy: ResponseEncodingPolicy,
     cancel: CancellationToken,
 }
 
@@ -217,14 +237,28 @@ impl RequestBuilder {
         self
     }
 
-    /// Overrides the per-request maximum response size (in bytes, including after decompression).
-    /// Must be non-zero.
+    /// Sets a per-request maximum response size (in bytes, including after decompression).
+    ///
+    /// Must be non-zero. The transport always caps this value against the applicable
+    /// success or error ceiling in [`crate::BodyLimits`].
     pub fn max_response_bytes(mut self, max_bytes: u64) -> Result<Self, TransportError> {
         if max_bytes == 0 {
             return Err(TransportError::InvalidRequest);
         }
         self.max_response_bytes = Some(max_bytes);
         Ok(self)
+    }
+
+    /// Selects the response content-encoding policy.
+    pub fn encoding_policy(mut self, policy: ResponseEncodingPolicy) -> Self {
+        self.encoding_policy = policy;
+        self
+    }
+
+    /// Convenience helper requesting `Accept-Encoding: identity` (appropriate for media).
+    pub fn identity_only(mut self) -> Self {
+        self.encoding_policy = ResponseEncodingPolicy::IdentityOnly;
+        self
     }
 
     /// Attaches a cooperative cancellation token for the request and its response stream.
@@ -248,6 +282,7 @@ impl RequestBuilder {
             credentials: self.credentials,
             body: self.body,
             max_response_bytes: self.max_response_bytes,
+            encoding_policy: self.encoding_policy,
             cancel: self.cancel,
         })
     }

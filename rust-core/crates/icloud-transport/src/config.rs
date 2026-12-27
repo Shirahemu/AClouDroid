@@ -16,15 +16,27 @@ pub struct TimeoutConfig {
 }
 
 impl TimeoutConfig {
-    /// Validates that every timeout is strictly positive and finite.
+    /// Upper bound for any single phase timeout (5 minutes).
+    pub const MAX_STAGE_TIMEOUT: Duration = Duration::from_secs(300);
+    /// Upper bound for the overall request deadline (1 hour).
+    pub const MAX_TOTAL_TIMEOUT: Duration = Duration::from_secs(3600);
+
+    /// Validates that every timeout is strictly positive and within safe finite bounds.
     pub fn validate(&self) -> Result<(), TransportError> {
-        if self.dns.is_zero()
-            || self.connect.is_zero()
-            || self.tls_handshake.is_zero()
-            || self.response_headers.is_zero()
-            || self.body_idle.is_zero()
-            || self.total.is_zero()
+        let stages = [
+            self.dns,
+            self.connect,
+            self.tls_handshake,
+            self.response_headers,
+            self.body_idle,
+        ];
+        if stages
+            .iter()
+            .any(|d| d.is_zero() || *d > Self::MAX_STAGE_TIMEOUT)
         {
+            return Err(TransportError::InvalidRequest);
+        }
+        if self.total.is_zero() || self.total > Self::MAX_TOTAL_TIMEOUT {
             return Err(TransportError::InvalidRequest);
         }
         Ok(())
@@ -51,7 +63,7 @@ pub struct BodyLimits {
     pub max_request_bytes: usize,
     /// Maximum allowed response payload size in bytes (applies to decompressed bytes).
     pub max_response_bytes: u64,
-    /// Maximum allowed error/non-2xx response body size when read via convenience helpers.
+    /// Maximum allowed error/non-2xx response body size.
     pub max_error_response_bytes: u64,
 }
 

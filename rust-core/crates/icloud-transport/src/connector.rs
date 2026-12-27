@@ -1,8 +1,8 @@
 //! Pinned-DNS TLS connector and internal HTTP wire execution.
 //!
-//! Production always uses `rustls` (TLS 1.2/1.3) with `webpki-roots` and the pinned
-//! [`SystemDnsResolver`]. No ambient HTTP proxies, certificate verification bypasses,
-//! or unvalidated target overrides are supported.
+//! Production always uses `rustls` (TLS 1.2/1.3, `aws-lc-rs` provider) with `webpki-roots`
+//! and the pinned [`SystemDnsResolver`]. No ambient HTTP proxies, certificate verification
+//! bypasses, or unvalidated target overrides are supported.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -16,6 +16,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
 use tokio::net::TcpStream;
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_rustls::TlsConnector;
 
@@ -26,6 +27,24 @@ use crate::dns::{DnsResolver, SystemDnsResolver};
 use crate::error::{TimeoutStage, TransportError};
 
 const MAX_CONNECT_CANDIDATES: usize = 8;
+
+/// Aborts the background HTTP connection driver task as soon as the guard is dropped,
+/// ensuring underlying TLS/TCP sockets close promptly on cancellation, timeout, or drop.
+pub(crate) struct ConnGuard {
+    handle: JoinHandle<()>,
+}
+
+impl ConnGuard {
+    fn new(handle: JoinHandle<()>) -> Self {
+        Self { handle }
+    }
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
 
 pub(crate) struct WireRequest {
     pub(crate) method: http::Method,
@@ -71,7 +90,7 @@ impl ValidatedConnector {
         roots: RootCertStore,
         resolver: Arc<dyn DnsResolver>,
     ) -> Result<Self, TransportError> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let mut tls_config = ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
             .map_err(|_| TransportError::TlsHandshakeFailed)?
@@ -155,6 +174,7 @@ impl HttpExecutor for ValidatedConnector {
             let io = TokioIo::new(tls_stream);
 
             // 4. Send HTTP request over HTTP/2 or HTTP/1.1 with bounded header timeout.
+            // `conn_guard` aborts the connection driver task on cancellation, timeout, or drop.
             if negotiated_h2 {
                 let (mut sender, conn) = race_timeout_cancel(
                     hyper::client::conn::http2::handshake(TokioExecutor::new(), io),
@@ -166,9 +186,9 @@ impl HttpExecutor for ValidatedConnector {
                 .await?
                 .map_err(|_| TransportError::ProtocolError)?;
 
-                tokio::spawn(async move {
+                let conn_guard = ConnGuard::new(tokio::spawn(async move {
                     let _ = conn.await;
-                });
+                }));
 
                 let http_req = build_hyper_request(request, true)?;
                 let resp = race_timeout_cancel(
@@ -185,7 +205,10 @@ impl HttpExecutor for ValidatedConnector {
                 Ok(WireResponse {
                     status: parts.status,
                     headers: parts.headers,
-                    body: BodySource::Incoming(body),
+                    body: BodySource::Incoming {
+                        body,
+                        _conn_guard: conn_guard,
+                    },
                 })
             } else {
                 let (mut sender, conn) = race_timeout_cancel(
@@ -198,9 +221,9 @@ impl HttpExecutor for ValidatedConnector {
                 .await?
                 .map_err(|_| TransportError::ProtocolError)?;
 
-                tokio::spawn(async move {
+                let conn_guard = ConnGuard::new(tokio::spawn(async move {
                     let _ = conn.await;
-                });
+                }));
 
                 let http_req = build_hyper_request(request, false)?;
                 let resp = race_timeout_cancel(
@@ -217,7 +240,10 @@ impl HttpExecutor for ValidatedConnector {
                 Ok(WireResponse {
                     status: parts.status,
                     headers: parts.headers,
-                    body: BodySource::Incoming(body),
+                    body: BodySource::Incoming {
+                        body,
+                        _conn_guard: conn_guard,
+                    },
                 })
             }
         })

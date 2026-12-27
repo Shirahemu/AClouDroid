@@ -9,12 +9,12 @@ use http::{HeaderMap, StatusCode};
 use icloud_policy::{RequestScope, ValidatedUrl};
 use tokio::time::Instant;
 
-use crate::body::{ContentEncoding, Response, ResponseHead, parse_content_length};
+use crate::body::{ContentEncoding, Response, ResponseHead, StreamConfig, parse_content_length};
 use crate::config::TransportConfig;
 use crate::connector::{HttpExecutor, ValidatedConnector, WireRequest};
 use crate::error::TransportError;
 use crate::headers::{SafeHeaders, SessionCredentials, region_origin_referer};
-use crate::request::{Method, Request, RequestBody};
+use crate::request::{Method, Request, RequestBody, ResponseEncodingPolicy};
 
 /// Fail-closed HTTPS transport for Apple/iCloud endpoints.
 ///
@@ -64,6 +64,7 @@ impl Transport {
             mut credentials,
             mut body,
             max_response_bytes,
+            encoding_policy,
             cancel,
         } = request;
 
@@ -78,7 +79,15 @@ impl Transport {
             return Err(TransportError::RequestBodyTooLarge);
         }
 
-        let total_deadline = Instant::now() + self.config.timeouts.total;
+        let effective_encoding_policy = if headers.has_range() {
+            ResponseEncodingPolicy::IdentityOnly
+        } else {
+            encoding_policy
+        };
+
+        let total_deadline = Instant::now()
+            .checked_add(self.config.timeouts.total)
+            .ok_or(TransportError::InvalidRequest)?;
         let mut followed: usize = 0;
 
         loop {
@@ -92,11 +101,17 @@ impl Transport {
                 &headers,
                 credentials.as_ref(),
                 &body,
+                effective_encoding_policy,
             )?;
 
             let wire_resp = self
                 .executor
-                .execute(wire_req, self.config.timeouts, total_deadline, cancel.clone())
+                .execute(
+                    wire_req,
+                    self.config.timeouts,
+                    total_deadline,
+                    cancel.clone(),
+                )
                 .await?;
 
             if is_redirect_status(wire_resp.status) {
@@ -133,17 +148,30 @@ impl Transport {
             drop(credentials);
 
             let encoding = ContentEncoding::from_headers(&wire_resp.headers)?;
+            if effective_encoding_policy == ResponseEncodingPolicy::IdentityOnly
+                && encoding != ContentEncoding::Identity
+            {
+                drop(wire_resp.body);
+                return Err(TransportError::UnsupportedEncoding);
+            }
+
             let content_length = parse_content_length(&wire_resp.headers)?;
             let status_code = wire_resp.status.as_u16();
             let is_non_2xx = !(200..=299).contains(&status_code);
-            let effective_max_bytes = match max_response_bytes {
-                Some(override_max) => override_max,
-                None if is_non_2xx => self
-                    .config
+            let is_bodiless = method == Method::Head || status_code == 204 || status_code == 304;
+
+            // Always cap per-request override against the applicable success/error ceiling.
+            let ceiling = if is_non_2xx {
+                self.config
                     .limits
                     .max_error_response_bytes
-                    .min(self.config.limits.max_response_bytes),
-                None => self.config.limits.max_response_bytes,
+                    .min(self.config.limits.max_response_bytes)
+            } else {
+                self.config.limits.max_response_bytes
+            };
+            let effective_max_bytes = match max_response_bytes {
+                Some(override_max) => override_max.min(ceiling),
+                None => ceiling,
             };
 
             let head = ResponseHead::from_http(
@@ -157,12 +185,14 @@ impl Transport {
             return Response::new(
                 head,
                 wire_resp.body,
-                encoding,
-                effective_max_bytes,
-                method == Method::Head,
-                self.config.timeouts.body_idle,
-                total_deadline,
-                cancel,
+                StreamConfig {
+                    encoding,
+                    max_bytes: effective_max_bytes,
+                    is_bodiless,
+                    body_idle_timeout: self.config.timeouts.body_idle,
+                    total_deadline,
+                    cancel,
+                },
             );
         }
     }
@@ -182,6 +212,7 @@ fn build_wire_request(
     safe_headers: &SafeHeaders,
     credentials: Option<&SessionCredentials>,
     body: &RequestBody,
+    encoding_policy: ResponseEncodingPolicy,
 ) -> Result<WireRequest, TransportError> {
     let parsed = url.url();
     let host = parsed
@@ -202,11 +233,11 @@ fn build_wire_request(
     }
 
     let mut headers = HeaderMap::new();
-    // Explicitly request identity or gzip encoding; never allow caller framing overrides.
-    headers.insert(
-        HeaderName::from_static("accept-encoding"),
-        HeaderValue::from_static("gzip, identity"),
-    );
+    let accept_encoding = match encoding_policy {
+        ResponseEncodingPolicy::AllowGzip => HeaderValue::from_static("gzip, identity"),
+        ResponseEncodingPolicy::IdentityOnly => HeaderValue::from_static("identity"),
+    };
+    headers.insert(HeaderName::from_static("accept-encoding"), accept_encoding);
 
     for (name, val) in safe_headers.iter() {
         let hv = HeaderValue::from_str(val).map_err(|_| TransportError::InvalidHeader)?;
@@ -221,15 +252,19 @@ fn build_wire_request(
     }
 
     // Attach credentials ONLY when the active scope explicitly permits session headers.
+    // Every credential header value (including Apple headers) is marked sensitive.
     if let (RequestScope::Session(region), Some(creds)) = (url.scope(), credentials) {
         if let Some(cookie) = creds.cookie() {
-            headers.insert(http::header::COOKIE, cookie.to_header_value()?);
+            headers.insert(http::header::COOKIE, cookie.to_sensitive_header_value()?);
         }
         if let Some(auth) = creds.authorization() {
-            headers.insert(http::header::AUTHORIZATION, auth.to_header_value()?);
+            headers.insert(
+                http::header::AUTHORIZATION,
+                auth.to_sensitive_header_value()?,
+            );
         }
         for (name, val) in creds.apple_headers() {
-            headers.insert(name.to_header_name()?, val.to_header_value()?);
+            headers.insert(name.to_header_name()?, val.to_sensitive_header_value()?);
         }
         if creds.attach_region_origin() {
             let (origin, referer) = region_origin_referer(region);
@@ -251,10 +286,7 @@ fn build_wire_request(
 }
 
 const fn is_redirect_status(status: StatusCode) -> bool {
-    matches!(
-        status.as_u16(),
-        301 | 302 | 303 | 307 | 308
-    )
+    matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
 }
 
 fn extract_redirect_location(headers: &HeaderMap) -> Result<&str, TransportError> {

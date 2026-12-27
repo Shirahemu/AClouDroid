@@ -1,16 +1,16 @@
 //! Bounded incremental response streaming and convenience byte reading.
 //!
 //! Size limits are enforced on both declared `Content-Length` and actual bytes read,
-//! including decompressed bytes for `Content-Encoding: gzip`, without unbounded allocation.
+//! including decompressed bytes for `Content-Encoding: gzip`, with bounded decompression
+//! working memory and persistent terminal failure states.
 
+use std::collections::VecDeque;
 use std::fmt;
-use std::io::Write;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::io::{self, BufRead, ErrorKind, Read};
 use std::time::Duration;
 
 use bytes::Bytes;
-use flate2::write::GzDecoder;
+use flate2::bufread::GzDecoder;
 use http::HeaderMap;
 use http_body_util::BodyExt;
 use icloud_policy::RequestScope;
@@ -18,11 +18,14 @@ use icloud_types::{ErrorCode, classify_http_status};
 use tokio::time::Instant;
 
 use crate::cancel::CancellationToken;
+use crate::connector::ConnGuard;
 use crate::error::{TimeoutStage, TransportError};
 use crate::headers::SecretValue;
 
 const INITIAL_READ_CAP_LIMIT: usize = 64 * 1024;
 const MIN_COMPRESSED_WIRE_CAP: u64 = 64 * 1024;
+const DECOMPRESS_CHUNK_CAP: usize = 16 * 1024;
+const GZIP_HEADER_PREBUFFER: usize = 256;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ContentEncoding {
@@ -67,10 +70,8 @@ pub(crate) fn parse_content_length(headers: &HeaderMap) -> Result<Option<u64>, T
             .trim()
             .parse::<u64>()
             .map_err(|_| TransportError::ProtocolError)?;
-        if let Some(prev) = parsed {
-            if prev != len {
-                return Err(TransportError::ProtocolError);
-            }
+        if parsed.is_some_and(|prev| prev != len) {
+            return Err(TransportError::ProtocolError);
         }
         parsed = Some(len);
     }
@@ -78,45 +79,126 @@ pub(crate) fn parse_content_length(headers: &HeaderMap) -> Result<Option<u64>, T
 }
 
 pub(crate) enum BodySource {
-    Incoming(hyper::body::Incoming),
+    Incoming {
+        body: hyper::body::Incoming,
+        _conn_guard: ConnGuard,
+    },
     #[cfg(test)]
     Channel(tokio::sync::mpsc::Receiver<Result<Bytes, TransportError>>),
 }
 
-struct LimitedVecWriter {
-    buf: Vec<u8>,
-    remaining: u64,
-    exceeded: Arc<AtomicBool>,
+pub(crate) struct StreamConfig {
+    pub(crate) encoding: ContentEncoding,
+    pub(crate) max_bytes: u64,
+    pub(crate) is_bodiless: bool,
+    pub(crate) body_idle_timeout: Duration,
+    pub(crate) total_deadline: Instant,
+    pub(crate) cancel: CancellationToken,
 }
 
-impl LimitedVecWriter {
-    fn new(limit: u64, exceeded: Arc<AtomicBool>) -> Self {
+struct ChunkQueueReader {
+    queue: VecDeque<Bytes>,
+    offset: usize,
+    buffered_bytes: usize,
+    eof: bool,
+}
+
+impl ChunkQueueReader {
+    fn new() -> Self {
         Self {
-            buf: Vec::new(),
-            remaining: limit,
-            exceeded,
+            queue: VecDeque::new(),
+            offset: 0,
+            buffered_bytes: 0,
+            eof: false,
+        }
+    }
+
+    fn push(&mut self, chunk: Bytes) {
+        if !chunk.is_empty() {
+            self.buffered_bytes = self.buffered_bytes.saturating_add(chunk.len());
+            self.queue.push_back(chunk);
+        }
+    }
+
+    fn set_eof(&mut self) {
+        self.eof = true;
+    }
+
+    fn is_eof(&self) -> bool {
+        self.eof
+    }
+
+    fn buffered_bytes(&self) -> usize {
+        self.buffered_bytes
+    }
+}
+
+impl BufRead for ChunkQueueReader {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        while self
+            .queue
+            .front()
+            .is_some_and(|front| self.offset >= front.len())
+        {
+            self.queue.pop_front();
+            self.offset = 0;
+        }
+        if let Some(front) = self.queue.front() {
+            Ok(&front[self.offset..])
+        } else if self.eof {
+            Ok(&[])
+        } else {
+            Err(io::Error::new(
+                ErrorKind::WouldBlock,
+                "awaiting next wire frame",
+            ))
+        }
+    }
+
+    fn consume(&mut self, amt: usize) {
+        let taken = amt.min(self.buffered_bytes);
+        self.buffered_bytes -= taken;
+        self.offset += amt;
+        if self
+            .queue
+            .front()
+            .is_some_and(|front| self.offset >= front.len())
+        {
+            self.queue.pop_front();
+            self.offset = 0;
         }
     }
 }
 
-impl Write for LimitedVecWriter {
-    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        let len = data.len() as u64;
-        if len > self.remaining {
-            self.exceeded.store(true, Ordering::Relaxed);
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "decompressed response exceeded limit",
-            ));
-        }
-        self.remaining -= len;
-        self.buf.extend_from_slice(data);
-        Ok(data.len())
+impl Read for ChunkQueueReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let avail = self.fill_buf()?;
+        let n = avail.len().min(buf.len());
+        buf[..n].copy_from_slice(&avail[..n]);
+        self.consume(n);
+        Ok(n)
     }
+}
 
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
+struct GzipStreamState {
+    decoder: GzDecoder<ChunkQueueReader>,
+    header_ready: bool,
+}
+
+impl GzipStreamState {
+    fn new() -> Self {
+        Self {
+            decoder: GzDecoder::new(ChunkQueueReader::new()),
+            header_ready: false,
+        }
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StreamState {
+    Open,
+    VerifiedEof,
+    Failed(TransportError),
 }
 
 /// Sanitized response metadata.
@@ -155,10 +237,12 @@ impl ResponseHead {
         let mut set_cookies = Vec::new();
         if matches!(final_scope, RequestScope::Session(_)) {
             for val in headers.get_all(http::header::SET_COOKIE) {
-                if let Ok(s) = val.to_str() {
-                    if let Ok(secret) = SecretValue::new(s) {
-                        set_cookies.push(secret);
-                    }
+                if let Ok(secret) = val
+                    .to_str()
+                    .map_err(|_| TransportError::InvalidHeader)
+                    .and_then(SecretValue::new)
+                {
+                    set_cookies.push(secret);
                 }
             }
         }
@@ -198,6 +282,10 @@ impl ResponseHead {
         self.content_type.as_deref()
     }
 
+    /// Declared `Content-Length` header value.
+    ///
+    /// For `HEAD` and `304 Not Modified`, this represents the resource's representation
+    /// length while the transfer body itself is empty.
     pub const fn content_length(&self) -> Option<u64> {
         self.content_length
     }
@@ -233,55 +321,50 @@ pub struct Response {
 }
 
 impl Response {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         head: ResponseHead,
         source: BodySource,
-        encoding: ContentEncoding,
-        max_bytes: u64,
-        is_head: bool,
-        body_idle_timeout: Duration,
-        total_deadline: Instant,
-        cancel: CancellationToken,
+        cfg: StreamConfig,
     ) -> Result<Self, TransportError> {
-        let max_compressed_bytes = max_bytes.saturating_add(1024).max(MIN_COMPRESSED_WIRE_CAP);
+        let max_compressed_bytes = cfg
+            .max_bytes
+            .saturating_add(1024)
+            .max(MIN_COMPRESSED_WIRE_CAP);
 
-        if !is_head {
-            if let Some(declared) = head.content_length() {
-                let limit = match encoding {
-                    ContentEncoding::Identity => max_bytes,
-                    ContentEncoding::Gzip => max_compressed_bytes,
-                };
-                if declared > limit {
-                    drop(source);
-                    return Err(TransportError::ResponseTooLarge);
-                }
+        if !cfg.is_bodiless {
+            let limit = match cfg.encoding {
+                ContentEncoding::Identity => cfg.max_bytes,
+                ContentEncoding::Gzip => max_compressed_bytes,
+            };
+            if head
+                .content_length()
+                .is_some_and(|declared| declared > limit)
+            {
+                drop(source);
+                return Err(TransportError::ResponseTooLarge);
             }
         }
 
-        let gzip_exceeded = Arc::new(AtomicBool::new(false));
-        let gzip_decoder = match encoding {
-            ContentEncoding::Identity => None,
-            ContentEncoding::Gzip => Some(GzDecoder::new(LimitedVecWriter::new(
-                max_bytes,
-                Arc::clone(&gzip_exceeded),
-            ))),
+        let gzip = if cfg.is_bodiless || cfg.encoding == ContentEncoding::Identity {
+            None
+        } else {
+            Some(GzipStreamState::new())
         };
 
         let stream = BoundedResponseStream {
+            state: StreamState::Open,
             source: Some(source),
-            encoding,
-            gzip_decoder,
-            gzip_exceeded,
-            max_bytes,
+            encoding: cfg.encoding,
+            gzip,
+            max_bytes: cfg.max_bytes,
             max_compressed_bytes,
             delivered_bytes: 0,
             wire_bytes: 0,
             declared_content_length: head.content_length(),
-            is_head,
-            body_idle_timeout,
-            total_deadline,
-            cancel,
+            is_bodiless: cfg.is_bodiless,
+            body_idle_timeout: cfg.body_idle_timeout,
+            total_deadline: cfg.total_deadline,
+            cancel: cfg.cancel,
         };
 
         Ok(Self { head, stream })
@@ -335,12 +418,15 @@ impl Response {
     /// Reads all chunks up to the configured response size bound, refusing unbounded
     /// pre-allocation even if a server advertises a large `Content-Length`.
     pub async fn read_bounded_bytes(mut self) -> Result<Bytes, TransportError> {
-        let initial_cap = self
-            .head
-            .content_length()
-            .unwrap_or(0)
-            .min(self.stream.max_bytes)
-            .min(INITIAL_READ_CAP_LIMIT as u64) as usize;
+        let initial_cap = if self.stream.is_bodiless {
+            0
+        } else {
+            self.head
+                .content_length()
+                .unwrap_or(0)
+                .min(self.stream.max_bytes)
+                .min(INITIAL_READ_CAP_LIMIT as u64) as usize
+        };
         let mut buf = Vec::with_capacity(initial_cap);
         while let Some(chunk) = self.stream.next_chunk().await? {
             buf.extend_from_slice(&chunk);
@@ -359,20 +445,24 @@ impl fmt::Debug for Response {
 
 /// Incremental bounded response stream.
 ///
-/// Drops the underlying network stream immediately on cancellation, timeout, size-limit
-/// breach, or protocol error. Callers writing to disk must treat any bytes received before
-/// `Ok(None)` as partial data and commit via a caller-owned temporary file + atomic rename.
+/// Drops the underlying network stream and aborts its connection task immediately on
+/// cancellation, timeout, size-limit breach, protocol error, or drop. Terminal failures
+/// are persisted separately from verified EOF: repeated calls to [`Self::next_chunk`]
+/// after an error always return that error rather than `Ok(None)`.
+///
+/// Callers writing to disk must treat any bytes received before `Ok(None)` as partial
+/// data and commit via a caller-owned temporary file + atomic rename.
 pub struct BoundedResponseStream {
+    state: StreamState,
     source: Option<BodySource>,
     encoding: ContentEncoding,
-    gzip_decoder: Option<GzDecoder<LimitedVecWriter>>,
-    gzip_exceeded: Arc<AtomicBool>,
+    gzip: Option<GzipStreamState>,
     max_bytes: u64,
     max_compressed_bytes: u64,
     delivered_bytes: u64,
     wire_bytes: u64,
     declared_content_length: Option<u64>,
-    is_head: bool,
+    is_bodiless: bool,
     body_idle_timeout: Duration,
     total_deadline: Instant,
     cancel: CancellationToken,
@@ -384,102 +474,175 @@ impl BoundedResponseStream {
         self.delivered_bytes
     }
 
-    /// Reads the next bounded chunk, returning `Ok(None)` cleanly on verified EOF.
+    /// Reads the next bounded chunk, returning `Ok(None)` only on verified EOF.
+    ///
+    /// Once a terminal error occurs, subsequent calls continue returning that error.
     pub async fn next_chunk(&mut self) -> Result<Option<Bytes>, TransportError> {
-        loop {
-            if self.cancel.is_cancelled() {
-                self.abort();
-                return Err(TransportError::Cancelled);
-            }
-            if self.source.is_none() {
-                return Ok(None);
-            }
+        match self.state {
+            StreamState::VerifiedEof => return Ok(None),
+            StreamState::Failed(err) => return Err(err),
+            StreamState::Open => {}
+        }
 
-            let raw_next = self.read_next_wire_frame().await?;
-            match raw_next {
+        if self.cancel.is_cancelled() {
+            return Err(self.fail(TransportError::Cancelled));
+        }
+
+        if self.is_bodiless {
+            return self.next_bodiless_eof().await;
+        }
+
+        match self.encoding {
+            ContentEncoding::Identity => self.next_identity_chunk().await,
+            ContentEncoding::Gzip => self.next_gzip_chunk().await,
+        }
+    }
+
+    async fn next_bodiless_eof(&mut self) -> Result<Option<Bytes>, TransportError> {
+        loop {
+            match self.read_next_wire_frame().await? {
+                Some(chunk) if chunk.is_empty() => continue,
+                Some(_) => return Err(self.fail(TransportError::ProtocolError)),
+                None => {
+                    self.finish_eof();
+                    return Ok(None);
+                }
+            }
+        }
+    }
+
+    async fn next_identity_chunk(&mut self) -> Result<Option<Bytes>, TransportError> {
+        loop {
+            match self.read_next_wire_frame().await? {
                 Some(chunk) => {
                     if chunk.is_empty() {
                         continue;
                     }
                     self.wire_bytes = self.wire_bytes.saturating_add(chunk.len() as u64);
-                    match self.encoding {
-                        ContentEncoding::Identity => {
-                            let next_total = self.delivered_bytes.saturating_add(chunk.len() as u64);
-                            if next_total > self.max_bytes {
-                                self.abort();
-                                return Err(TransportError::ResponseTooLarge);
-                            }
-                            self.delivered_bytes = next_total;
-                            return Ok(Some(chunk));
-                        }
-                        ContentEncoding::Gzip => {
-                            if self.wire_bytes > self.max_compressed_bytes {
-                                self.abort();
-                                return Err(TransportError::ResponseTooLarge);
-                            }
-                            let Some(decoder) = self.gzip_decoder.as_mut() else {
-                                self.abort();
-                                return Err(TransportError::ProtocolError);
-                            };
-                            if decoder.write_all(&chunk).is_err() {
-                                let exceeded = self.gzip_exceeded.load(Ordering::Relaxed);
-                                self.abort();
-                                return Err(if exceeded {
-                                    TransportError::ResponseTooLarge
-                                } else {
-                                    TransportError::ProtocolError
-                                });
-                            }
-                            let out = std::mem::take(&mut decoder.get_mut().buf);
-                            if !out.is_empty() {
-                                self.delivered_bytes =
-                                    self.delivered_bytes.saturating_add(out.len() as u64);
-                                return Ok(Some(Bytes::from(out)));
-                            }
-                        }
+                    let next_total = self.delivered_bytes.saturating_add(chunk.len() as u64);
+                    if next_total > self.max_bytes {
+                        return Err(self.fail(TransportError::ResponseTooLarge));
                     }
+                    self.delivered_bytes = next_total;
+                    return Ok(Some(chunk));
                 }
                 None => {
-                    if !self.is_head {
-                        if let Some(expected) = self.declared_content_length {
-                            if self.wire_bytes < expected {
-                                self.abort();
-                                return Err(TransportError::StreamTruncated);
-                            }
-                        }
+                    if self
+                        .declared_content_length
+                        .is_some_and(|expected| self.wire_bytes < expected)
+                    {
+                        return Err(self.fail(TransportError::StreamTruncated));
                     }
-                    self.source = None;
-                    if self.encoding == ContentEncoding::Gzip {
-                        if self.wire_bytes == 0 {
-                            self.gzip_decoder = None;
-                            return Ok(None);
-                        }
-                        let Some(decoder) = self.gzip_decoder.take() else {
-                            return Ok(None);
-                        };
-                        match decoder.finish() {
-                            Ok(writer) => {
-                                if !writer.buf.is_empty() {
-                                    self.delivered_bytes = self
-                                        .delivered_bytes
-                                        .saturating_add(writer.buf.len() as u64);
-                                    return Ok(Some(Bytes::from(writer.buf)));
-                                }
-                                return Ok(None);
-                            }
-                            Err(_) => {
-                                let exceeded = self.gzip_exceeded.load(Ordering::Relaxed);
-                                self.abort();
-                                return Err(if exceeded {
-                                    TransportError::ResponseTooLarge
-                                } else {
-                                    TransportError::StreamTruncated
-                                });
-                            }
-                        }
-                    }
+                    self.finish_eof();
                     return Ok(None);
                 }
+            }
+        }
+    }
+
+    async fn next_gzip_chunk(&mut self) -> Result<Option<Bytes>, TransportError> {
+        loop {
+            let needs_prebuffer = match self.gzip.as_ref() {
+                Some(gz) => {
+                    !gz.header_ready
+                        && !gz.decoder.get_ref().is_eof()
+                        && gz.decoder.get_ref().buffered_bytes() < GZIP_HEADER_PREBUFFER
+                }
+                None => return Err(self.fail(TransportError::ProtocolError)),
+            };
+
+            if needs_prebuffer {
+                self.pump_one_gzip_wire_frame().await?;
+                continue;
+            }
+
+            let remaining = self.max_bytes.saturating_sub(self.delivered_bytes);
+            // Allow reading up to 1 byte past `remaining` (capped at DECOMPRESS_CHUNK_CAP)
+            // so we detect overflow without allocating unbounded working memory.
+            let read_len = remaining.saturating_add(1).min(DECOMPRESS_CHUNK_CAP as u64) as usize;
+            let mut out_buf = vec![0u8; read_len.max(1)];
+
+            let read_res = match self.gzip.as_mut() {
+                Some(gz) => {
+                    gz.header_ready = true;
+                    gz.decoder.read(&mut out_buf)
+                }
+                None => return Err(self.fail(TransportError::ProtocolError)),
+            };
+
+            match read_res {
+                Ok(0) => {
+                    // Single-member gzip completed; require verified HTTP EOF with no
+                    // trailing bytes or extra members while preserving cancel/timeout/cap.
+                    loop {
+                        let (is_eof, has_trailing) = match self.gzip.as_ref() {
+                            Some(gz) => (
+                                gz.decoder.get_ref().is_eof(),
+                                gz.decoder.get_ref().buffered_bytes() > 0,
+                            ),
+                            None => return Err(self.fail(TransportError::ProtocolError)),
+                        };
+                        if has_trailing {
+                            return Err(self.fail(TransportError::ProtocolError));
+                        }
+                        if is_eof {
+                            self.finish_eof();
+                            return Ok(None);
+                        }
+                        self.pump_one_gzip_wire_frame().await?;
+                    }
+                }
+                Ok(n) => {
+                    let next_total = self.delivered_bytes.saturating_add(n as u64);
+                    if next_total > self.max_bytes {
+                        return Err(self.fail(TransportError::ResponseTooLarge));
+                    }
+                    self.delivered_bytes = next_total;
+                    out_buf.truncate(n);
+                    return Ok(Some(Bytes::from(out_buf)));
+                }
+                Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                    self.pump_one_gzip_wire_frame().await?;
+                }
+                Err(err) if err.kind() == ErrorKind::UnexpectedEof => {
+                    return Err(self.fail(TransportError::StreamTruncated));
+                }
+                Err(_) => {
+                    return Err(self.fail(TransportError::ProtocolError));
+                }
+            }
+        }
+    }
+
+    async fn pump_one_gzip_wire_frame(&mut self) -> Result<(), TransportError> {
+        match self.read_next_wire_frame().await? {
+            Some(chunk) => {
+                if chunk.is_empty() {
+                    return Ok(());
+                }
+                self.wire_bytes = self.wire_bytes.saturating_add(chunk.len() as u64);
+                if self.wire_bytes > self.max_compressed_bytes {
+                    return Err(self.fail(TransportError::ResponseTooLarge));
+                }
+                let Some(gz) = self.gzip.as_mut() else {
+                    return Err(self.fail(TransportError::ProtocolError));
+                };
+                gz.decoder.get_mut().push(chunk);
+                Ok(())
+            }
+            None => {
+                if self
+                    .declared_content_length
+                    .is_some_and(|expected| self.wire_bytes < expected)
+                {
+                    return Err(self.fail(TransportError::StreamTruncated));
+                }
+                self.source = None;
+                let Some(gz) = self.gzip.as_mut() else {
+                    return Err(self.fail(TransportError::ProtocolError));
+                };
+                gz.decoder.get_mut().set_eof();
+                Ok(())
             }
         }
     }
@@ -487,8 +650,7 @@ impl BoundedResponseStream {
     async fn read_next_wire_frame(&mut self) -> Result<Option<Bytes>, TransportError> {
         let now = Instant::now();
         if now >= self.total_deadline {
-            self.abort();
-            return Err(TransportError::Timeout(TimeoutStage::Total));
+            return Err(self.fail(TransportError::Timeout(TimeoutStage::Total)));
         }
         let remaining_total = self.total_deadline.saturating_duration_since(now);
         let (wait_dur, timeout_stage) = if remaining_total < self.body_idle_timeout {
@@ -504,8 +666,8 @@ impl BoundedResponseStream {
         let cancel = self.cancel.clone();
         let next_fut = async {
             match source {
-                BodySource::Incoming(incoming) => loop {
-                    match incoming.frame().await {
+                BodySource::Incoming { body, .. } => loop {
+                    match body.frame().await {
                         Some(Ok(frame)) => {
                             if let Ok(data) = frame.into_data() {
                                 return Ok(Some(data));
@@ -528,33 +690,35 @@ impl BoundedResponseStream {
         tokio::select! {
             biased;
             () = cancel.cancelled() => {
-                self.abort();
-                Err(TransportError::Cancelled)
+                Err(self.fail(TransportError::Cancelled))
             }
             res = tokio::time::timeout(wait_dur, next_fut) => {
                 match res {
                     Ok(Ok(frame)) => Ok(frame),
-                    Ok(Err(err)) => {
-                        self.abort();
-                        Err(err)
-                    }
-                    Err(_) => {
-                        self.abort();
-                        Err(TransportError::Timeout(timeout_stage))
-                    }
+                    Ok(Err(err)) => Err(self.fail(err)),
+                    Err(_) => Err(self.fail(TransportError::Timeout(timeout_stage))),
                 }
             }
         }
     }
 
-    fn abort(&mut self) {
+    fn fail(&mut self, err: TransportError) -> TransportError {
+        self.state = StreamState::Failed(err);
         self.source = None;
-        self.gzip_decoder = None;
+        self.gzip = None;
+        err
+    }
+
+    fn finish_eof(&mut self) {
+        self.state = StreamState::VerifiedEof;
+        self.source = None;
+        self.gzip = None;
     }
 }
 
 impl Drop for BoundedResponseStream {
     fn drop(&mut self) {
-        self.abort();
+        self.source = None;
+        self.gzip = None;
     }
 }
