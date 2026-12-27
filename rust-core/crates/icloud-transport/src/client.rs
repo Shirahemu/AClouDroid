@@ -10,7 +10,10 @@ use icloud_policy::{RequestScope, ValidatedUrl};
 use tokio::time::Instant;
 
 use crate::auth::AuthRequest;
-use crate::body::{ContentEncoding, Response, ResponseHead, StreamConfig, parse_content_length};
+use crate::body::{
+    ContentEncoding, Response, ResponseHead, StreamConfig, parse_content_length,
+    parse_content_range,
+};
 use crate::config::TransportConfig;
 use crate::connector::{HttpExecutor, ValidatedConnector, WireRequest};
 use crate::error::TransportError;
@@ -161,6 +164,19 @@ impl Transport {
 
             let content_length = parse_content_length(&wire_resp.headers)?;
             let status_code = wire_resp.status.as_u16();
+            // Parse satisfied Content-Range strictly for 206 Partial Content; preserve status
+            // (with content_range = None) for compliant 416 `bytes */N` and other statuses.
+            let content_range = if status_code == 206 {
+                match parse_content_range(&wire_resp.headers) {
+                    Ok(cr) => cr,
+                    Err(err) => {
+                        drop(wire_resp.body);
+                        return Err(err);
+                    }
+                }
+            } else {
+                None
+            };
             let is_non_2xx = !(200..=299).contains(&status_code);
             let is_bodiless = method == Method::Head || status_code == 204 || status_code == 304;
 
@@ -184,6 +200,7 @@ impl Transport {
                 url.scope(),
                 followed,
                 content_length,
+                content_range,
             );
 
             return Response::new(
@@ -282,6 +299,7 @@ impl Transport {
             url_scope,
             0,
             content_length,
+            None,
         );
 
         Response::new(

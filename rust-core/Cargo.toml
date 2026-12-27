@@ -6,6 +6,7 @@ members = [
     "crates/icloud-transport",
     "crates/icloud-session",
     "crates/icloud-auth",
+    "crates/icloud-photos",
 ]
 
 [workspace.package]

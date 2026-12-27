@@ -1,0 +1,25 @@
+[package]
+name = "icloud-photos"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Read-only iCloud Photos (CloudKit Web) service core for the AClouDroid Rust suite."
+
+[dependencies]
+base64 = "0.22"
+bytes = "1.10"
+icloud-policy.workspace = true
+icloud-transport.workspace = true
+icloud-types.workspace = true
+percent-encoding = "2.3"
+tokio = { version = "1.44", features = ["io-util", "macros", "rt", "sync", "time"] }
+url.workspace = true
+zeroize = "1.8"
+
+[dev-dependencies]
+tokio = { version = "1.44", features = ["io-util", "macros", "rt", "rt-multi-thread", "sync", "time"] }
+
+[lints]
+workspace = true
