@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "synthetic": true,
+  "case_id": "proposal_pagination_cursor_loop_detected",
+  "operation": "records_query_recently_deleted",
+  "status": "error",
+  "error": {
+    "errorCode": "PARSE",
+    "httpStatus": 200,
+    "retryable": false,
+    "cursorLoopDetected": true
+  },
+  "output": {
+    "success": false,
+    "deletedIds": []
+  }
+}

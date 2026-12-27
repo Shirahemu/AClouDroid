@@ -1,0 +1,71 @@
+{
+  "schema_version": 1,
+  "synthetic": true,
+  "case_id": "lookup_metadata_exif_and_missing",
+  "operation": "records_lookup_metadata",
+  "region": "Global",
+  "credential_scope": "Session(Global)",
+  "request": {
+    "method": "POST",
+    "url": "https://p99-ckdatabasews.icloud.com/database/1/com.apple.photos.cloud/production/private/records/lookup?clientBuildNumber=2422Hotfix23&clientMasteringNumber=2422Hotfix23&clientId=00000000-0000-4000-8000-000000000001&dsid=0000000001&remapEnums=true&getCurrentSyncToken=true",
+    "headers": {
+      "Origin": "https://www.icloud.com",
+      "Referer": "https://www.icloud.com/",
+      "Content-Type": "application/json",
+      "Accept": "*/*",
+      "Cookie": "X-APPLE-WEBAUTH-HSA-TRUST=FAKE_TRUST_NOT_REAL; X-APPLE-WEBAUTH-PCS-CloudKit=FAKE_PCS_NOT_REAL; X-APPLE-WEBAUTH-TOKEN=FAKE_TOKEN_NOT_REAL"
+    },
+    "body": {
+      "records": [
+        {
+          "recordName": "SYNTH-MASTER-EXIF"
+        },
+        {
+          "recordName": "SYNTH-MASTER-CORRUPT"
+        }
+      ],
+      "zoneID": {
+        "zoneName": "PrimarySync"
+      },
+      "desiredKeys": [
+        "mediaMetaDataEnc",
+        "mediaMetaDataType",
+        "resOriginalFingerprint"
+      ]
+    }
+  },
+  "response": {
+    "http_status": 200,
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "body": {
+      "records": [
+        {
+          "recordName": "SYNTH-MASTER-EXIF",
+          "recordType": "CPLMaster",
+          "fields": {
+            "mediaMetaDataType": {
+              "value": "CGImageProperties"
+            },
+            "mediaMetaDataEnc": {
+              "value": "YnBsaXN0MDDUAQIDBAUXJitWe0V4aWZ9VXtHUFN9VXtQTkd9VntUSUZGfdgGBwgJCgsMDQ4PEBESExUWXxAQRGF0ZVRpbWVPcmlnaW5hbFxFeHBvc3VyZVRpbWVXRk51bWJlcl8QEkZvY2FsTGVuSW4zNW1tRmlsbVtGb2NhbExlbmd0aF8QD0lTT1NwZWVkUmF0aW5nc18QD1BpeGVsWERpbWVuc2lvbl8QD1BpeGVsWURpbWVuc2lvbl8QEzIwMjY6MDE6MDIgMDM6MDQ6MDUjP2BiTdLxqfwjP/zMzMzMzM0QGCNAGgAAAAAAAKEUEGQRD6ARC7jXGBkaGxwdHh8gISIjJCVYQWx0aXR1ZGVZRGF0ZVN0YW1wWExhdGl0dWRlW0xhdGl0dWRlUmVmWUxvbmdpdHVkZVxMb25naXR1ZGVSZWZZVGltZVN0YW1wI0ApAAAAAAAAWjIwMjY6MDE6MDIjQEDvXCj1wo9RUyNAYua4UeuFH1FFWDAzOjA0OjA10icoKSpaQ29sb3JNb2RlbFtQcm9maWxlTmFtZVNSR0JaRGlzcGxheSBQM9MsLS4OLzBYRGF0ZVRpbWVUTWFrZVVNb2RlbFhTeW50aENhbVdNb2RlbC1YAAgAEQAYAB4AJAArADwATwBcAGQAeQCFAJcAqQC7ANEA2gDjAOUA7gDwAPIA9QD4AQcBEAEaASMBLwE5AUYBUAFZAWQBbQFvAXgBegGDAYgBkwGfAaMBrgG1Ab4BwwHJAdIAAAAAAAACAQAAAAAAAAAxAAAAAAAAAAAAAAAAAAAB2g=="
+            },
+            "resOriginalFingerprint": {
+              "value": "SYNTH-MASTER-EXIF"
+            }
+          }
+        },
+        {
+          "recordName": "SYNTH-MASTER-CORRUPT",
+          "recordType": "CPLMaster",
+          "fields": {
+            "mediaMetaDataEnc": {
+              "value": "bm90LWEtYnBsaXN0"
+            }
+          }
+        }
+      ]
+    }
+  }
+}

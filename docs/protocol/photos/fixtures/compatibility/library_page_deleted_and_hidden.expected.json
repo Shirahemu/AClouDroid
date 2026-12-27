@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "synthetic": true,
+  "case_id": "library_page_deleted_and_hidden",
+  "operation": "records_query_library",
+  "status": "ok",
+  "output": {
+    "success": true,
+    "hasMore": false,
+    "photos": [
+      {
+        "id": "SYNTH-HIDDEN-A1",
+        "masterId": "SYNTH-HIDDEN-M1",
+        "isHidden": true,
+        "mediaType": "IMAGE"
+      }
+    ],
+    "deletedIds": [
+      "SYNTH-TRASHED-A2",
+      "SYNTH-TRASHED-M2"
+    ]
+  }
+}

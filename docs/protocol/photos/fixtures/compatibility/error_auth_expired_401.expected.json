@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "synthetic": true,
+  "case_id": "error_auth_expired_401",
+  "operation": "records_query_library",
+  "status": "error",
+  "error": {
+    "errorCode": "AUTH_EXPIRED",
+    "httpStatus": 401,
+    "retryable": false
+  },
+  "output": {
+    "success": false,
+    "photos": [],
+    "deletedIds": []
+  }
+}

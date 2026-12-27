@@ -1,0 +1,75 @@
+{
+  "schema_version": 1,
+  "synthetic": true,
+  "case_id": "lookup_locations_valid_and_rejected",
+  "operation": "records_lookup_locations",
+  "region": "Global",
+  "credential_scope": "Session(Global)",
+  "request": {
+    "method": "POST",
+    "url": "https://p99-ckdatabasews.icloud.com/database/1/com.apple.photos.cloud/production/private/records/lookup?clientBuildNumber=2422Hotfix23&clientMasteringNumber=2422Hotfix23&clientId=00000000-0000-4000-8000-000000000001&dsid=0000000001&remapEnums=true&getCurrentSyncToken=true",
+    "headers": {
+      "Origin": "https://www.icloud.com",
+      "Referer": "https://www.icloud.com/",
+      "Content-Type": "application/json",
+      "Accept": "*/*",
+      "Cookie": "X-APPLE-WEBAUTH-HSA-TRUST=FAKE_TRUST_NOT_REAL; X-APPLE-WEBAUTH-PCS-CloudKit=FAKE_PCS_NOT_REAL; X-APPLE-WEBAUTH-TOKEN=FAKE_TOKEN_NOT_REAL"
+    },
+    "body": {
+      "records": [
+        {
+          "recordName": "SYNTH-LOC-VALID"
+        },
+        {
+          "recordName": "SYNTH-LOC-ZERO"
+        },
+        {
+          "recordName": "SYNTH-LOC-OOB"
+        }
+      ],
+      "zoneID": {
+        "zoneName": "PrimarySync"
+      },
+      "desiredKeys": [
+        "locationEnc"
+      ]
+    }
+  },
+  "response": {
+    "http_status": 200,
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "body": {
+      "records": [
+        {
+          "recordName": "SYNTH-LOC-VALID",
+          "recordType": "CPLAsset",
+          "fields": {
+            "locationEnc": {
+              "value": "YnBsaXN0MDDYAQIDBAUGBwgJCgsMDQoOClNhbHRWY291cnNlV2hvcnpBY2NTbGF0U2xvblVzcGVlZFl0aW1lc3RhbXBXdmVydEFjYyNALgAAAAAAACMAAAAAAAAAACNAFAAAAAAAACNAQuMv7FbV0CPAXprXcxj8UDNBx4O2koAAAAgZHSQsMDQ6RExVXmdweQAAAAAAAAEBAAAAAAAAAA8AAAAAAAAAAAAAAAAAAACC"
+            }
+          }
+        },
+        {
+          "recordName": "SYNTH-LOC-ZERO",
+          "recordType": "CPLAsset",
+          "fields": {
+            "locationEnc": {
+              "value": "YnBsaXN0MDDSAQIDA1NsYXRTbG9uIwAAAAAAAAAACA0RFQAAAAAAAAEBAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAe"
+            }
+          }
+        },
+        {
+          "recordName": "SYNTH-LOC-OOB",
+          "recordType": "CPLAsset",
+          "fields": {
+            "locationEnc": {
+              "value": "YnBsaXN0MDDSAQIDBFNsYXRTbG9uI0BXwAAAAAAAI0BeAAAAAAAACA0RFR4AAAAAAAABAQAAAAAAAAAFAAAAAAAAAAAAAAAAAAAAJw=="
+            }
+          }
+        }
+      ]
+    }
+  }
+}

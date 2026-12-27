@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "synthetic": true,
+  "case_id": "proposal_policy_cross_region_rejected",
+  "operation": "records_query_library",
+  "status": "policy_violation",
+  "error": {
+    "errorCode": "POLICY_VIOLATION",
+    "violation": "WrongRegion",
+    "httpStatus": 0,
+    "retryable": false
+  },
+  "output": {
+    "success": false
+  }
+}

@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "synthetic": true,
+  "case_id": "library_page_media_types_video_and_live",
+  "operation": "records_query_library",
+  "status": "ok",
+  "output": {
+    "success": true,
+    "hasMore": false,
+    "deletedIds": [],
+    "photos": [
+      {
+        "id": "SYNTH-LIVE-A1",
+        "masterId": "SYNTH-LIVE-M1",
+        "filename": "LIVE_0001.HEIC",
+        "mediaType": "LIVE_PHOTO",
+        "videoComplUrl": "https://cvws.icloud-content.com/SYNTH/live.mov?sig=FAKE",
+        "videoComplSize": 4300000
+      },
+      {
+        "id": "SYNTH-VID-COMPL-A2",
+        "masterId": "SYNTH-VID-COMPL-M2",
+        "filename": "CLIP_0002.MP4",
+        "mediaType": "VIDEO",
+        "duration": 7707,
+        "videoComplUrl": "https://cvws.icloud-content.com/SYNTH/clip-compl.mp4?sig=FAKE"
+      },
+      {
+        "id": "SYNTH-MOV-A3",
+        "masterId": "SYNTH-MOV-M3",
+        "filename": "CLIP_0003.MOV",
+        "mediaType": "VIDEO"
+      }
+    ]
+  }
+}

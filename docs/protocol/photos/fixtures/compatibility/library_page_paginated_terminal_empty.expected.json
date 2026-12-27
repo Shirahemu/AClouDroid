@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "synthetic": true,
+  "case_id": "library_page_paginated_terminal_empty",
+  "operation": "records_query_library",
+  "status": "ok",
+  "output": {
+    "success": true,
+    "hasMore": false,
+    "continuationMarker": "",
+    "deletedIds": [],
+    "photos": []
+  }
+}

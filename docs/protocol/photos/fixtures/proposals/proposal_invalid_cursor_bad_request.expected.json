@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "synthetic": true,
+  "case_id": "proposal_invalid_cursor_bad_request",
+  "operation": "records_query_library",
+  "status": "error",
+  "error": {
+    "errorCode": "UNKNOWN",
+    "httpStatus": 400,
+    "retryable": false,
+    "resetCursor": true
+  },
+  "output": {
+    "success": false,
+    "photos": [],
+    "deletedIds": []
+  }
+}

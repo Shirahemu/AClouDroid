@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "synthetic": true,
+  "case_id": "album_assets_triplets_ok",
+  "operation": "records_query_album_assets",
+  "status": "ok",
+  "output": {
+    "success": true,
+    "hasMore": true,
+    "continuationMarker": "SYNTH-ALBUM-NEXT",
+    "deletedIds": [],
+    "photos": [
+      {
+        "id": "SYNTH-ASSET-1",
+        "masterId": "SYNTH-MASTER-1",
+        "filename": "ALBUM_0001.JPG",
+        "isFavorite": true,
+        "mediaType": "IMAGE"
+      }
+    ],
+    "relations": [
+      {
+        "recordName": "SYNTH-ASSET-1-IN-SYNTH-ALBUM-1",
+        "albumId": "SYNTH-ALBUM-1",
+        "assetId": "SYNTH-ASSET-1",
+        "position": 1024,
+        "isKeyAsset": true
+      }
+    ]
+  }
+}

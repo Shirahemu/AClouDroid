@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "synthetic": true,
+  "case_id": "library_page_optional_absent_and_malformed",
+  "operation": "records_query_library",
+  "status": "ok",
+  "output": {
+    "success": true,
+    "hasMore": false,
+    "deletedIds": [],
+    "photos": [
+      {
+        "id": "SYNTH-OPT-A1",
+        "masterId": "SYNTH-OPT-M1",
+        "filename": "!!!raw-not-base64.jpg",
+        "assetDate": 0,
+        "addedDate": 0,
+        "width": 1536,
+        "height": 2048,
+        "size": 9999,
+        "mediaType": "IMAGE"
+      }
+    ]
+  }
+}

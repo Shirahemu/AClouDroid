@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "synthetic": true,
+  "case_id": "library_page_unpaired_and_duplicate_master",
+  "operation": "records_query_library",
+  "status": "ok",
+  "output": {
+    "success": true,
+    "hasMore": false,
+    "deletedIds": [],
+    "photos": [
+      {
+        "id": "SYNTH-SHARED-A1",
+        "masterId": "SYNTH-SHARED-M1",
+        "filename": "SHARED.JPG",
+        "mediaType": "IMAGE"
+      },
+      {
+        "id": "SYNTH-SHARED-A2",
+        "masterId": "SYNTH-SHARED-M1",
+        "filename": "SHARED.JPG",
+        "mediaType": "IMAGE"
+      },
+      {
+        "id": "SYNTH-UNPAIRED-A3",
+        "masterId": "SYNTH-MISSING-M3",
+        "filename": "SYNTH-UNPAIRED-A3",
+        "mediaType": ""
+      }
+    ]
+  }
+}

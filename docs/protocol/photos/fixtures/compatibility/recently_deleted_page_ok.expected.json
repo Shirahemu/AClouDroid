@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "synthetic": true,
+  "case_id": "recently_deleted_page_ok",
+  "operation": "records_query_recently_deleted",
+  "status": "ok",
+  "output": {
+    "success": true,
+    "hasMore": true,
+    "continuationMarker": "SYNTH-TRASH-PAGE-2",
+    "photos": [
+      {
+        "id": "SYNTH-DEL-A1",
+        "masterId": "SYNTH-DEL-M1",
+        "filename": "TRASH_0001.HEIC",
+        "isDeleted": true,
+        "dateExpunged": 1702592000000,
+        "mediaType": "IMAGE"
+      }
+    ],
+    "deletedIds": [
+      "SYNTH-EXPUNGED-A2",
+      "SYNTH-EXPUNGED-M2"
+    ]
+  }
+}

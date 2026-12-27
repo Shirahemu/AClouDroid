@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "synthetic": true,
+  "case_id": "zones_list_primary_sync_ok",
+  "operation": "zones_list",
+  "status": "ok",
+  "output": {
+    "success": true,
+    "ready": true,
+    "zoneName": "PrimarySync",
+    "syncToken": "SYNTH-SYNC-TOKEN-001"
+  }
+}

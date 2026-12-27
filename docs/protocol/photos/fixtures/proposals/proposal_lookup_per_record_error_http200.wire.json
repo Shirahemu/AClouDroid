@@ -1,0 +1,62 @@
+{
+  "schema_version": 1,
+  "synthetic": true,
+  "case_id": "proposal_lookup_per_record_error_http200",
+  "operation": "records_lookup_urls",
+  "region": "Global",
+  "credential_scope": "Session(Global)",
+  "request": {
+    "method": "POST",
+    "url": "https://p99-ckdatabasews.icloud.com/database/1/com.apple.photos.cloud/production/private/records/lookup?clientBuildNumber=2422Hotfix23&clientMasteringNumber=2422Hotfix23&clientId=00000000-0000-4000-8000-000000000001&dsid=0000000001&remapEnums=true&getCurrentSyncToken=true",
+    "headers": {
+      "Origin": "https://www.icloud.com",
+      "Referer": "https://www.icloud.com/",
+      "Content-Type": "application/json",
+      "Accept": "*/*",
+      "Cookie": "X-APPLE-WEBAUTH-HSA-TRUST=FAKE_TRUST_NOT_REAL; X-APPLE-WEBAUTH-PCS-CloudKit=FAKE_PCS_NOT_REAL; X-APPLE-WEBAUTH-TOKEN=FAKE_TOKEN_NOT_REAL"
+    },
+    "body": {
+      "records": [
+        {
+          "recordName": "SYNTH-MASTER-OK"
+        },
+        {
+          "recordName": "SYNTH-MASTER-GONE"
+        }
+      ],
+      "zoneID": {
+        "zoneName": "PrimarySync"
+      },
+      "desiredKeys": [
+        "resJPEGThumbRes",
+        "resOriginalRes"
+      ]
+    }
+  },
+  "response": {
+    "http_status": 200,
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "body": {
+      "records": [
+        {
+          "recordName": "SYNTH-MASTER-OK",
+          "recordType": "CPLMaster",
+          "fields": {
+            "resJPEGThumbRes": {
+              "value": {
+                "downloadURL": "https://cvws.icloud-content.com/SYNTH/ok.jpg?sig=FAKE"
+              }
+            }
+          }
+        },
+        {
+          "recordName": "SYNTH-MASTER-GONE",
+          "serverErrorCode": "NOT_FOUND",
+          "reason": "Synthetic record not found"
+        }
+      ]
+    }
+  }
+}

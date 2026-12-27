@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "synthetic": true,
+  "case_id": "smart_album_hidden_and_favorite_ok",
+  "operation": "records_query_smart_album",
+  "status": "ok",
+  "output": {
+    "success": true,
+    "hasMore": false,
+    "deletedIds": [],
+    "photos": [
+      {
+        "id": "SYNTH-FAV-A1",
+        "masterId": "SYNTH-FAV-M1",
+        "filename": "FAV_0001.JPG",
+        "isFavorite": true,
+        "mediaType": "IMAGE"
+      }
+    ]
+  }
+}

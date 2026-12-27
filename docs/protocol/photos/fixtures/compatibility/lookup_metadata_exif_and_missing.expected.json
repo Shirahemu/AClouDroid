@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "synthetic": true,
+  "case_id": "lookup_metadata_exif_and_missing",
+  "operation": "records_lookup_metadata",
+  "status": "ok",
+  "output": {
+    "success": true,
+    "items": {
+      "SYNTH-MASTER-EXIF": {
+        "hasMetadata": true,
+        "cameraMake": "SynthCam",
+        "cameraModel": "Model-X",
+        "fNumber": 1.8,
+        "exposureTime": 0.002,
+        "iso": 100,
+        "focalLength": 6.5,
+        "focalLength35": 24,
+        "dateTimeOriginal": "2026:01:02 03:04:05",
+        "pixelWidth": 4000,
+        "pixelHeight": 3000,
+        "colorModel": "RGB",
+        "profileName": "Display P3",
+        "gps": {
+          "latitude": -33.87,
+          "longitude": 151.21,
+          "altitude": 12.5,
+          "timestamp": "2026:01:02 03:04:05"
+        },
+        "originalFingerprint": "SYNTH-MASTER-EXIF"
+      },
+      "SYNTH-MASTER-CORRUPT": {
+        "hasMetadata": false
+      }
+    }
+  }
+}

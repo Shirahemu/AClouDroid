@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "synthetic": true,
+  "case_id": "proposal_policy_untrusted_host_rejected",
+  "operation": "cdn_media_download",
+  "status": "policy_violation",
+  "error": {
+    "errorCode": "POLICY_VIOLATION",
+    "violation": "UntrustedHost",
+    "httpStatus": 0,
+    "retryable": false
+  },
+  "output": {
+    "success": false
+  }
+}

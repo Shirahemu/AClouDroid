@@ -1,0 +1,122 @@
+{
+  "schema_version": 1,
+  "synthetic": true,
+  "case_id": "albums_list_filters_roots_and_dedups",
+  "operation": "records_query_albums",
+  "region": "Global",
+  "credential_scope": "Session(Global)",
+  "request": {
+    "method": "POST",
+    "url": "https://p99-ckdatabasews.icloud.com/database/1/com.apple.photos.cloud/production/private/records/query?clientBuildNumber=2422Hotfix23&clientMasteringNumber=2422Hotfix23&clientId=00000000-0000-4000-8000-000000000001&dsid=0000000001&remapEnums=true&getCurrentSyncToken=true",
+    "headers": {
+      "Origin": "https://www.icloud.com",
+      "Referer": "https://www.icloud.com/",
+      "Content-Type": "application/json",
+      "Accept": "*/*",
+      "Cookie": "X-APPLE-WEBAUTH-HSA-TRUST=FAKE_TRUST_NOT_REAL; X-APPLE-WEBAUTH-PCS-CloudKit=FAKE_PCS_NOT_REAL; X-APPLE-WEBAUTH-TOKEN=FAKE_TOKEN_NOT_REAL"
+    },
+    "body": {
+      "query": {
+        "recordType": "CPLAlbumByPositionLive"
+      },
+      "zoneID": {
+        "zoneName": "PrimarySync"
+      },
+      "resultsLimit": 200
+    }
+  },
+  "response": {
+    "http_status": 200,
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "body": {
+      "records": [
+        {
+          "recordName": "----Root-Folder----",
+          "recordType": "CPLAlbum",
+          "fields": {
+            "albumType": {
+              "value": 3
+            },
+            "position": {
+              "value": 0
+            }
+          }
+        },
+        {
+          "recordName": "----Project-Root-Folder----",
+          "recordType": "CPLAlbum",
+          "fields": {
+            "albumType": {
+              "value": 3
+            },
+            "position": {
+              "value": 0
+            }
+          }
+        },
+        {
+          "recordName": "SYNTH-FOLDER-1",
+          "recordType": "CPLAlbum",
+          "recordChangeTag": "tag-f1",
+          "fields": {
+            "albumType": {
+              "value": 3
+            },
+            "albumNameEnc": {
+              "value": "VHJpcHM="
+            },
+            "position": {
+              "value": 200
+            },
+            "sortAscending": {
+              "value": 1
+            }
+          }
+        },
+        {
+          "recordName": "SYNTH-ALBUM-1",
+          "recordType": "CPLAlbum",
+          "recordChangeTag": "tag-a1",
+          "fields": {
+            "albumType": {
+              "value": 0
+            },
+            "albumNameEnc": {
+              "value": "TW91bnRhaW5z"
+            },
+            "parentId": {
+              "value": "SYNTH-FOLDER-1"
+            },
+            "position": {
+              "value": 100
+            },
+            "sortType": {
+              "value": 1
+            },
+            "sortAscending": {
+              "value": 0
+            }
+          }
+        },
+        {
+          "recordName": "SYNTH-ALBUM-1",
+          "recordType": "CPLAlbum",
+          "recordChangeTag": "tag-a1-dup",
+          "fields": {
+            "albumType": {
+              "value": 0
+            },
+            "albumNameEnc": {
+              "value": "TW91bnRhaW5zIER1cA=="
+            },
+            "position": {
+              "value": 100
+            }
+          }
+        }
+      ]
+    }
+  }
+}
