@@ -297,6 +297,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "icloud-photos"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "bytes",
+ "icloud-policy",
+ "icloud-transport",
+ "icloud-types",
+ "percent-encoding",
+ "tokio",
+ "url",
+ "zeroize",
+]
+
+[[package]]
 name = "icloud-policy"
 version = "0.1.0"
 dependencies = [
