@@ -509,16 +509,18 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
             res = self.inner.client.send(request) => res?,
         };
 
+        if response.final_scope != RequestScope::Session(region) {
+            return Err(SessionError::RegionMismatch);
+        }
+
         match response.status {
             200 => {}
-            401 | 421 => return Err(SessionError::SessionExpired),
+            401 | 421 => {
+                return self.invalidate_stale_restore_if_current(restore_epoch, &cancel);
+            }
             409 => return Err(SessionError::Conflict),
             429 => return Err(SessionError::RateLimited),
             status => return Err(SessionError::HttpStatus(status)),
-        }
-
-        if response.final_scope != RequestScope::Session(region) {
-            return Err(SessionError::RegionMismatch);
         }
 
         let payload = parse_and_validate_setup_response(&response.body, region)?;
@@ -534,7 +536,7 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
             cookies_changed = true;
         }
         if !staged_cookies.has_auth_token() {
-            return Err(SessionError::MissingRequiredCookies);
+            return self.invalidate_stale_restore_if_current(restore_epoch, &cancel);
         }
 
         // Single lock order (state -> store) with strict cancellation and epoch checks before commit.
@@ -749,7 +751,11 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
             }
         };
 
-        // Classify HTTP status before touching state.
+        if response.final_scope != RequestScope::Session(region) {
+            return Err(SessionError::RegionMismatch);
+        }
+
+        // Classify HTTP status before touching state. 429 and 5xx are NOT revocation.
         match response.status {
             200 => {}
             401 | 421 => {
@@ -758,19 +764,20 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
                     .state
                     .lock()
                     .map_err(|_| SessionError::Conflict)?;
-                if guard.epoch != captured_epoch || guard.kind != SessionStateKind::Active {
+                if leader_cancel.is_cancelled() {
+                    return Err(SessionError::Cancelled);
+                }
+                if guard.epoch != captured_epoch
+                    || guard.kind != SessionStateKind::Active
+                    || guard.dsid.as_ref() != Some(&bound_dsid)
+                {
                     return Err(SessionError::SessionInvalidated);
                 }
-                guard.kind = SessionStateKind::Expired;
-                return Err(SessionError::SessionExpired);
+                return Err(self.invalidate_expired_session_locked(&mut guard));
             }
             409 => return Err(SessionError::Conflict),
             429 => return Err(SessionError::RateLimited),
             status => return Err(SessionError::HttpStatus(status)),
-        }
-
-        if response.final_scope != RequestScope::Session(region) {
-            return Err(SessionError::RegionMismatch);
         }
 
         let payload = parse_and_validate_setup_response(&response.body, region)?;
@@ -807,7 +814,7 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
             cookies_changed = true;
         }
         if !next_cookies.has_auth_token() {
-            return Err(SessionError::MissingRequiredCookies);
+            return Err(self.invalidate_expired_session_locked(&mut guard));
         }
 
         if cookies_changed {
@@ -829,56 +836,21 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
         Ok(guard.summary())
     }
 
-    /// Builds an authenticated `Session(region)` request bound to an explicit
-    /// [`SessionBinding`] (mandatory expected DSID and generation).
-    ///
-    /// Fails closed if the session is not active, missing required auth token, or if either
-    /// DSID or generation does not match. Prefer [`Self::execute_account_request`] when
-    /// executing requests directly so cancellation and stale-response rejection are enforced
-    /// across the full request lifecycle.
-    pub fn build_session_request(
-        &self,
-        binding: &SessionBinding,
-        method: Method,
-        raw_url: &str,
-        body: RequestBody,
-        cancel: CancellationToken,
-    ) -> Result<Request, SessionError> {
-        let (region, cookie_header) = {
-            let guard = self
-                .inner
-                .state
-                .lock()
-                .map_err(|_| SessionError::Conflict)?;
-            verify_active_binding(&guard, binding)?;
-            let Some(cookie_header) = guard.cookies.to_cookie_header()? else {
-                return Err(SessionError::MissingRequiredCookies);
-            };
-            (guard.region, cookie_header)
-        };
-
-        let validated_url = validate(raw_url, RequestScope::Session(region))?;
-        let creds = SessionCredentials::new()
-            .with_cookie(cookie_header)
-            .with_region_origin(true);
-
-        Ok(Request::builder(method, validated_url)
-            .header(SafeHeaderName::UserAgent, DEFAULT_USER_AGENT)?
-            .header(SafeHeaderName::Accept, "*/*")?
-            .credentials(creds)
-            .body(body)
-            .cancellation(cancel)
-            .build()?)
-    }
-
     /// Executes an authenticated account request bound to [`SessionBinding`] (mandatory
     /// expected DSID + generation).
     ///
+    /// This is the sole public integration boundary for authenticated regional service calls
+    /// (raw authenticated `Request` construction is intentionally not exported):
     /// - Binds cancellation to both caller `cancel` and the session lifecycle token (cancelled
-    ///   immediately on `logout()` or `establish()`).
-    /// - Re-verifies `(Active, epoch, dsid, generation)` after the response arrives so stale
-    ///   responses or cookie rotations from an invalidated/replaced account are discarded with
-    ///   `SessionInvalidated` rather than committed locally.
+    ///   immediately on `logout()`, revocation, or `establish()`).
+    /// - Requires `final_scope == RequestScope::Session(region)` before returning any response
+    ///   (rejecting `CookieFree` redirect bodies fail-closed with `RegionMismatch`).
+    /// - Re-verifies `(Active, epoch, dsid, generation)` and caller cancellation under the
+    ///   `state` lock before committing cookie rotations or returning the response.
+    /// - Confirmed `401`/`421` expiration or valid root-scoped auth-token deletion on `200`
+    ///   atomically invalidates the current binding/epoch, cancels operations, zeroizes local
+    ///   secrets, and durably clears the stored record (or enters `CleanupPending` on store
+    ///   failure). `429` and `5xx` responses are never treated as revocation.
     /// - **Already-sent request limit:** Cancelling an in-flight request aborts the local
     ///   stream and prevents stale local commits, but cannot un-send bytes already transmitted
     ///   onto the network or undo server-side side effects already processed by Apple.
@@ -939,6 +911,12 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
             res = self.inner.client.send(request) => res?,
         };
 
+        // Require Session(region) final scope before returning or acting on any account response;
+        // reject CookieFree redirect bodies fail-closed.
+        if response.final_scope != RequestScope::Session(region) {
+            return Err(SessionError::RegionMismatch);
+        }
+
         let mut guard = self
             .inner
             .state
@@ -952,15 +930,19 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
             return Err(SessionError::SessionInvalidated);
         }
 
-        if response.final_scope == RequestScope::Session(region) && !response.set_cookies.is_empty()
-        {
+        // Confirmed 401/421 expiration atomically revokes the current binding; 429/5xx do not.
+        if matches!(response.status, 401 | 421) {
+            return Err(self.invalidate_expired_session_locked(&mut guard));
+        }
+
+        if response.status == 200 && !response.set_cookies.is_empty() {
             let mut next_cookies = guard.cookies.clone();
             let changed =
                 next_cookies.apply_set_cookies_for_origin(&response.set_cookies, &validated_url)?;
+            if !next_cookies.has_auth_token() {
+                return Err(self.invalidate_expired_session_locked(&mut guard));
+            }
             if changed {
-                if !next_cookies.has_auth_token() {
-                    return Err(SessionError::MissingRequiredCookies);
-                }
                 let Some(serialized) = next_cookies.to_cookie_header()? else {
                     return Err(SessionError::MissingRequiredCookies);
                 };
@@ -977,6 +959,51 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
         }
 
         Ok(response)
+    }
+
+    fn invalidate_stale_restore_if_current(
+        &self,
+        restore_epoch: u64,
+        cancel: &CancellationToken,
+    ) -> Result<SessionSummary, SessionError> {
+        let mut guard = self
+            .inner
+            .state
+            .lock()
+            .map_err(|_| SessionError::Conflict)?;
+        if cancel.is_cancelled() {
+            return Err(SessionError::Cancelled);
+        }
+        if guard.kind == SessionStateKind::CleanupPending {
+            return Err(SessionError::CleanupPending);
+        }
+        if guard.epoch != restore_epoch || guard.kind == SessionStateKind::Active {
+            return Err(SessionError::SessionInvalidated);
+        }
+        Err(self.invalidate_expired_session_locked(&mut guard))
+    }
+
+    /// Atomically revokes the current session under the `state` lock (`state` -> `store`):
+    /// cancels active operations, bumps `epoch`, zeroizes local secrets, and durably clears
+    /// the stored record. If durable store clearing fails, transitions to `CleanupPending`
+    /// (fail-closed) and returns `SessionError::Storage`; otherwise transitions to `Expired`
+    /// and returns `SessionError::SessionExpired`.
+    fn invalidate_expired_session_locked(&self, guard: &mut SessionState) -> SessionError {
+        guard.cancel_active_operations();
+        guard.epoch = guard.epoch.saturating_add(1);
+        guard.clear_secrets();
+
+        if let Err(err) = self.inner.store.mark_cleanup_pending() {
+            guard.kind = SessionStateKind::CleanupPending;
+            return SessionError::Storage(err);
+        }
+        if let Err(err) = self.inner.store.complete_cleanup() {
+            guard.kind = SessionStateKind::CleanupPending;
+            return SessionError::Storage(err);
+        }
+
+        guard.kind = SessionStateKind::Expired;
+        SessionError::SessionExpired
     }
 
     /// Builds an explicit `CookieFree` transfer request that NEVER attaches session cookies

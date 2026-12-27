@@ -248,10 +248,23 @@ fn cookies_enforce_allowlist_attributes_deletion_and_redaction() -> TestResult {
         Err(SessionError::MalformedCookie)
     );
 
-    // Max-Age=0 deletes cookie.
+    // Host-only, narrower Domain/Path, or non-Secure deletions MUST NOT delete root cookies.
+    for non_root_del in [
+        "X-APPLE-WEBAUTH-HSA-TRUST=deleted; Max-Age=0; Path=/",
+        "X-APPLE-WEBAUTH-HSA-TRUST=deleted; Max-Age=0; Path=/; Secure",
+        "X-APPLE-WEBAUTH-HSA-TRUST=deleted; Domain=setup.icloud.com; Max-Age=0; Path=/; Secure",
+        "X-APPLE-WEBAUTH-HSA-TRUST=deleted; Domain=.icloud.com; Max-Age=0; Path=/setup; Secure",
+    ] {
+        let changed =
+            set.apply_set_cookies_for_origin(&[SecretValue::new(non_root_del)?], &origin)?;
+        assert!(!changed, "{non_root_del}");
+        assert!(set.has_hsa_trust(), "{non_root_del}");
+    }
+
+    // Valid root-scoped deletion (Secure + regional root Domain + Path=/ + Max-Age=0) deletes cookie.
     let deleted = set.apply_set_cookies_for_origin(
         &[SecretValue::new(
-            "X-APPLE-WEBAUTH-HSA-TRUST=deleted; Max-Age=0; Path=/",
+            "X-APPLE-WEBAUTH-HSA-TRUST=deleted; Domain=.icloud.com; Max-Age=0; Path=/; Secure",
         )?],
         &origin,
     )?;
@@ -368,26 +381,28 @@ async fn isolated_accounts_scope_separation_and_atomic_storage_failure() -> Test
     let wrong_dsid_binding = SessionBinding::new(Dsid::parse("999999")?, 1);
     assert_eq!(
         sess_global
-            .build_session_request(
+            .execute_account_request(
                 &wrong_dsid_binding,
                 Method::Get,
                 "https://p12-drivews.icloud.com/item",
                 RequestBody::Empty,
                 CancellationToken::new(),
             )
+            .await
             .err(),
         Some(SessionError::AccountMismatch)
     );
     let wrong_gen_binding = SessionBinding::new(Dsid::parse("111111")?, 99);
     assert_eq!(
         sess_global
-            .build_session_request(
+            .execute_account_request(
                 &wrong_gen_binding,
                 Method::Get,
                 "https://p12-drivews.icloud.com/item",
                 RequestBody::Empty,
                 CancellationToken::new(),
             )
+            .await
             .err(),
         Some(SessionError::AccountMismatch)
     );
@@ -453,7 +468,7 @@ async fn staged_restore_never_exposes_credentials_before_validation_and_handles_
         immediate_resp(401, RequestScope::Session(Region::Global), vec![], b"{}"),
     ]));
 
-    let handle = SessionHandle::new(Region::Global, client, store)?;
+    let handle = SessionHandle::new(Region::Global, client, store.clone())?;
     let cancel = CancellationToken::new();
     let h_clone = handle.clone();
     let c_clone = cancel.clone();
@@ -467,13 +482,14 @@ async fn staged_restore_never_exposes_credentials_before_validation_and_handles_
     let probe_binding = SessionBinding::new(Dsid::parse("111111")?, 1);
     assert_eq!(
         handle
-            .build_session_request(
+            .execute_account_request(
                 &probe_binding,
                 Method::Get,
                 "https://p12-drivews.icloud.com/item",
                 RequestBody::Empty,
                 CancellationToken::new(),
             )
+            .await
             .err(),
         Some(SessionError::NotAuthenticated)
     );
@@ -489,12 +505,13 @@ async fn staged_restore_never_exposes_credentials_before_validation_and_handles_
     );
     assert_eq!(handle.summary().state, SessionStateKind::SignedOut);
 
-    // 401 leaves SignedOut.
+    // Confirmed 401 during restore durably clears the stale stored record and sets Expired.
     assert_eq!(
         handle.restore_from_store(CancellationToken::new()).await,
         Err(SessionError::SessionExpired)
     );
-    assert_eq!(handle.summary().state, SessionStateKind::SignedOut);
+    assert_eq!(handle.summary().state, SessionStateKind::Expired);
+    assert!(store.load()?.is_none());
     Ok(())
 }
 
@@ -583,13 +600,14 @@ async fn logout_clears_local_state_despite_marker_write_failure_and_scoped_clean
     );
     assert_eq!(
         handle
-            .build_session_request(
+            .execute_account_request(
                 &binding,
                 Method::Get,
                 "https://p12-drivews.icloud.com/item",
                 RequestBody::Empty,
                 CancellationToken::new(),
             )
+            .await
             .err(),
         Some(SessionError::CleanupPending)
     );
@@ -937,5 +955,215 @@ async fn caller_cancellation_before_commit_prevents_restore_and_account_commit()
             .expose_secret()
             .contains("tok-rotated-acct")
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn root_auth_deletion_on_200_and_401_421_atomically_revoke_cancel_parallel_and_clear_store()
+-> TestResult {
+    // 1. Account request returning 200 with valid root-scoped auth-token deletion cancels
+    //    parallel request, zeroizes local secrets, and durably clears stored record.
+    let parallel_started = Arc::new(Notify::new());
+    let parallel_gate = Arc::new(Notify::new());
+    let ps_c = Arc::clone(&parallel_started);
+    let pg_c = Arc::clone(&parallel_gate);
+
+    let client = Arc::new(ScriptedTransport::new(vec![
+        // Parallel account request stays in flight
+        Box::new(move |_req| {
+            Box::pin(async move {
+                ps_c.notify_one();
+                pg_c.notified().await;
+                Ok(SessionHttpResponse {
+                    status: 200,
+                    final_scope: RequestScope::Session(Region::Global),
+                    set_cookies: vec![],
+                    body: Bytes::from_static(b"{}"),
+                })
+            })
+        }),
+        // Revoking account request returns 200 with root-scoped Max-Age=0 deletion of auth token
+        immediate_resp(
+            200,
+            RequestScope::Session(Region::Global),
+            vec!["X-APPLE-WEBAUTH-TOKEN=; Domain=.icloud.com; Path=/; Secure; Max-Age=0"],
+            b"{}",
+        ),
+        // 429 and 503 on a fresh session are NOT revocation
+        immediate_resp(429, RequestScope::Session(Region::Global), vec![], b"{}"),
+        immediate_resp(503, RequestScope::Session(Region::Global), vec![], b"{}"),
+        // CookieFree redirect response is rejected fail-closed
+        immediate_resp(200, RequestScope::CookieFree, vec![], b"redirected-body"),
+        // 401 with persistence failure enters fail-closed CleanupPending
+        immediate_resp(401, RequestScope::Session(Region::Global), vec![], b"{}"),
+    ]));
+
+    let store = Arc::new(InMemorySessionStore::new());
+    let handle = SessionHandle::new(Region::Global, client, store.clone())?;
+    handle.establish(synthetic_seed(Region::Global, "111111", "tok-1")?)?;
+    let binding = handle.active_binding().ok_or("expected binding")?;
+
+    let h_par = handle.clone();
+    let b_par = binding.clone();
+    let parallel_task = tokio::spawn(async move {
+        h_par
+            .execute_account_request(
+                &b_par,
+                Method::Get,
+                "https://p12-drivews.icloud.com/parallel",
+                RequestBody::Empty,
+                CancellationToken::new(),
+            )
+            .await
+    });
+    parallel_started.notified().await;
+
+    let revoke_err = handle
+        .execute_account_request(
+            &binding,
+            Method::Get,
+            "https://p12-drivews.icloud.com/revoke",
+            RequestBody::Empty,
+            CancellationToken::new(),
+        )
+        .await
+        .err();
+    assert_eq!(revoke_err, Some(SessionError::SessionExpired));
+    assert_eq!(handle.summary().state, SessionStateKind::Expired);
+    assert!(!handle.summary().has_auth_token);
+    assert!(handle.account_dsid().is_none());
+    assert!(store.load()?.is_none(), "persisted record must be cleared");
+    assert_eq!(
+        parallel_task.await?.err(),
+        Some(SessionError::SessionInvalidated),
+        "parallel request must be cancelled on atomic revocation"
+    );
+
+    // 2. 429 and 503 are NOT revocation; CookieFree redirect body is rejected fail-closed.
+    handle.establish(synthetic_seed(Region::Global, "222222", "tok-2")?)?;
+    let binding2 = handle.active_binding().ok_or("expected binding2")?;
+
+    let r429 = handle
+        .execute_account_request(
+            &binding2,
+            Method::Get,
+            "https://p12-drivews.icloud.com/rate",
+            RequestBody::Empty,
+            CancellationToken::new(),
+        )
+        .await?;
+    assert_eq!(r429.status, 429);
+    assert_eq!(handle.summary().state, SessionStateKind::Active);
+    assert!(store.load()?.is_some());
+
+    let r503 = handle
+        .execute_account_request(
+            &binding2,
+            Method::Get,
+            "https://p12-drivews.icloud.com/err",
+            RequestBody::Empty,
+            CancellationToken::new(),
+        )
+        .await?;
+    assert_eq!(r503.status, 503);
+    assert_eq!(handle.summary().state, SessionStateKind::Active);
+
+    let cf_err = handle
+        .execute_account_request(
+            &binding2,
+            Method::Get,
+            "https://p12-drivews.icloud.com/redir",
+            RequestBody::Empty,
+            CancellationToken::new(),
+        )
+        .await
+        .err();
+    assert_eq!(cf_err, Some(SessionError::RegionMismatch));
+    assert_eq!(handle.summary().state, SessionStateKind::Active);
+
+    // 3. Confirmed 401 when store cleanup fails enters fail-closed CleanupPending.
+    store.fail_next_cleanup();
+    let fail_clear_err = handle
+        .execute_account_request(
+            &binding2,
+            Method::Get,
+            "https://p12-drivews.icloud.com/unauth",
+            RequestBody::Empty,
+            CancellationToken::new(),
+        )
+        .await
+        .err();
+    assert_eq!(
+        fail_clear_err,
+        Some(SessionError::Storage(SessionStoreError::CleanupFailed))
+    );
+    assert_eq!(handle.summary().state, SessionStateKind::CleanupPending);
+    assert!(handle.account_dsid().is_none());
+    assert!(!handle.summary().has_auth_token);
+    Ok(())
+}
+
+#[tokio::test]
+async fn refresh_200_auth_deletion_revokes_and_stale_401_after_account_switch_never_touches_new_session()
+-> TestResult {
+    let started = Arc::new(Notify::new());
+    let gate = Arc::new(Notify::new());
+    let s_c = Arc::clone(&started);
+    let g_c = Arc::clone(&gate);
+
+    let client = Arc::new(ScriptedTransport::new(vec![
+        // 1. Refresh returns 200 with valid root-scoped auth-token deletion -> atomic revocation.
+        immediate_resp(
+            200,
+            RequestScope::Session(Region::Global),
+            vec![
+                "X-APPLE-WEBAUTH-TOKEN=; Domain=.icloud.com; Path=/; Secure; Max-Age=0",
+            ],
+            br#"{"dsInfo":{"dsid":"111111"},"webservices":{"ckdatabasews":{"url":"https://p12-ckdatabasews.icloud.com"}}}"#,
+        ),
+        // 2. In-flight refresh on account 2 receives 401 AFTER account 3 is established.
+        Box::new(move |_req| {
+            Box::pin(async move {
+                s_c.notify_one();
+                g_c.notified().await;
+                Ok(SessionHttpResponse {
+                    status: 401,
+                    final_scope: RequestScope::Session(Region::Global),
+                    set_cookies: vec![],
+                    body: Bytes::from_static(b"{}"),
+                })
+            })
+        }),
+    ]));
+
+    let store = Arc::new(InMemorySessionStore::new());
+    let handle = SessionHandle::new(Region::Global, client, store.clone())?;
+    handle.establish(synthetic_seed(Region::Global, "111111", "tok-1")?)?;
+
+    assert_eq!(
+        handle.refresh(CancellationToken::new()).await,
+        Err(SessionError::SessionExpired)
+    );
+    assert_eq!(handle.summary().state, SessionStateKind::Expired);
+    assert!(store.load()?.is_none());
+
+    // Establish account 2, start refresh, then switch to account 3 before 401 arrives.
+    handle.establish(synthetic_seed(Region::Global, "222222", "tok-2")?)?;
+    let h_ref = handle.clone();
+    let ref_task = tokio::spawn(async move { h_ref.refresh(CancellationToken::new()).await });
+    started.notified().await;
+
+    handle.establish(synthetic_seed(Region::Global, "333333", "tok-3")?)?;
+    gate.notify_one();
+
+    // Stale 401 must return SessionInvalidated and NEVER touch account 3 or its stored record.
+    assert_eq!(ref_task.await?, Err(SessionError::SessionInvalidated));
+    assert_eq!(handle.summary().state, SessionStateKind::Active);
+    assert_eq!(
+        handle.account_dsid().as_ref().map(Dsid::as_str),
+        Some("333333")
+    );
+    let persisted = store.load()?.ok_or("account 3 record must remain intact")?;
+    assert_eq!(persisted.dsid.as_str(), "333333");
     Ok(())
 }

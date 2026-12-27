@@ -262,7 +262,9 @@ impl CookieSet {
                     if path_attr.is_some() {
                         return Err(SessionError::MalformedCookie);
                     }
-                    if val_attr != "/" {
+                    if !val_attr.starts_with('/')
+                        || val_attr.bytes().any(|b| b < 0x20 || b == 0x7f || b == b';')
+                    {
                         return Err(SessionError::MalformedCookie);
                     }
                     path_attr = Some(val_attr.to_owned());
@@ -310,12 +312,20 @@ impl CookieSet {
             let delete_requested = val.is_empty() || expired_by_attr;
 
             if delete_requested {
-                // Safe deletion: validate Domain (if present) belongs to region & matches origin
-                // without ever inserting or widening scope.
+                // Safe root-scoped deletion: only delete a root-scoped regional cookie when
+                // the Set-Cookie explicitly proves Secure + regional root Domain + Path=/.
+                // Cross-region or untrusted Domain fails closed; host-only, narrower subdomain
+                // Domain, missing/narrower Path, or non-Secure deletions are ignored so they
+                // cannot delete root regional cookies.
                 if let Some(domain) = domain_attr.as_deref() {
                     validate_deletion_domain(domain, &origin_host_lower, region)?;
                 }
-                if self.remove_canonical(canonical) {
+                let is_root_scoped_deletion = seen_secure
+                    && path_attr.as_deref() == Some("/")
+                    && domain_attr
+                        .as_deref()
+                        .is_some_and(|d| d == regional_root_suffix(region));
+                if is_root_scoped_deletion && self.remove_canonical(canonical) {
                     changed = true;
                 }
             } else {
@@ -706,10 +716,31 @@ mod tests {
             );
         }
 
-        // Past Expires safely deletes the cookie without widening.
+        // Host-only, narrower subdomain Domain, missing/narrower Path, or non-Secure deletions
+        // MUST NOT delete the root regional cookie.
+        for non_root_del in [
+            "X-APPLE-WEBAUTH-TOKEN=; Max-Age=0; Path=/; Secure",
+            "X-APPLE-WEBAUTH-TOKEN=; Domain=setup.icloud.com.cn; Path=/; Secure; Max-Age=0",
+            "X-APPLE-WEBAUTH-TOKEN=; Domain=.icloud.com.cn; Path=/setup; Secure; Max-Age=0",
+            "X-APPLE-WEBAUTH-TOKEN=; Domain=.icloud.com.cn; Secure; Max-Age=0",
+            "X-APPLE-WEBAUTH-TOKEN=; Domain=.icloud.com.cn; Path=/; Max-Age=0",
+        ] {
+            let changed = set.apply_set_cookies_for_origin_at(
+                &[SecretValue::new(non_root_del).map_err(|_| SessionError::MalformedCookie)?],
+                &cn_origin,
+                1_700_000_000,
+            )?;
+            assert!(!changed, "{non_root_del}");
+            assert!(
+                set.has_auth_token(),
+                "root cookie must remain: {non_root_del}"
+            );
+        }
+
+        // Valid root-scoped deletion (Secure + regional root Domain + Path=/ + past Expires) deletes it.
         let expired = set.apply_set_cookies_for_origin_at(
             &[SecretValue::new(
-                "X-APPLE-WEBAUTH-TOKEN=tok-1; Domain=.icloud.com.cn; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+                "X-APPLE-WEBAUTH-TOKEN=tok-1; Domain=.icloud.com.cn; Path=/; Secure; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
             )
             .map_err(|_| SessionError::MalformedCookie)?],
             &cn_origin,
