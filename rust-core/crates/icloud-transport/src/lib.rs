@@ -19,7 +19,9 @@ mod request;
 #[cfg(test)]
 mod tests;
 
-pub use crate::body::{BoundedResponseStream, Response, ResponseHead};
+pub use crate::body::{
+    BoundedResponseStream, ContentRange, MAX_RETRY_AFTER, Response, ResponseHead,
+};
 pub use crate::cancel::CancellationToken;
 pub use crate::client::Transport;
 pub use crate::config::{BodyLimits, TimeoutConfig, TransportConfig};

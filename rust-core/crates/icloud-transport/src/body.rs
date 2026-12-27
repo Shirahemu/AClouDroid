@@ -60,6 +60,120 @@ impl ContentEncoding {
     }
 }
 
+/// Upper bound for parsed `Retry-After` delta-seconds values (24 hours).
+pub const MAX_RETRY_AFTER: Duration = Duration::from_secs(86_400);
+
+/// Validated RFC 9110 `Content-Range: bytes <start>-<end>/<total|*>` header value.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ContentRange {
+    start: u64,
+    end_inclusive: u64,
+    total_length: Option<u64>,
+}
+
+impl ContentRange {
+    /// Parses a single `Content-Range` byte-range value (`bytes <start>-<end>/<total|*>`).
+    ///
+    /// Rejects non-`bytes` units, unsatisfied ranges (`bytes */<len>`), `start > end`,
+    /// `end >= total`, zero totals, signed/non-digit numbers, and length overflow.
+    pub fn parse(raw: &str) -> Result<Self, TransportError> {
+        let trimmed = raw.trim();
+        let rest = trimmed
+            .strip_prefix("bytes ")
+            .ok_or(TransportError::ProtocolError)?;
+        let (range_part, total_part) = rest.split_once('/').ok_or(TransportError::ProtocolError)?;
+        let (start_str, end_str) = range_part
+            .split_once('-')
+            .ok_or(TransportError::ProtocolError)?;
+
+        let start = parse_strict_u64(start_str)?;
+        let end_inclusive = parse_strict_u64(end_str)?;
+        if start > end_inclusive {
+            return Err(TransportError::ProtocolError);
+        }
+        // Ensure `(end_inclusive - start) + 1` does not overflow `u64`.
+        end_inclusive
+            .checked_sub(start)
+            .and_then(|d| d.checked_add(1))
+            .ok_or(TransportError::ProtocolError)?;
+
+        let total_length = if total_part == "*" {
+            None
+        } else {
+            let total = parse_strict_u64(total_part)?;
+            if total == 0 || end_inclusive >= total {
+                return Err(TransportError::ProtocolError);
+            }
+            Some(total)
+        };
+
+        Ok(Self {
+            start,
+            end_inclusive,
+            total_length,
+        })
+    }
+
+    pub const fn start(self) -> u64 {
+        self.start
+    }
+
+    pub const fn end_inclusive(self) -> u64 {
+        self.end_inclusive
+    }
+
+    pub const fn total_length(self) -> Option<u64> {
+        self.total_length
+    }
+
+    /// Checked byte length of this inclusive range (`(end - start) + 1`).
+    pub fn len(self) -> Option<u64> {
+        self.end_inclusive.checked_sub(self.start)?.checked_add(1)
+    }
+
+    /// Always `false` for a valid inclusive byte range (`start <= end_inclusive`).
+    pub const fn is_empty(self) -> bool {
+        false
+    }
+}
+
+fn parse_strict_u64(raw: &str) -> Result<u64, TransportError> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(TransportError::ProtocolError);
+    }
+    raw.parse::<u64>()
+        .map_err(|_| TransportError::ProtocolError)
+}
+
+pub(crate) fn parse_content_range(
+    headers: &HeaderMap,
+) -> Result<Option<ContentRange>, TransportError> {
+    let mut values = headers.get_all(http::header::CONTENT_RANGE).iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        // Reject ambiguous duplicate Content-Range headers.
+        return Err(TransportError::ProtocolError);
+    }
+    let raw = first.to_str().map_err(|_| TransportError::ProtocolError)?;
+    ContentRange::parse(raw).map(Some)
+}
+
+pub(crate) fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
+    let mut values = headers.get_all(http::header::RETRY_AFTER).iter();
+    let first = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let raw = first.to_str().ok()?.trim();
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let secs = raw.parse::<u64>().ok()?;
+    Some(Duration::from_secs(secs).min(MAX_RETRY_AFTER))
+}
+
 pub(crate) fn parse_content_length(headers: &HeaderMap) -> Result<Option<u64>, TransportError> {
     let mut parsed: Option<u64> = None;
     for val in headers.get_all(http::header::CONTENT_LENGTH) {
@@ -210,6 +324,8 @@ pub struct ResponseHead {
     redirects_followed: usize,
     content_type: Option<String>,
     content_length: Option<u64>,
+    content_range: Option<ContentRange>,
+    retry_after: Option<Duration>,
     etag: Option<String>,
     set_cookies: Vec<SecretValue>,
 }
@@ -221,6 +337,7 @@ impl ResponseHead {
         final_scope: RequestScope,
         redirects_followed: usize,
         content_length: Option<u64>,
+        content_range: Option<ContentRange>,
     ) -> Self {
         let content_type = headers
             .get(http::header::CONTENT_TYPE)
@@ -233,6 +350,8 @@ impl ResponseHead {
             .and_then(|v| v.to_str().ok())
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
+
+        let retry_after = parse_retry_after(headers);
 
         let mut set_cookies = Vec::new();
         if matches!(final_scope, RequestScope::Session(_)) {
@@ -253,6 +372,8 @@ impl ResponseHead {
             redirects_followed,
             content_type,
             content_length,
+            content_range,
+            retry_after,
             etag,
             set_cookies,
         }
@@ -290,6 +411,16 @@ impl ResponseHead {
         self.content_length
     }
 
+    /// Validated `Content-Range` byte-range metadata, if present on the response.
+    pub const fn content_range(&self) -> Option<ContentRange> {
+        self.content_range
+    }
+
+    /// Bounded `Retry-After` delta-seconds delay, if present and valid on the response.
+    pub const fn retry_after(&self) -> Option<Duration> {
+        self.retry_after
+    }
+
     pub fn etag(&self) -> Option<&str> {
         self.etag.as_deref()
     }
@@ -309,6 +440,8 @@ impl fmt::Debug for ResponseHead {
             .field("redirects_followed", &self.redirects_followed)
             .field("content_type", &self.content_type)
             .field("content_length", &self.content_length)
+            .field("content_range", &self.content_range)
+            .field("retry_after", &self.retry_after)
             .field("set_cookie_count", &self.set_cookies.len())
             .finish()
     }
@@ -396,6 +529,14 @@ impl Response {
 
     pub const fn content_length(&self) -> Option<u64> {
         self.head.content_length()
+    }
+
+    pub const fn content_range(&self) -> Option<ContentRange> {
+        self.head.content_range()
+    }
+
+    pub const fn retry_after(&self) -> Option<Duration> {
+        self.head.retry_after()
     }
 
     pub fn set_cookies(&self) -> &[SecretValue] {

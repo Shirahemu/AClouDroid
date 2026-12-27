@@ -1396,3 +1396,112 @@ async fn socket_closes_promptly_on_cancel_header_timeout_and_stream_drop() -> Te
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn typed_content_range_and_bounded_retry_after_parsing() -> TestResult {
+    use crate::body::{ContentRange, MAX_RETRY_AFTER};
+
+    let make_resp = |status: StatusCode, headers: HeaderMap, body: &'static [u8]| {
+        let (tx, rx) = mpsc::channel(4);
+        let _ = tx.try_send(Ok(Bytes::from_static(body)));
+        drop(tx);
+        Ok(WireResponse {
+            status,
+            headers,
+            body: BodySource::Channel(rx),
+        })
+    };
+
+    // 1. Valid 206 with single Content-Range + 429 with bounded Retry-After + malformed/duplicate Content-Range.
+    let mut h_206 = HeaderMap::new();
+    h_206.insert(
+        http::header::CONTENT_RANGE,
+        HeaderValue::from_static("bytes 10-19/100"),
+    );
+    h_206.insert(http::header::CONTENT_LENGTH, HeaderValue::from_static("10"));
+
+    let mut h_429_clamped = HeaderMap::new();
+    h_429_clamped.insert(
+        http::header::RETRY_AFTER,
+        HeaderValue::from_static("9999999"),
+    );
+
+    let mut h_429_exact = HeaderMap::new();
+    h_429_exact.insert(http::header::RETRY_AFTER, HeaderValue::from_static("45"));
+
+    let mut h_429_bad = HeaderMap::new();
+    h_429_bad.insert(
+        http::header::RETRY_AFTER,
+        HeaderValue::from_static("not-a-number"),
+    );
+
+    let mut h_dup_cr = HeaderMap::new();
+    h_dup_cr.append(
+        http::header::CONTENT_RANGE,
+        HeaderValue::from_static("bytes 0-9/100"),
+    );
+    h_dup_cr.append(
+        http::header::CONTENT_RANGE,
+        HeaderValue::from_static("bytes 0-9/100"),
+    );
+
+    let mut h_bad_cr = HeaderMap::new();
+    h_bad_cr.insert(
+        http::header::CONTENT_RANGE,
+        HeaderValue::from_static("bytes 20-10/100"),
+    );
+
+    let exec = Arc::new(MockExecutor::new(vec![
+        Box::new(move |_| make_resp(StatusCode::PARTIAL_CONTENT, h_206, b"0123456789")),
+        Box::new(move |_| make_resp(StatusCode::TOO_MANY_REQUESTS, h_429_clamped, b"{}")),
+        Box::new(move |_| make_resp(StatusCode::TOO_MANY_REQUESTS, h_429_exact, b"{}")),
+        Box::new(move |_| make_resp(StatusCode::TOO_MANY_REQUESTS, h_429_bad, b"{}")),
+        Box::new(move |_| make_resp(StatusCode::PARTIAL_CONTENT, h_dup_cr, b"0123456789")),
+        Box::new(move |_| make_resp(StatusCode::PARTIAL_CONTENT, h_bad_cr, b"")),
+    ]));
+
+    let transport = Transport::with_executor(TransportConfig::default(), exec)?;
+    let cdn_url = validate("https://cvws.icloud-content.com/synth/media", COOKIE_FREE)?;
+
+    let r1 = transport
+        .send(
+            Request::get(cdn_url.clone())
+                .header(SafeHeaderName::Range, "bytes=10-19")?
+                .identity_only()
+                .build()?,
+        )
+        .await?;
+    assert_eq!(r1.status(), 206);
+    assert_eq!(
+        r1.content_range(),
+        Some(ContentRange::parse("bytes 10-19/100")?)
+    );
+    assert_eq!(r1.content_range().and_then(ContentRange::len), Some(10));
+    assert_eq!(r1.retry_after(), None);
+
+    let r2 = transport
+        .send(Request::get(cdn_url.clone()).build()?)
+        .await?;
+    assert_eq!(r2.status(), 429);
+    assert_eq!(r2.retry_after(), Some(MAX_RETRY_AFTER));
+
+    let r3 = transport
+        .send(Request::get(cdn_url.clone()).build()?)
+        .await?;
+    assert_eq!(r3.retry_after(), Some(Duration::from_secs(45)));
+
+    let r4 = transport
+        .send(Request::get(cdn_url.clone()).build()?)
+        .await?;
+    assert_eq!(r4.retry_after(), None);
+
+    let err_dup = transport
+        .send(Request::get(cdn_url.clone()).build()?)
+        .await
+        .err();
+    assert_eq!(err_dup, Some(TransportError::ProtocolError));
+
+    let err_bad = transport.send(Request::get(cdn_url).build()?).await.err();
+    assert_eq!(err_bad, Some(TransportError::ProtocolError));
+    Ok(())
+}
