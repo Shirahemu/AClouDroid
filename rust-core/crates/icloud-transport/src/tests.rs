@@ -1451,6 +1451,18 @@ async fn typed_content_range_and_bounded_retry_after_parsing() -> TestResult {
         HeaderValue::from_static("bytes 20-10/100"),
     );
 
+    let mut h_unsatisfied_206 = HeaderMap::new();
+    h_unsatisfied_206.insert(
+        http::header::CONTENT_RANGE,
+        HeaderValue::from_static("bytes */1024"),
+    );
+
+    let mut h_416 = HeaderMap::new();
+    h_416.insert(
+        http::header::CONTENT_RANGE,
+        HeaderValue::from_static("bytes */1024"),
+    );
+
     let exec = Arc::new(MockExecutor::new(vec![
         Box::new(move |_| make_resp(StatusCode::PARTIAL_CONTENT, h_206, b"0123456789")),
         Box::new(move |_| make_resp(StatusCode::TOO_MANY_REQUESTS, h_429_clamped, b"{}")),
@@ -1458,6 +1470,8 @@ async fn typed_content_range_and_bounded_retry_after_parsing() -> TestResult {
         Box::new(move |_| make_resp(StatusCode::TOO_MANY_REQUESTS, h_429_bad, b"{}")),
         Box::new(move |_| make_resp(StatusCode::PARTIAL_CONTENT, h_dup_cr, b"0123456789")),
         Box::new(move |_| make_resp(StatusCode::PARTIAL_CONTENT, h_bad_cr, b"")),
+        Box::new(move |_| make_resp(StatusCode::PARTIAL_CONTENT, h_unsatisfied_206, b"")),
+        Box::new(move |_| make_resp(StatusCode::RANGE_NOT_SATISFIABLE, h_416, b"")),
     ]));
 
     let transport = Transport::with_executor(TransportConfig::default(), exec)?;
@@ -1501,7 +1515,20 @@ async fn typed_content_range_and_bounded_retry_after_parsing() -> TestResult {
         .err();
     assert_eq!(err_dup, Some(TransportError::ProtocolError));
 
-    let err_bad = transport.send(Request::get(cdn_url).build()?).await.err();
+    let err_bad = transport
+        .send(Request::get(cdn_url.clone()).build()?)
+        .await
+        .err();
     assert_eq!(err_bad, Some(TransportError::ProtocolError));
+
+    let err_unsatisfied_206 = transport
+        .send(Request::get(cdn_url.clone()).build()?)
+        .await
+        .err();
+    assert_eq!(err_unsatisfied_206, Some(TransportError::ProtocolError));
+
+    let r_416 = transport.send(Request::get(cdn_url).build()?).await?;
+    assert_eq!(r_416.status(), 416);
+    assert_eq!(r_416.content_range(), None);
     Ok(())
 }

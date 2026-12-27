@@ -136,6 +136,7 @@ impl FakePhotosTransport {
 
         self.push_api_response(Ok(ApiResponse {
             status,
+            final_scope: RequestScope::Session(Region::Global),
             content_type,
             retry_after_secs,
             body,
@@ -1478,6 +1479,7 @@ mod hardening_and_lifecycle {
         }"#;
         transport.push_api_response(Ok(ApiResponse {
             status: 200,
+            final_scope: RequestScope::Session(Region::Global),
             content_type: Some("application/json".to_owned()),
             retry_after_secs: None,
             body: Bytes::from(body.as_bytes().to_vec()),
@@ -1504,12 +1506,14 @@ mod hardening_and_lifecycle {
         // A -> B -> A multi-hop cycle
         transport.push_api_response(Ok(ApiResponse {
             status: 200,
+            final_scope: RequestScope::Session(Region::Global),
             content_type: Some("application/json".to_owned()),
             retry_after_secs: None,
             body: Bytes::from_static(br#"{"records":[],"continuationMarker":"CURSOR-B"}"#),
         }));
         transport.push_api_response(Ok(ApiResponse {
             status: 200,
+            final_scope: RequestScope::Session(Region::Global),
             content_type: Some("application/json".to_owned()),
             retry_after_secs: None,
             body: Bytes::from_static(br#"{"records":[],"continuationMarker":"CURSOR-A"}"#),
@@ -1532,6 +1536,7 @@ mod hardening_and_lifecycle {
         // Page limit exceeded
         transport.push_api_response(Ok(ApiResponse {
             status: 200,
+            final_scope: RequestScope::Session(Region::Global),
             content_type: Some("application/json".to_owned()),
             retry_after_secs: None,
             body: Bytes::from_static(br#"{"records":[],"continuationMarker":"CURSOR-NEXT"}"#),
@@ -1552,6 +1557,7 @@ mod hardening_and_lifecycle {
         // Delta sync stall: moreComing=true with unchanged syncToken
         transport.push_api_response(Ok(ApiResponse {
             status: 200,
+            final_scope: RequestScope::Session(Region::Global),
             content_type: Some("application/json".to_owned()),
             retry_after_secs: None,
             body: Bytes::from_static(
@@ -1578,6 +1584,7 @@ mod hardening_and_lifecycle {
         // SmartAlbum::Hidden routes to CPLAssetAndMasterHiddenByAssetDate without filterBy
         transport.push_api_response(Ok(ApiResponse {
             status: 200,
+            final_scope: RequestScope::Session(Region::Global),
             content_type: Some("application/json".to_owned()),
             retry_after_secs: None,
             body: Bytes::from_static(br#"{"records":[]}"#),
@@ -2057,14 +2064,48 @@ mod hardening_and_lifecycle {
     fn production_adapter_projects_typed_content_range_and_retry_after() -> TestResult {
         use std::time::Duration;
 
+        // Same-origin Session(Global) response is accepted and projects Retry-After.
         let api_resp = IcloudTransportAdapter::project_api_response(
+            Region::Global,
+            RequestScope::Session(Region::Global),
             429,
             Some("application/json".to_owned()),
             Some(Duration::from_secs(75)),
             Bytes::from_static(b"{}"),
-        );
+        )?;
         assert_eq!(api_resp.status, 429);
+        assert_eq!(api_resp.final_scope, RequestScope::Session(Region::Global));
         assert_eq!(api_resp.retry_after_secs, Some(75));
+
+        // Cross-origin redirect downgraded to CookieFree (even with plausible JSON) is rejected.
+        let downgraded = IcloudTransportAdapter::project_api_response(
+            Region::Global,
+            RequestScope::CookieFree,
+            200,
+            Some("application/json".to_owned()),
+            None,
+            Bytes::from_static(
+                br#"{"zones":[{"zoneID":{"zoneName":"PrimarySync"},"syncToken":"SYNTH-OK"}]}"#,
+            ),
+        );
+        assert_eq!(
+            downgraded.err(),
+            Some(PhotosError::Policy(Violation::UntrustedHost))
+        );
+
+        // Wrong region Session(MainlandChina) for a Global request is also rejected.
+        let wrong_region = IcloudTransportAdapter::project_api_response(
+            Region::Global,
+            RequestScope::Session(Region::MainlandChina),
+            200,
+            Some("application/json".to_owned()),
+            None,
+            Bytes::from_static(b"{}"),
+        );
+        assert_eq!(
+            wrong_region.err(),
+            Some(PhotosError::Policy(Violation::UntrustedHost))
+        );
 
         let cr = ContentRange::parse("bytes 0-15/64")?;
         let media_resp = IcloudTransportAdapter::project_media_response(
@@ -2081,6 +2122,45 @@ mod hardening_and_lifecycle {
         assert_eq!(media_resp.content_length, Some(16));
         assert_eq!(media_resp.content_range, Some(cr));
         assert_eq!(media_resp.retry_after_secs, Some(12));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn send_json_rejects_cookie_free_redirect_with_plausible_json_and_accepts_same_origin()
+    -> TestResult {
+        let transport = FakePhotosTransport::new();
+        let svc = build_service(Arc::clone(&transport))?;
+
+        let plausible_zone_json =
+            br#"{"zones":[{"zoneID":{"zoneName":"PrimarySync"},"syncToken":"SYNTH-OK"}]}"#;
+
+        // 1. CookieFree downgraded redirect carrying plausible valid JSON is rejected before parsing.
+        transport.push_api_response(Ok(ApiResponse {
+            status: 200,
+            final_scope: RequestScope::CookieFree,
+            content_type: Some("application/json".to_owned()),
+            retry_after_secs: None,
+            body: Bytes::from_static(plausible_zone_json),
+        }));
+        let err = svc
+            .check_primary_zone(CancellationToken::new())
+            .await
+            .err()
+            .ok_or("expected CookieFree redirect to be rejected")?;
+        assert_eq!(err, PhotosError::Policy(Violation::UntrustedHost));
+        assert_eq!(err.code(), ErrorCode::PolicyViolation);
+
+        // 2. Same-origin Session(Global) response with the same payload is accepted.
+        transport.push_api_response(Ok(ApiResponse {
+            status: 200,
+            final_scope: RequestScope::Session(Region::Global),
+            content_type: Some("application/json".to_owned()),
+            retry_after_secs: None,
+            body: Bytes::from_static(plausible_zone_json),
+        }));
+        let zone = svc.check_primary_zone(CancellationToken::new()).await?;
+        assert_eq!(zone.zone_name, "PrimarySync");
+        assert_eq!(zone.sync_token.as_deref(), Some("SYNTH-OK"));
         Ok(())
     }
 }

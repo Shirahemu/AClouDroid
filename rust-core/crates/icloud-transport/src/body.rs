@@ -411,12 +411,16 @@ impl ResponseHead {
         self.content_length
     }
 
-    /// Validated `Content-Range` byte-range metadata, if present on the response.
+    /// Validated `Content-Range` byte-range metadata for HTTP `206 Partial Content`.
+    ///
+    /// Parsed strictly as a single satisfied `bytes <start>-<end>/<total|*>` header on `206`;
+    /// always `None` for other statuses (including compliant `416` `bytes */N`).
     pub const fn content_range(&self) -> Option<ContentRange> {
         self.content_range
     }
 
-    /// Bounded `Retry-After` delta-seconds delay, if present and valid on the response.
+    /// Bounded `Retry-After` delta-seconds delay (ASCII digits only, clamped to
+    /// [`MAX_RETRY_AFTER`]). HTTP-date values, duplicates, and malformed values yield `None`.
     pub const fn retry_after(&self) -> Option<Duration> {
         self.retry_after
     }

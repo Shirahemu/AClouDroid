@@ -748,6 +748,10 @@ impl PhotosService {
         };
 
         let resp = self.transport.send_json(api_req).await?;
+        crate::transport::IcloudTransportAdapter::ensure_session_final_scope(
+            self.context.region(),
+            resp.final_scope,
+        )?;
         if resp.status != 200 {
             return Err(classify_cloudkit_http_error(
                 resp.status,

@@ -11,11 +11,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use icloud_policy::{RequestScope, ValidatedUrl};
+use icloud_policy::{RequestScope, ValidatedUrl, Violation};
 use icloud_transport::{
     BoundedResponseStream, CancellationToken, ContentRange, Request, RequestBody,
     ResponseEncodingPolicy, SafeHeaderName, Transport,
 };
+use icloud_types::Region;
 
 use crate::config::{SignedMediaUrl, validate_read_only_photos_api_url};
 use crate::credentials::CredentialProvider;
@@ -93,6 +94,7 @@ impl fmt::Debug for ApiRequest {
 /// Bounded CloudKit JSON API response returned by [`PhotosTransport::send_json`].
 pub struct ApiResponse {
     pub status: u16,
+    pub final_scope: RequestScope,
     pub content_type: Option<String>,
     pub retry_after_secs: Option<u64>,
     pub body: Bytes,
@@ -102,6 +104,7 @@ impl fmt::Debug for ApiResponse {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ApiResponse")
             .field("status", &self.status)
+            .field("final_scope", &self.final_scope)
             .field("content_type", &self.content_type)
             .field("retry_after_secs", &self.retry_after_secs)
             .field("body_len", &self.body.len())
@@ -208,19 +211,38 @@ impl IcloudTransportAdapter {
         }
     }
 
-    /// Projects typed metadata from an `icloud-transport` JSON API response into [`ApiResponse`].
+    /// Verifies that a CloudKit JSON API response completed within `RequestScope::Session(expected)`.
+    ///
+    /// Rejects cross-origin redirects downgraded to `RequestScope::CookieFree` or mismatched
+    /// region scopes before any response body is read or parsed.
+    pub fn ensure_session_final_scope(
+        expected: Region,
+        actual: RequestScope,
+    ) -> Result<(), PhotosError> {
+        if actual != RequestScope::Session(expected) {
+            return Err(PhotosError::Policy(Violation::UntrustedHost));
+        }
+        Ok(())
+    }
+
+    /// Projects typed metadata from an `icloud-transport` JSON API response into [`ApiResponse`],
+    /// rejecting responses whose `final_scope` is not `RequestScope::Session(expected_region)`.
     pub fn project_api_response(
+        expected_region: Region,
+        final_scope: RequestScope,
         status: u16,
         content_type: Option<String>,
         retry_after: Option<Duration>,
         body: Bytes,
-    ) -> ApiResponse {
-        ApiResponse {
+    ) -> Result<ApiResponse, PhotosError> {
+        Self::ensure_session_final_scope(expected_region, final_scope)?;
+        Ok(ApiResponse {
             status,
+            final_scope,
             content_type,
             retry_after_secs: retry_after.map(|d| d.as_secs()),
             body,
-        }
+        })
     }
 
     /// Projects typed metadata from an `icloud-transport` media response into [`MediaStreamResponse`].
@@ -271,17 +293,15 @@ impl PhotosTransport for IcloudTransportAdapter {
                 .build()?;
 
             let response = self.transport.send(transport_req).await?;
+            let final_scope = response.final_scope();
+            // Reject downgraded CookieFree or mismatched-region redirects BEFORE reading body.
+            Self::ensure_session_final_scope(region, final_scope)?;
             let status = response.status();
             let content_type = response.content_type().map(str::to_owned);
             let retry_after = response.retry_after();
             let body = response.read_bounded_bytes().await?;
 
-            Ok(Self::project_api_response(
-                status,
-                content_type,
-                retry_after,
-                body,
-            ))
+            Self::project_api_response(region, final_scope, status, content_type, retry_after, body)
         })
     }
 

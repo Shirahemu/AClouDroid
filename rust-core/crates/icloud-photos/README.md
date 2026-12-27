@@ -58,8 +58,9 @@
 
 ## Transport Header Contract (`Retry-After` & `Content-Range`)
 
-`IcloudTransportAdapter` relies exclusively on typed, bounded accessors on `icloud_transport::ResponseHead` (`content_range()` and `retry_after()`), with no raw `HeaderMap` or generic header lookup:
-- `Content-Range`: strictly parsed as a single RFC 9110 `bytes <start>-<end>/<total|*>` header; duplicate or malformed `Content-Range` headers fail closed with `TransportError::ProtocolError`.
+`IcloudTransportAdapter` relies exclusively on typed, bounded accessors on `icloud_transport::ResponseHead` (`content_range()` and `retry_after()`), with no raw `HeaderMap`, no generic header lookup, and no new dependencies:
+- `final_scope`: `IcloudTransportAdapter::send_json` and `PhotosService::post_json` verify `response.final_scope() == RequestScope::Session(region)` **before** reading or parsing the body, rejecting cross-origin redirects downgraded to `CookieFree` even if the redirected host returns plausible JSON.
+- `Content-Range`: parsed strictly as a single satisfied RFC 9110 `bytes <start>-<end>/<total|*>` header for HTTP `206` only (duplicate, malformed, or unsatisfied `bytes */N` on `206` fail closed with `TransportError::ProtocolError`), while compliant `416 Range Not Satisfiable` (`bytes */N`) preserves status `416` with `content_range() == None`.
 - `Retry-After`: parsed strictly as a single non-negative ASCII delta-seconds integer clamped to `MAX_RETRY_AFTER` (24 hours). HTTP-date `Retry-After` values, duplicates, or malformed values yield `None` safely so HTTP `429` responses are preserved as `PhotosError::RateLimited { http_status: 429, retry_after_secs: None }` for caller-driven backoff.
 
 ## Deferred Binary Metadata Formats
