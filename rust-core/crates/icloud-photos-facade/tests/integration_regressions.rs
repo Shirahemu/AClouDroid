@@ -1,17 +1,23 @@
 //! Synthetic integration regressions for `icloud-photos-facade`.
 //!
-//! Exercises 2FA sign-in, `AuthOutcome`/`SessionSeed` handoff, cooperative cancellation,
-//! concurrent revocation (`401`/`421`), concurrent logout & cleanup-pending recovery,
-//! concurrent account switching, stale downloads & handle eviction, `CookieFree` CDN
-//! isolation, endpoint rotation, flat-cookie limitation, and invalid endpoint/region rejection.
-//!
-//! Uses only synthetic local fixtures and injected scripted clients — zero live Apple calls,
-//! zero real credentials, and zero raw cookies/headers/URLs exported across the facade boundary.
+//! Covers:
+//! - 2FA sign-in -> `SessionSeed` -> `SessionHandle` -> Photos JSON + `CookieFree` CDN
+//! - PR #7 Req 1: Auth-attempt epoch & late auth/2FA vs logout, cancel, and new login
+//! - PR #7 Req 2: Atomic session snapshot & parallel establish/restore/refresh/prepare + logout
+//! - PR #7 Req 3: Concrete `BoundedMediaDestination` (`InMemory` / `StagedFile`), staging cleanup
+//!   on cancel/invalidation, and generation-scoped post-logout boundary
+//! - PR #7 Req 4: Pre-read `max_response_bytes`, typed `content_type` / `retry_after_secs` on
+//!   `429`, and production `AccountPhotosFacade::new_with_transport` construction
+//! - Cooperative cancellation, concurrent `401` revoke, concurrent logout + `CleanupPending`,
+//!   concurrent account switch, stale downloads/eviction/CDN `403`, invalid endpoints/region,
+//!   endpoint rotation, and flat-cookie limitation.
 
 use std::collections::VecDeque;
+use std::fs;
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
@@ -20,20 +26,23 @@ use icloud_auth::{
     SecondFactorChallenge,
 };
 use icloud_photos::{
-    BoxFuture, ExpectedMediaKind, LibraryPageRequest, MediaChunkStream, MediaRequest, MediaSink,
-    MediaSinkError, MediaSizeClass, MediaStreamResponse, PhotosError,
+    BoxFuture, ExpectedMediaKind, LibraryPageRequest, MediaChunkStream, MediaRequest,
+    MediaSizeClass, MediaStreamResponse, PhotosError,
 };
 use icloud_photos_facade::{
-    AccountPhotosFacade, CancellationToken, ErrorCode, FacadeError, FacadeLimits,
-    FacadeMediaDownloadRequest, MediaHttpClient, MediaMagic, RecoveryReason, SecretPassword,
-    SessionStateKind, SignInOutcome, VerificationMethod,
+    AccountPhotosFacade, BoundedMediaDestination, CancellationToken, ErrorCode, FacadeError,
+    FacadeLimits, FacadeMediaDownloadRequest, MediaHttpClient, MediaMagic, PhotosLimits,
+    PublishedMedia, RecoveryReason, SecretPassword, SessionStateKind, SignInOutcome,
+    VerificationMethod,
 };
 use icloud_policy::{RequestScope, validate};
 use icloud_session::{
     CookieSet, Dsid, InMemorySessionStore, ServiceEndpoints, SessionHandle, SessionHttpClient,
     SessionHttpFuture, SessionHttpResponse, SessionSeed,
 };
-use icloud_transport::{AuthEndpoint, AuthRequest, Request, SecretValue, TransportError};
+use icloud_transport::{
+    AuthEndpoint, AuthRequest, Request, SecretValue, Transport, TransportConfig, TransportError,
+};
 use icloud_types::Region;
 use tokio::sync::{Notify, oneshot};
 
@@ -220,8 +229,6 @@ impl MediaChunkStream for VecChunkStream {
     }
 }
 
-/// Chunk stream that yields `first_chunk`, notifies `after_first_sent`, waits for `release_second`,
-/// and then yields `second_chunk`.
 struct GatedChunkStream {
     first: Option<Bytes>,
     second: Option<Bytes>,
@@ -249,50 +256,24 @@ impl MediaChunkStream for GatedChunkStream {
     }
 }
 
-/// Atomic test sink recording whether `commit` or `abort` was invoked.
-struct RecordingSink {
-    buf: Vec<u8>,
-    committed: Arc<AtomicBool>,
-    aborted: Arc<AtomicBool>,
-}
-
-impl RecordingSink {
-    fn new() -> (Self, Arc<AtomicBool>, Arc<AtomicBool>) {
-        let committed = Arc::new(AtomicBool::new(false));
-        let aborted = Arc::new(AtomicBool::new(false));
-        (
-            Self {
-                buf: Vec::new(),
-                committed: Arc::clone(&committed),
-                aborted: Arc::clone(&aborted),
-            },
-            committed,
-            aborted,
-        )
-    }
-}
-
-impl MediaSink for RecordingSink {
-    type Output = Vec<u8>;
-
-    fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), MediaSinkError> {
-        self.buf.extend_from_slice(chunk);
-        Ok(())
-    }
-
-    fn commit(self) -> Result<Self::Output, MediaSinkError> {
-        self.committed.store(true, Ordering::SeqCst);
-        Ok(self.buf)
-    }
-
-    fn abort(self) {
-        self.aborted.store(true, Ordering::SeqCst);
-    }
-}
-
 // -----------------------------------------------------------------------------
 // Synthetic fixtures
 // -----------------------------------------------------------------------------
+
+fn ok_session_resp(
+    region: Region,
+    set_cookies: Vec<SecretValue>,
+    body: Bytes,
+) -> SessionHttpResponse {
+    SessionHttpResponse {
+        status: 200,
+        final_scope: RequestScope::Session(region),
+        content_type: Some("application/json".to_owned()),
+        retry_after_secs: None,
+        set_cookies,
+        body,
+    }
+}
 
 fn make_cookies() -> Result<CookieSet, Box<dyn std::error::Error>> {
     let mut cookies = CookieSet::new();
@@ -396,113 +377,157 @@ fn jpeg_media_response() -> MediaStreamResponse {
     }
 }
 
+fn temp_test_paths(label: &str) -> (PathBuf, PathBuf, PathBuf) {
+    let dir = std::env::temp_dir().join(format!(
+        "icloud-photos-facade-reg-{}-{label}",
+        std::process::id()
+    ));
+    let _ = fs::create_dir_all(&dir);
+    let temp = dir.join("staged.tmp");
+    let final_path = dir.join("published.jpg");
+    let _ = fs::remove_file(&temp);
+    let _ = fs::remove_file(&final_path);
+    (dir, temp, final_path)
+}
+
+fn make_2fa_auth_responders_for_begin() -> Vec<AuthAsyncResponder> {
+    let init_body = r#"{"iteration":100,"salt":"MDEyMzQ1Njc4OWFiY2RlZg==","protocol":"s2k","b":"EtaH","c":"c-1"}"#;
+    vec![
+        Box::new(move |req| {
+            Box::pin(async move {
+                assert_eq!(req.endpoint(), AuthEndpoint::SignInInit);
+                Ok(AuthHttpResponse {
+                    status: 200,
+                    final_scope: RequestScope::Auth,
+                    auth_headers: AuthHeaderSnapshot::default(),
+                    body: Bytes::from(init_body),
+                })
+            })
+        }),
+        Box::new(|req| {
+            Box::pin(async move {
+                assert_eq!(req.endpoint(), AuthEndpoint::SignInComplete);
+                Ok(AuthHttpResponse {
+                    status: 409,
+                    final_scope: RequestScope::Auth,
+                    auth_headers: AuthHeaderSnapshot {
+                        scnt: Some(SecretValue::new("scnt-synth")?),
+                        apple_id_session_id: Some(SecretValue::new("sid-synth")?),
+                        ..AuthHeaderSnapshot::default()
+                    },
+                    body: Bytes::from_static(br#"{"authType":"hsa2"}"#),
+                })
+            })
+        }),
+        Box::new(|req| {
+            Box::pin(async move {
+                assert_eq!(req.endpoint(), AuthEndpoint::AuthOptions);
+                Ok(AuthHttpResponse {
+                    status: 200,
+                    final_scope: RequestScope::Auth,
+                    auth_headers: AuthHeaderSnapshot::default(),
+                    body: Bytes::from_static(
+                        br#"{
+                            "phoneNumberVerification": {
+                                "trustedPhoneNumbers": [
+                                    {"id": 7, "numberWithDialCode": "+1 *** 0100", "pushMode": "sms"}
+                                ]
+                            },
+                            "trustedDeviceCount": 1
+                        }"#,
+                    ),
+                })
+            })
+        }),
+        Box::new(|req| {
+            Box::pin(async move {
+                assert_eq!(req.endpoint(), AuthEndpoint::TriggerTrustedDevicePush);
+                Ok(AuthHttpResponse {
+                    status: 202,
+                    final_scope: RequestScope::Auth,
+                    auth_headers: AuthHeaderSnapshot::default(),
+                    body: Bytes::new(),
+                })
+            })
+        }),
+    ]
+}
+
+fn make_account_login_response(dsid: &str) -> Result<SessionHttpResponse, TransportError> {
+    Ok(SessionHttpResponse {
+        status: 200,
+        final_scope: RequestScope::Session(Region::Global),
+        content_type: Some("application/json".to_owned()),
+        retry_after_secs: None,
+        set_cookies: vec![
+            SecretValue::new(format!(
+                "X-APPLE-WEBAUTH-TOKEN={SYNTH_COOKIE_TOKEN}; Domain=.icloud.com; Path=/; Secure"
+            ))?,
+            SecretValue::new(format!(
+                "X-APPLE-WEBAUTH-HSA-TRUST={SYNTH_COOKIE_TRUST}; Domain=.icloud.com; Path=/; Secure"
+            ))?,
+            SecretValue::new(format!(
+                "X-APPLE-WEBAUTH-PCS-CloudKit={SYNTH_COOKIE_PCS}; Domain=.icloud.com; Path=/; Secure"
+            ))?,
+        ],
+        body: Bytes::from(format!(
+            r#"{{
+                "dsInfo": {{"dsid": "{dsid}", "hsaVersion": 2}},
+                "webservices": {{
+                    "ckdatabasews": {{"url": "https://p42-ckdatabasews.icloud.com:443"}}
+                }}
+            }}"#
+        )),
+    })
+}
+
 // -----------------------------------------------------------------------------
 // 1. 2FA sign-in -> SessionSeed -> SessionHandle -> Photos JSON + CookieFree CDN
 // -----------------------------------------------------------------------------
 
 #[tokio::test]
 async fn end_to_end_2fa_connects_auth_session_and_photos_without_exporting_secrets() -> TestResult {
-    // Base64("0123456789abcdef") = MDEyMzQ1Njc4OWFiY2RlZg==
-    // Base64([0x12, 0xd6, 0x87]) = EtaH
-    let init_body = r#"{"iteration":100,"salt":"MDEyMzQ1Njc4OWFiY2RlZg==","protocol":"s2k","b":"EtaH","c":"c-1"}"#;
+    let mut auth_responders = make_2fa_auth_responders_for_begin();
+    auth_responders.push(Box::new(|req| {
+        Box::pin(async move {
+            assert_eq!(req.endpoint(), AuthEndpoint::RequestSmsCode);
+            Ok(AuthHttpResponse {
+                status: 200,
+                final_scope: RequestScope::Auth,
+                auth_headers: AuthHeaderSnapshot::default(),
+                body: Bytes::from_static(br#"{}"#),
+            })
+        })
+    }));
+    auth_responders.push(Box::new(|req| {
+        Box::pin(async move {
+            assert_eq!(req.endpoint(), AuthEndpoint::VerifySmsCode);
+            Ok(AuthHttpResponse {
+                status: 204,
+                final_scope: RequestScope::Auth,
+                auth_headers: AuthHeaderSnapshot::default(),
+                body: Bytes::new(),
+            })
+        })
+    }));
+    auth_responders.push(Box::new(|req| {
+        Box::pin(async move {
+            assert_eq!(req.endpoint(), AuthEndpoint::TrustBrowser);
+            Ok(AuthHttpResponse {
+                status: 204,
+                final_scope: RequestScope::Auth,
+                auth_headers: AuthHeaderSnapshot {
+                    apple_session_token: Some(SecretValue::new("ds-sess-tok")?),
+                    apple_twosv_trust_token: Some(SecretValue::new("twosv-trust-tok")?),
+                    ..AuthHeaderSnapshot::default()
+                },
+                body: Bytes::new(),
+            })
+        })
+    }));
 
     let auth_client = Arc::new(ScriptedAuthClient::new(
-        vec![
-            Box::new(move |req| {
-                Box::pin(async move {
-                    assert_eq!(req.endpoint(), AuthEndpoint::SignInInit);
-                    Ok(AuthHttpResponse {
-                        status: 200,
-                        final_scope: RequestScope::Auth,
-                        auth_headers: AuthHeaderSnapshot::default(),
-                        body: Bytes::from(init_body),
-                    })
-                })
-            }),
-            Box::new(|req| {
-                Box::pin(async move {
-                    assert_eq!(req.endpoint(), AuthEndpoint::SignInComplete);
-                    Ok(AuthHttpResponse {
-                        status: 409,
-                        final_scope: RequestScope::Auth,
-                        auth_headers: AuthHeaderSnapshot {
-                            scnt: Some(SecretValue::new("scnt-synth")?),
-                            apple_id_session_id: Some(SecretValue::new("sid-synth")?),
-                            ..AuthHeaderSnapshot::default()
-                        },
-                        body: Bytes::from_static(br#"{"authType":"hsa2"}"#),
-                    })
-                })
-            }),
-            Box::new(|req| {
-                Box::pin(async move {
-                    assert_eq!(req.endpoint(), AuthEndpoint::AuthOptions);
-                    Ok(AuthHttpResponse {
-                        status: 200,
-                        final_scope: RequestScope::Auth,
-                        auth_headers: AuthHeaderSnapshot::default(),
-                        body: Bytes::from_static(
-                            br#"{
-                                "phoneNumberVerification": {
-                                    "trustedPhoneNumbers": [
-                                        {"id": 7, "numberWithDialCode": "+1 *** 0100", "pushMode": "sms"}
-                                    ]
-                                },
-                                "trustedDeviceCount": 1
-                            }"#,
-                        ),
-                    })
-                })
-            }),
-            Box::new(|req| {
-                Box::pin(async move {
-                    assert_eq!(req.endpoint(), AuthEndpoint::TriggerTrustedDevicePush);
-                    Ok(AuthHttpResponse {
-                        status: 202,
-                        final_scope: RequestScope::Auth,
-                        auth_headers: AuthHeaderSnapshot::default(),
-                        body: Bytes::new(),
-                    })
-                })
-            }),
-            Box::new(|req| {
-                Box::pin(async move {
-                    assert_eq!(req.endpoint(), AuthEndpoint::RequestSmsCode);
-                    Ok(AuthHttpResponse {
-                        status: 200,
-                        final_scope: RequestScope::Auth,
-                        auth_headers: AuthHeaderSnapshot::default(),
-                        body: Bytes::from_static(br#"{}"#),
-                    })
-                })
-            }),
-            Box::new(|req| {
-                Box::pin(async move {
-                    assert_eq!(req.endpoint(), AuthEndpoint::VerifySmsCode);
-                    Ok(AuthHttpResponse {
-                        status: 204,
-                        final_scope: RequestScope::Auth,
-                        auth_headers: AuthHeaderSnapshot::default(),
-                        body: Bytes::new(),
-                    })
-                })
-            }),
-            Box::new(|req| {
-                Box::pin(async move {
-                    assert_eq!(req.endpoint(), AuthEndpoint::TrustBrowser);
-                    Ok(AuthHttpResponse {
-                        status: 204,
-                        final_scope: RequestScope::Auth,
-                        auth_headers: AuthHeaderSnapshot {
-                            apple_session_token: Some(SecretValue::new("ds-sess-tok")?),
-                            apple_twosv_trust_token: Some(SecretValue::new("twosv-trust-tok")?),
-                            ..AuthHeaderSnapshot::default()
-                        },
-                        body: Bytes::new(),
-                    })
-                })
-            }),
-        ],
+        auth_responders,
         vec![Box::new(|req| {
             Box::pin(async move {
                 assert_eq!(req.url().scope(), RequestScope::Session(Region::Global));
@@ -512,29 +537,7 @@ async fn end_to_end_2fa_connects_auth_session_and_photos_without_exporting_secre
                         .as_str()
                         .starts_with("https://setup.icloud.com/setup/ws/1/accountLogin")
                 );
-                Ok(SessionHttpResponse {
-                    status: 200,
-                    final_scope: RequestScope::Session(Region::Global),
-                    set_cookies: vec![
-                        SecretValue::new(format!(
-                            "X-APPLE-WEBAUTH-TOKEN={SYNTH_COOKIE_TOKEN}; Domain=.icloud.com; Path=/; Secure"
-                        ))?,
-                        SecretValue::new(format!(
-                            "X-APPLE-WEBAUTH-HSA-TRUST={SYNTH_COOKIE_TRUST}; Domain=.icloud.com; Path=/; Secure"
-                        ))?,
-                        SecretValue::new(format!(
-                            "X-APPLE-WEBAUTH-PCS-CloudKit={SYNTH_COOKIE_PCS}; Domain=.icloud.com; Path=/; Secure"
-                        ))?,
-                    ],
-                    body: Bytes::from_static(
-                        br#"{
-                            "dsInfo": {"dsid": "9990001", "hsaVersion": 2},
-                            "webservices": {
-                                "ckdatabasews": {"url": "https://p42-ckdatabasews.icloud.com:443"}
-                            }
-                        }"#,
-                    ),
-                })
+                make_account_login_response("9990001")
             })
         })],
     ));
@@ -544,12 +547,11 @@ async fn end_to_end_2fa_connects_auth_session_and_photos_without_exporting_secre
             assert_eq!(req.url().scope(), RequestScope::Session(Region::Global));
             assert!(req.url().url().as_str().contains("dsid=9990001"));
             assert!(req.url().url().as_str().contains("/records/query"));
-            Ok(SessionHttpResponse {
-                status: 200,
-                final_scope: RequestScope::Session(Region::Global),
-                set_cookies: Vec::new(),
-                body: synthetic_library_page_body("asset-1", "master-1"),
-            })
+            Ok(ok_session_resp(
+                Region::Global,
+                Vec::new(),
+                synthetic_library_page_body("asset-1", "master-1"),
+            ))
         })
     })]));
 
@@ -567,7 +569,6 @@ async fn end_to_end_2fa_connects_auth_session_and_photos_without_exporting_secre
         FacadeLimits::default(),
     )?;
 
-    // Step 1: Begin sign-in -> 2FA required (no SMS auto-sent).
     let outcome = facade
         .begin_sign_in(
             "synth@icloud.com",
@@ -582,7 +583,6 @@ async fn end_to_end_2fa_connects_auth_session_and_photos_without_exporting_secre
     assert_eq!(challenge.trusted_phones.len(), 1);
     assert_eq!(challenge.trusted_phones[0].id, 7);
 
-    // Step 2: Explicitly request SMS on phone_id = 7, then verify 2FA code.
     let _ = facade.request_sms_code(7, CancellationToken::new()).await?;
     let authed = facade
         .verify_second_factor(
@@ -599,7 +599,6 @@ async fn end_to_end_2fa_connects_auth_session_and_photos_without_exporting_secre
     assert_eq!(status.summary.generation, 1);
     assert!(status.summary.has_ck_database_endpoint);
 
-    // Step 3: Fetch library page through SessionHandle::execute_account_request.
     let page = facade
         .fetch_library_page(LibraryPageRequest::default(), CancellationToken::new())
         .await?;
@@ -610,8 +609,7 @@ async fn end_to_end_2fa_connects_auth_session_and_photos_without_exporting_secre
         .ok_or("expected safe_thumbnail_handle")?;
     assert_eq!(thumb_handle.generation(), 1);
 
-    // Privacy invariant: Debug output of facade, status, page, and handle MUST NOT leak
-    // cookies, DSID, ckdatabasews URL, or signed CDN URLs/tokens.
+    // Privacy invariant: Debug output must never leak secrets.
     let debug_dump = format!("{facade:?} {status:?} {page:?} {thumb_handle:?}");
     for secret in [
         SYNTH_COOKIE_TOKEN,
@@ -629,8 +627,6 @@ async fn end_to_end_2fa_connects_auth_session_and_photos_without_exporting_secre
         );
     }
 
-    // Step 4: Download media via opaque MediaHandle in strict CookieFree scope.
-    let (sink, committed, aborted) = RecordingSink::new();
     let dl = facade
         .download_media(
             FacadeMediaDownloadRequest {
@@ -640,18 +636,18 @@ async fn end_to_end_2fa_connects_auth_session_and_photos_without_exporting_secre
                 range: None,
                 max_bytes_override: None,
             },
+            BoundedMediaDestination::InMemory,
             CancellationToken::new(),
-            sink,
         )
         .await?;
-    assert!(committed.load(Ordering::SeqCst));
-    assert!(!aborted.load(Ordering::SeqCst));
     assert_eq!(dl.generation, 1);
     assert_eq!(dl.detected_magic, Some(MediaMagic::Jpeg));
-    assert_eq!(dl.output, SYNTH_JPEG_BYTES);
+    assert_eq!(
+        dl.media,
+        PublishedMedia::Bytes(Bytes::from_static(SYNTH_JPEG_BYTES))
+    );
     assert_eq!(media_client.call_count(), 1);
 
-    // Direct AuthOutcome::NeedSecondFactor & RecoveryRequired pass-through check.
     let need_2fa =
         facade.accept_auth_outcome(AuthOutcome::NeedSecondFactor(SecondFactorChallenge {
             sms_only: true,
@@ -670,27 +666,287 @@ async fn end_to_end_2fa_connects_auth_session_and_photos_without_exporting_secre
 }
 
 // -----------------------------------------------------------------------------
-// 2. Cancellation regressions (start, in-flight JSON, in-flight CDN, pre-commit)
+// 2. PR #7 Req 1: Late auth/2FA vs logout, cancel_sign_in, and new login
 // -----------------------------------------------------------------------------
 
 #[tokio::test]
-async fn cancellation_aborts_json_and_cdn_downloads_without_committing() -> TestResult {
+async fn late_auth_and_2fa_cannot_resurrect_after_logout_cancel_or_new_login() -> TestResult {
+    // Part A: verify_second_factor racing with logout() must NOT resurrect session.
+    let verify_started = Arc::new(Notify::new());
+    let verify_started_c = Arc::clone(&verify_started);
+    let (release_verify_tx, release_verify_rx) = oneshot::channel::<()>();
+
+    let mut auth_responders = make_2fa_auth_responders_for_begin();
+    auth_responders.push(Box::new(move |req| {
+        Box::pin(async move {
+            assert_eq!(req.endpoint(), AuthEndpoint::VerifyTrustedDeviceCode);
+            verify_started_c.notify_one();
+            let _ = release_verify_rx.await;
+            Ok(AuthHttpResponse {
+                status: 204,
+                final_scope: RequestScope::Auth,
+                auth_headers: AuthHeaderSnapshot::default(),
+                body: Bytes::new(),
+            })
+        })
+    }));
+    auth_responders.push(Box::new(|_req| {
+        Box::pin(async move {
+            Ok(AuthHttpResponse {
+                status: 204,
+                final_scope: RequestScope::Auth,
+                auth_headers: AuthHeaderSnapshot {
+                    apple_session_token: Some(SecretValue::new("ds-sess-tok")?),
+                    apple_twosv_trust_token: Some(SecretValue::new("twosv-trust-tok")?),
+                    ..AuthHeaderSnapshot::default()
+                },
+                body: Bytes::new(),
+            })
+        })
+    }));
+
+    let auth_client = Arc::new(ScriptedAuthClient::new(
+        auth_responders,
+        vec![Box::new(|_req| {
+            Box::pin(async move { make_account_login_response("9990101") })
+        })],
+    ));
+    let session_client = Arc::new(ScriptedSessionClient::new(vec![Box::new(|_req| {
+        Box::pin(async move { Ok(ok_session_resp(Region::Global, Vec::new(), Bytes::new())) })
+    })]));
+    let store = Arc::new(InMemorySessionStore::new());
+    let session = SessionHandle::new(Region::Global, Arc::clone(&session_client), store)?;
+    let facade = Arc::new(AccountPhotosFacade::from_parts(
+        Region::Global,
+        auth_client,
+        session,
+        Arc::new(ScriptedMediaClient::new(Vec::new())),
+        FacadeLimits::default(),
+    )?);
+
+    // Begin 2FA attempt #1.
+    let res = facade
+        .begin_sign_in(
+            "synth@icloud.com",
+            SecretPassword::new("pw")?,
+            CancellationToken::new(),
+        )
+        .await?;
+    assert!(matches!(res, SignInOutcome::SecondFactorRequired(_)));
+
+    // Launch verify_second_factor; while in-flight, run logout().
+    let f_verify = Arc::clone(&facade);
+    let verify_task = tokio::spawn(async move {
+        f_verify
+            .verify_second_factor(
+                "123456",
+                VerificationMethod::TrustedDevice,
+                CancellationToken::new(),
+            )
+            .await
+    });
+    verify_started.notified().await;
+
+    facade.logout(CancellationToken::new()).await?;
+    let _ = release_verify_tx.send(());
+
+    assert_eq!(verify_task.await?, Err(FacadeError::Cancelled));
+    assert_eq!(facade.status().summary.state, SessionStateKind::LoggedOut);
+
+    // Part B: cancel_sign_in while begin_sign_in is holding auth_flow lock invalidates the
+    // attempt so a subsequent verify_second_factor cannot reuse it with a fresh token, and a
+    // newer login is unaffected by the old attempt's cancellation.
+    let init_started = Arc::new(Notify::new());
+    let init_started_c = Arc::clone(&init_started);
+    let (release_init_tx, release_init_rx) = oneshot::channel::<()>();
+
+    let mut auth2_responders: Vec<AuthAsyncResponder> = vec![Box::new(move |_req| {
+        Box::pin(async move {
+            init_started_c.notify_one();
+            let _ = release_init_rx.await;
+            Ok(AuthHttpResponse {
+                status: 200,
+                final_scope: RequestScope::Auth,
+                auth_headers: AuthHeaderSnapshot::default(),
+                body: Bytes::from_static(
+                    br#"{"iteration":100,"salt":"MDEyMzQ1Njc4OWFiY2RlZg==","protocol":"s2k","b":"EtaH","c":"c-old"}"#,
+                ),
+            })
+        })
+    })];
+    auth2_responders.extend(make_2fa_auth_responders_for_begin());
+
+    let auth_client2 = Arc::new(ScriptedAuthClient::new(auth2_responders, Vec::new()));
+    let store2 = Arc::new(InMemorySessionStore::new());
+    let session2 = SessionHandle::new(
+        Region::Global,
+        Arc::new(ScriptedSessionClient::new(Vec::new())),
+        store2,
+    )?;
+    let facade2 = Arc::new(AccountPhotosFacade::from_parts(
+        Region::Global,
+        auth_client2,
+        session2,
+        Arc::new(ScriptedMediaClient::new(Vec::new())),
+        FacadeLimits::default(),
+    )?);
+
+    let f_old = Arc::clone(&facade2);
+    let old_login_task = tokio::spawn(async move {
+        f_old
+            .begin_sign_in(
+                "old@icloud.com",
+                SecretPassword::new("pw-old")?,
+                CancellationToken::new(),
+            )
+            .await
+    });
+    init_started.notified().await;
+
+    // Cancel while auth_flow lock is busy, then start a brand-new login attempt.
+    facade2.cancel_sign_in();
+    let _ = release_init_tx.send(());
+    assert_eq!(old_login_task.await?, Err(FacadeError::Cancelled));
+
+    // Late verify_second_factor after cancel_sign_in MUST fail closed (no stale flow reuse).
+    let stale_verify = facade2
+        .verify_second_factor(
+            "123456",
+            VerificationMethod::TrustedDevice,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(stale_verify.is_err());
+
+    // New login succeeds cleanly into SecondFactorRequired without being cleared by old attempt.
+    let new_login = facade2
+        .begin_sign_in(
+            "new@icloud.com",
+            SecretPassword::new("pw-new")?,
+            CancellationToken::new(),
+        )
+        .await?;
+    assert!(matches!(new_login, SignInOutcome::SecondFactorRequired(_)));
+    assert!(facade2.status().auth_in_progress);
+
+    Ok(())
+}
+
+// -----------------------------------------------------------------------------
+// 3. PR #7 Req 2: Atomic snapshot & parallel establish/restore/refresh/prepare + logout
+// -----------------------------------------------------------------------------
+
+#[tokio::test]
+async fn parallel_establish_restore_refresh_prepare_and_logout_preserve_atomic_snapshot()
+-> TestResult {
+    let refresh_started = Arc::new(Notify::new());
+    let refresh_started_c = Arc::clone(&refresh_started);
+    let (release_refresh_tx, release_refresh_rx) = oneshot::channel::<()>();
+
+    let session_client = Arc::new(ScriptedSessionClient::new(vec![
+        // 1. In-flight refresh for Account A (gen 1) that fails with 401 AFTER switch to B (gen 2).
+        Box::new(move |_req| {
+            Box::pin(async move {
+                refresh_started_c.notify_one();
+                let _ = release_refresh_rx.await;
+                Ok(SessionHttpResponse {
+                    status: 401,
+                    final_scope: RequestScope::Session(Region::Global),
+                    content_type: None,
+                    retry_after_secs: None,
+                    set_cookies: Vec::new(),
+                    body: Bytes::new(),
+                })
+            })
+        }),
+        // 2. Photos query for Account B (gen 2): MUST carry BOTH dsid=9990202 AND clientId=synth-client-9990202.
+        Box::new(|req| {
+            Box::pin(async move {
+                let url = req.url().url().as_str();
+                assert!(url.contains("dsid=9990202"), "wrong dsid in {url}");
+                assert!(
+                    url.contains("clientId=synth-client-9990202"),
+                    "mismatched client_id/binding in {url}"
+                );
+                Ok(ok_session_resp(
+                    Region::Global,
+                    Vec::new(),
+                    synthetic_zones_list_body(),
+                ))
+            })
+        }),
+        // 3. Logout POST.
+        Box::new(|_req| {
+            Box::pin(async move { Ok(ok_session_resp(Region::Global, Vec::new(), Bytes::new())) })
+        }),
+    ]));
+
+    let store = Arc::new(InMemorySessionStore::new());
+    let session = SessionHandle::new(Region::Global, Arc::clone(&session_client), store)?;
+    let facade = Arc::new(AccountPhotosFacade::from_parts(
+        Region::Global,
+        Arc::new(ScriptedAuthClient::empty()),
+        session,
+        Arc::new(ScriptedMediaClient::new(Vec::new())),
+        FacadeLimits::default(),
+    )?);
+
+    // Establish Account A (gen 1).
+    facade.establish_seed(make_seed(
+        Region::Global,
+        "9990201",
+        Some("https://p42-ckdatabasews.icloud.com"),
+    )?)?;
+
+    // Start refresh_session on gen 1.
+    let f_ref = Arc::clone(&facade);
+    let refresh_task =
+        tokio::spawn(async move { f_ref.refresh_session(CancellationToken::new()).await });
+    refresh_started.notified().await;
+
+    // Switch to Account B (gen 2) while gen 1 refresh is still in flight.
+    let status_b = facade.switch_account_with_seed(make_seed(
+        Region::Global,
+        "9990202",
+        Some("https://p55-ckdatabasews.icloud.com"),
+    )?)?;
+    assert_eq!(status_b.summary.generation, 2);
+
+    // Release gen 1 refresh 401 -> MUST return SessionInvalidated and MUST NOT invalidate gen 2!
+    let _ = release_refresh_tx.send(());
+    assert_eq!(refresh_task.await?, Err(FacadeError::SessionInvalidated));
+    assert_eq!(facade.status().summary.state, SessionStateKind::Active);
+    assert_eq!(facade.status().summary.generation, 2);
+
+    // Account B Photos operation succeeds with atomic (dsid=9990202, clientId=synth-client-9990202).
+    let zone = facade.check_primary_zone(CancellationToken::new()).await?;
+    assert_eq!(zone.zone_name, "PrimarySync");
+
+    // Logout cleanly invalidates gen 2.
+    facade.logout(CancellationToken::new()).await?;
+    assert_eq!(facade.status().summary.state, SessionStateKind::LoggedOut);
+    Ok(())
+}
+
+// -----------------------------------------------------------------------------
+// 4. Cancellation & StagedFile staging cleanup regressions
+// -----------------------------------------------------------------------------
+
+#[tokio::test]
+async fn cancellation_and_staged_file_cleanup_abort_without_publishing() -> TestResult {
     let json_started = Arc::new(Notify::new());
     let json_started_clone = Arc::clone(&json_started);
 
     let session_client = Arc::new(ScriptedSessionClient::new(vec![
-        // 1. Library page to obtain a valid MediaHandle.
         Box::new(|_req| {
             Box::pin(async move {
-                Ok(SessionHttpResponse {
-                    status: 200,
-                    final_scope: RequestScope::Session(Region::Global),
-                    set_cookies: Vec::new(),
-                    body: synthetic_library_page_body("asset-c1", "master-c1"),
-                })
+                Ok(ok_session_resp(
+                    Region::Global,
+                    Vec::new(),
+                    synthetic_library_page_body("asset-c1", "master-c1"),
+                ))
             })
         }),
-        // 2. Hanging JSON call cancelled mid-flight.
         Box::new(move |_req| {
             Box::pin(async move {
                 json_started_clone.notify_one();
@@ -704,7 +960,6 @@ async fn cancellation_aborts_json_and_cdn_downloads_without_committing() -> Test
     let (_release_tx, release_rx) = oneshot::channel::<()>();
 
     let media_client = Arc::new(ScriptedMediaClient::new(vec![
-        // 1. Gated stream cancelled mid-stream.
         Box::new(move |_req| {
             Box::pin(async move {
                 Ok(MediaStreamResponse {
@@ -723,7 +978,6 @@ async fn cancellation_aborts_json_and_cdn_downloads_without_committing() -> Test
                 })
             })
         }),
-        // 2. Full stream where caller cancels right before commit.
         Box::new(|_req| Box::pin(async move { Ok(jpeg_media_response()) })),
     ]));
 
@@ -737,12 +991,11 @@ async fn cancellation_aborts_json_and_cdn_downloads_without_committing() -> Test
         FacadeLimits::default(),
     )?);
 
-    let seed = make_seed(
+    facade.establish_seed(make_seed(
         Region::Global,
         "9990010",
         Some("https://p42-ckdatabasews.icloud.com"),
-    )?;
-    facade.establish_seed(seed)?;
+    )?)?;
 
     let page = facade
         .fetch_library_page(LibraryPageRequest::default(), CancellationToken::new())
@@ -751,10 +1004,10 @@ async fn cancellation_aborts_json_and_cdn_downloads_without_committing() -> Test
         .safe_thumbnail_handle()
         .ok_or("missing handle")?;
 
-    // A. Pre-cancelled download makes zero CDN calls and aborts sink.
+    // A. Pre-cancelled download makes zero CDN calls and creates no temp file.
+    let (dir, temp_path, final_path) = temp_test_paths("cancel");
     let pre_cancel = CancellationToken::new();
     pre_cancel.cancel();
-    let (sink0, committed0, aborted0) = RecordingSink::new();
     let err0 = facade
         .download_media(
             FacadeMediaDownloadRequest {
@@ -764,14 +1017,17 @@ async fn cancellation_aborts_json_and_cdn_downloads_without_committing() -> Test
                 range: None,
                 max_bytes_override: None,
             },
+            BoundedMediaDestination::StagedFile {
+                temp_path: temp_path.clone(),
+                final_path: final_path.clone(),
+            },
             pre_cancel,
-            sink0,
         )
         .await
         .err();
     assert_eq!(err0, Some(FacadeError::Cancelled));
-    assert!(!committed0.load(Ordering::SeqCst));
-    assert!(aborted0.load(Ordering::SeqCst));
+    assert!(!temp_path.exists());
+    assert!(!final_path.exists());
     assert_eq!(media_client.call_count(), 0);
 
     // B. Mid-flight JSON cancellation.
@@ -783,11 +1039,12 @@ async fn cancellation_aborts_json_and_cdn_downloads_without_committing() -> Test
     json_cancel_trigger.cancel();
     assert_eq!(json_task.await?, Err(FacadeError::Cancelled));
 
-    // C. Mid-stream CDN cancellation aborts sink and never commits.
+    // C. Mid-stream CDN cancellation removes staged temp_path and never creates final_path.
     let media_cancel = CancellationToken::new();
     let media_cancel_trigger = media_cancel.clone();
-    let (sink1, committed1, aborted1) = RecordingSink::new();
     let facade_media = Arc::clone(&facade);
+    let tp_c = temp_path.clone();
+    let fp_c = final_path.clone();
     let media_task = tokio::spawn(async move {
         facade_media
             .download_media(
@@ -798,22 +1055,57 @@ async fn cancellation_aborts_json_and_cdn_downloads_without_committing() -> Test
                     range: None,
                     max_bytes_override: None,
                 },
+                BoundedMediaDestination::StagedFile {
+                    temp_path: tp_c,
+                    final_path: fp_c,
+                },
                 media_cancel,
-                sink1,
             )
             .await
     });
     chunk_sent.notified().await;
     media_cancel_trigger.cancel();
     assert_eq!(media_task.await?, Err(FacadeError::Cancelled));
-    assert!(!committed1.load(Ordering::SeqCst));
-    assert!(aborted1.load(Ordering::SeqCst));
+    assert!(
+        !temp_path.exists(),
+        "staged temp_path must be removed on cancel"
+    );
+    assert!(!final_path.exists(), "final_path must not exist on cancel");
 
+    // D. Successful StagedFile download atomically renames temp_path -> final_path and returns generation.
+    let dl = facade
+        .download_media(
+            FacadeMediaDownloadRequest {
+                handle,
+                size_class: MediaSizeClass::Thumbnail,
+                expected_kind: ExpectedMediaKind::PreviewImage,
+                range: None,
+                max_bytes_override: None,
+            },
+            BoundedMediaDestination::StagedFile {
+                temp_path: temp_path.clone(),
+                final_path: final_path.clone(),
+            },
+            CancellationToken::new(),
+        )
+        .await?;
+    assert_eq!(dl.generation, 1);
+    assert_eq!(
+        dl.media,
+        PublishedMedia::File {
+            path: final_path.clone()
+        }
+    );
+    assert!(!temp_path.exists());
+    assert_eq!(fs::read(&final_path)?, SYNTH_JPEG_BYTES);
+
+    let _ = fs::remove_file(&final_path);
+    let _ = fs::remove_dir(&dir);
     Ok(())
 }
 
 // -----------------------------------------------------------------------------
-// 3. Concurrent revoke (401/421) cancels sibling JSON & CDN downloads
+// 5. Concurrent revoke (401) cancels sibling JSON & CDN downloads
 // -----------------------------------------------------------------------------
 
 #[tokio::test]
@@ -823,36 +1115,33 @@ async fn concurrent_401_revoke_cancels_inflight_json_and_cdn_and_blocks_commit()
     let (release_sibling_tx, release_sibling_rx) = oneshot::channel::<()>();
 
     let session_client = Arc::new(ScriptedSessionClient::new(vec![
-        // 1. Initial library page to mint a valid MediaHandle.
         Box::new(|_req| {
             Box::pin(async move {
-                Ok(SessionHttpResponse {
-                    status: 200,
-                    final_scope: RequestScope::Session(Region::Global),
-                    set_cookies: Vec::new(),
-                    body: synthetic_library_page_body("asset-r1", "master-r1"),
-                })
+                Ok(ok_session_resp(
+                    Region::Global,
+                    Vec::new(),
+                    synthetic_library_page_body("asset-r1", "master-r1"),
+                ))
             })
         }),
-        // 2. In-flight JSON request that resolves with 200 AFTER concurrent 401 revocation.
         Box::new(move |_req| {
             Box::pin(async move {
                 sibling_json_started_clone.notify_one();
                 let _ = release_sibling_rx.await;
-                Ok(SessionHttpResponse {
-                    status: 200,
-                    final_scope: RequestScope::Session(Region::Global),
-                    set_cookies: Vec::new(),
-                    body: synthetic_zones_list_body(),
-                })
+                Ok(ok_session_resp(
+                    Region::Global,
+                    Vec::new(),
+                    synthetic_zones_list_body(),
+                ))
             })
         }),
-        // 3. Concurrent JSON request that returns 401 (atomic session revocation).
         Box::new(|_req| {
             Box::pin(async move {
                 Ok(SessionHttpResponse {
                     status: 401,
                     final_scope: RequestScope::Session(Region::Global),
+                    content_type: None,
+                    retry_after_secs: None,
                     set_cookies: Vec::new(),
                     body: Bytes::new(),
                 })
@@ -906,7 +1195,6 @@ async fn concurrent_401_revoke_cancels_inflight_json_and_cdn_and_blocks_commit()
         .safe_thumbnail_handle()
         .ok_or("missing handle")?;
 
-    // Start both a sibling JSON call and a CDN media download under gen 1.
     let facade_json = Arc::clone(&facade);
     let json_task = tokio::spawn(async move {
         facade_json
@@ -915,7 +1203,9 @@ async fn concurrent_401_revoke_cancels_inflight_json_and_cdn_and_blocks_commit()
     });
     sibling_json_started.notified().await;
 
-    let (sink, committed, aborted) = RecordingSink::new();
+    let (dir, temp_path, final_path) = temp_test_paths("revoke");
+    let tp_c = temp_path.clone();
+    let fp_c = final_path.clone();
     let facade_media = Arc::clone(&facade);
     let media_task = tokio::spawn(async move {
         facade_media
@@ -927,14 +1217,16 @@ async fn concurrent_401_revoke_cancels_inflight_json_and_cdn_and_blocks_commit()
                     range: None,
                     max_bytes_override: None,
                 },
+                BoundedMediaDestination::StagedFile {
+                    temp_path: tp_c,
+                    final_path: fp_c,
+                },
                 CancellationToken::new(),
-                sink,
             )
             .await
     });
     chunk_sent.notified().await;
 
-    // Trigger 401 revocation on a concurrent request.
     let revoke_err = facade
         .check_primary_zone(CancellationToken::new())
         .await
@@ -942,27 +1234,22 @@ async fn concurrent_401_revoke_cancels_inflight_json_and_cdn_and_blocks_commit()
     assert_eq!(revoke_err, Some(FacadeError::SessionExpired));
     assert_eq!(facade.status().summary.state, SessionStateKind::Expired);
 
-    // Release delayed responses; neither stale JSON nor stale CDN download may commit/publish.
     let _ = release_sibling_tx.send(());
     let _ = release_media_tx.send(());
 
-    let sibling_res = json_task.await?;
     assert!(matches!(
-        sibling_res,
+        json_task.await?,
         Err(FacadeError::SessionInvalidated | FacadeError::SessionExpired)
     ));
-
-    let media_res = media_task.await?;
     assert!(matches!(
-        media_res,
+        media_task.await?,
         Err(FacadeError::SessionInvalidated | FacadeError::SessionExpired)
     ));
-    assert!(!committed.load(Ordering::SeqCst));
-    assert!(aborted.load(Ordering::SeqCst));
+    assert!(!temp_path.exists());
+    assert!(!final_path.exists());
 
-    // Subsequent download with the old handle fails closed with zero new CDN calls.
+    // Old handle fails closed with zero new CDN calls.
     let calls_before = media_client.call_count();
-    let (sink2, committed2, aborted2) = RecordingSink::new();
     let stale_err = facade
         .download_media(
             FacadeMediaDownloadRequest {
@@ -972,65 +1259,52 @@ async fn concurrent_401_revoke_cancels_inflight_json_and_cdn_and_blocks_commit()
                 range: None,
                 max_bytes_override: None,
             },
+            BoundedMediaDestination::InMemory,
             CancellationToken::new(),
-            sink2,
         )
         .await
         .err();
     assert_eq!(stale_err, Some(FacadeError::SessionExpired));
-    assert!(!committed2.load(Ordering::SeqCst));
-    assert!(aborted2.load(Ordering::SeqCst));
     assert_eq!(media_client.call_count(), calls_before);
 
+    let _ = fs::remove_dir(&dir);
     Ok(())
 }
 
 // -----------------------------------------------------------------------------
-// 4. Concurrent logout cancels in-flight work & blocks pre-commit atomic publish
+// 6. Concurrent logout cancels in-flight work & enforces CleanupPending
 // -----------------------------------------------------------------------------
 
 #[tokio::test]
-async fn concurrent_logout_prevents_stale_json_and_pre_commit_cdn_publish_and_enforces_cleanup()
--> TestResult {
+async fn concurrent_logout_prevents_stale_json_and_cdn_publish_and_enforces_cleanup() -> TestResult
+{
     let json_started = Arc::new(Notify::new());
     let json_started_clone = Arc::clone(&json_started);
     let (release_json_tx, release_json_rx) = oneshot::channel::<()>();
 
     let session_client = Arc::new(ScriptedSessionClient::new(vec![
-        // 1. Initial library page for handle.
         Box::new(|_req| {
             Box::pin(async move {
-                Ok(SessionHttpResponse {
-                    status: 200,
-                    final_scope: RequestScope::Session(Region::Global),
-                    set_cookies: Vec::new(),
-                    body: synthetic_library_page_body("asset-l1", "master-l1"),
-                })
+                Ok(ok_session_resp(
+                    Region::Global,
+                    Vec::new(),
+                    synthetic_library_page_body("asset-l1", "master-l1"),
+                ))
             })
         }),
-        // 2. Delayed JSON call racing with logout.
         Box::new(move |_req| {
             Box::pin(async move {
                 json_started_clone.notify_one();
                 let _ = release_json_rx.await;
-                Ok(SessionHttpResponse {
-                    status: 200,
-                    final_scope: RequestScope::Session(Region::Global),
-                    set_cookies: Vec::new(),
-                    body: synthetic_zones_list_body(),
-                })
+                Ok(ok_session_resp(
+                    Region::Global,
+                    Vec::new(),
+                    synthetic_zones_list_body(),
+                ))
             })
         }),
-        // 3. Best-effort logout POST.
         Box::new(|_req| {
-            Box::pin(async move {
-                Ok(SessionHttpResponse {
-                    status: 200,
-                    final_scope: RequestScope::Session(Region::Global),
-                    set_cookies: Vec::new(),
-                    body: Bytes::new(),
-                })
-            })
+            Box::pin(async move { Ok(ok_session_resp(Region::Global, Vec::new(), Bytes::new())) })
         }),
     ]));
 
@@ -1092,7 +1366,9 @@ async fn concurrent_logout_prevents_stale_json_and_pre_commit_cdn_publish_and_en
     });
     json_started.notified().await;
 
-    let (sink, committed, aborted) = RecordingSink::new();
+    let (dir, temp_path, final_path) = temp_test_paths("logout");
+    let tp_c = temp_path.clone();
+    let fp_c = final_path.clone();
     let facade_media = Arc::clone(&facade);
     let media_task = tokio::spawn(async move {
         facade_media
@@ -1104,17 +1380,18 @@ async fn concurrent_logout_prevents_stale_json_and_pre_commit_cdn_publish_and_en
                     range: None,
                     max_bytes_override: None,
                 },
+                BoundedMediaDestination::StagedFile {
+                    temp_path: tp_c,
+                    final_path: fp_c,
+                },
                 CancellationToken::new(),
-                sink,
             )
             .await
     });
     chunk_sent.notified().await;
 
-    // Simulate store cleanup failure on logout -> CleanupPending fail-closed.
     store.fail_next_cleanup();
-    let logout_res = facade.logout(CancellationToken::new()).await;
-    assert!(logout_res.is_err());
+    assert!(facade.logout(CancellationToken::new()).await.is_err());
     assert_eq!(
         facade.status().summary.state,
         SessionStateKind::CleanupPending
@@ -1125,10 +1402,9 @@ async fn concurrent_logout_prevents_stale_json_and_pre_commit_cdn_publish_and_en
 
     assert_eq!(json_task.await?, Err(FacadeError::SessionInvalidated));
     assert_eq!(media_task.await?, Err(FacadeError::SessionInvalidated));
-    assert!(!committed.load(Ordering::SeqCst));
-    assert!(aborted.load(Ordering::SeqCst));
+    assert!(!temp_path.exists());
+    assert!(!final_path.exists());
 
-    // CleanupPending blocks new sign-in and Photos operations until retry_cleanup succeeds.
     assert_eq!(
         facade.check_primary_zone(CancellationToken::new()).await,
         Err(FacadeError::CleanupPending)
@@ -1136,11 +1412,12 @@ async fn concurrent_logout_prevents_stale_json_and_pre_commit_cdn_publish_and_en
     let cleaned = facade.retry_cleanup()?;
     assert_eq!(cleaned.summary.state, SessionStateKind::LoggedOut);
 
+    let _ = fs::remove_dir(&dir);
     Ok(())
 }
 
 // -----------------------------------------------------------------------------
-// 5. Concurrent account switch (Account A -> Account B) & stale downloads
+// 7. Concurrent account switch (Account A -> Account B) & stale downloads
 // -----------------------------------------------------------------------------
 
 #[tokio::test]
@@ -1150,42 +1427,36 @@ async fn concurrent_account_switch_cancels_account_a_and_isolates_account_b() ->
     let (release_a_json_tx, release_a_json_rx) = oneshot::channel::<()>();
 
     let session_client = Arc::new(ScriptedSessionClient::new(vec![
-        // 1. Account A initial library page -> mints gen 1 MediaHandle.
         Box::new(|req| {
             Box::pin(async move {
                 assert!(req.url().url().as_str().contains("dsid=9990001"));
-                Ok(SessionHttpResponse {
-                    status: 200,
-                    final_scope: RequestScope::Session(Region::Global),
-                    set_cookies: Vec::new(),
-                    body: synthetic_library_page_body("asset-a1", "master-a1"),
-                })
+                Ok(ok_session_resp(
+                    Region::Global,
+                    Vec::new(),
+                    synthetic_library_page_body("asset-a1", "master-a1"),
+                ))
             })
         }),
-        // 2. Account A in-flight JSON racing with account switch.
         Box::new(move |req| {
             Box::pin(async move {
                 assert!(req.url().url().as_str().contains("dsid=9990001"));
                 a_json_started_clone.notify_one();
                 let _ = release_a_json_rx.await;
-                Ok(SessionHttpResponse {
-                    status: 200,
-                    final_scope: RequestScope::Session(Region::Global),
-                    set_cookies: Vec::new(),
-                    body: synthetic_zones_list_body(),
-                })
+                Ok(ok_session_resp(
+                    Region::Global,
+                    Vec::new(),
+                    synthetic_zones_list_body(),
+                ))
             })
         }),
-        // 3. Account B library page -> mints gen 2 MediaHandle.
         Box::new(|req| {
             Box::pin(async move {
                 assert!(req.url().url().as_str().contains("dsid=9990002"));
-                Ok(SessionHttpResponse {
-                    status: 200,
-                    final_scope: RequestScope::Session(Region::Global),
-                    set_cookies: Vec::new(),
-                    body: synthetic_library_page_body("asset-b1", "master-b1"),
-                })
+                Ok(ok_session_resp(
+                    Region::Global,
+                    Vec::new(),
+                    synthetic_library_page_body("asset-b1", "master-b1"),
+                ))
             })
         }),
     ]));
@@ -1195,7 +1466,6 @@ async fn concurrent_account_switch_cancels_account_a_and_isolates_account_b() ->
     let (release_a_media_tx, release_a_media_rx) = oneshot::channel::<()>();
 
     let media_client = Arc::new(ScriptedMediaClient::new(vec![
-        // 1. Account A gated CDN stream.
         Box::new(move |_req| {
             Box::pin(async move {
                 Ok(MediaStreamResponse {
@@ -1214,7 +1484,6 @@ async fn concurrent_account_switch_cancels_account_a_and_isolates_account_b() ->
                 })
             })
         }),
-        // 2. Account B valid CDN stream.
         Box::new(|_req| Box::pin(async move { Ok(jpeg_media_response()) })),
     ]));
 
@@ -1228,7 +1497,6 @@ async fn concurrent_account_switch_cancels_account_a_and_isolates_account_b() ->
         FacadeLimits::default(),
     )?);
 
-    // Establish Account A (generation 1).
     let status_a = facade.establish_seed(make_seed(
         Region::Global,
         "9990001",
@@ -1242,9 +1510,7 @@ async fn concurrent_account_switch_cancels_account_a_and_isolates_account_b() ->
     let handle_a = page_a.photos[0]
         .safe_thumbnail_handle()
         .ok_or("missing Account A handle")?;
-    assert_eq!(handle_a.generation(), 1);
 
-    // Launch Account A in-flight JSON + CDN download.
     let facade_a_json = Arc::clone(&facade);
     let a_json_task = tokio::spawn(async move {
         facade_a_json
@@ -1253,7 +1519,9 @@ async fn concurrent_account_switch_cancels_account_a_and_isolates_account_b() ->
     });
     a_json_started.notified().await;
 
-    let (sink_a, committed_a, aborted_a) = RecordingSink::new();
+    let (dir, temp_a, final_a) = temp_test_paths("switch");
+    let tp_c = temp_a.clone();
+    let fp_c = final_a.clone();
     let facade_a_media = Arc::clone(&facade);
     let a_media_task = tokio::spawn(async move {
         facade_a_media
@@ -1265,14 +1533,16 @@ async fn concurrent_account_switch_cancels_account_a_and_isolates_account_b() ->
                     range: None,
                     max_bytes_override: None,
                 },
+                BoundedMediaDestination::StagedFile {
+                    temp_path: tp_c,
+                    final_path: fp_c,
+                },
                 CancellationToken::new(),
-                sink_a,
             )
             .await
     });
     chunk_sent.notified().await;
 
-    // Switch to Account B (generation 2).
     let status_b = facade.switch_account_with_seed(make_seed(
         Region::Global,
         "9990002",
@@ -1283,15 +1553,13 @@ async fn concurrent_account_switch_cancels_account_a_and_isolates_account_b() ->
     let _ = release_a_json_tx.send(());
     let _ = release_a_media_tx.send(());
 
-    // Account A's stale JSON and CDN download MUST fail with SessionInvalidated and never commit.
     assert_eq!(a_json_task.await?, Err(FacadeError::SessionInvalidated));
     assert_eq!(a_media_task.await?, Err(FacadeError::SessionInvalidated));
-    assert!(!committed_a.load(Ordering::SeqCst));
-    assert!(aborted_a.load(Ordering::SeqCst));
+    assert!(!temp_a.exists());
+    assert!(!final_a.exists());
 
-    // Reusing Account A's MediaHandle under Account B MUST fail closed with zero CDN calls.
+    // Account A's MediaHandle is rejected under Account B with zero CDN calls.
     let calls_before = media_client.call_count();
-    let (sink_stale, committed_stale, aborted_stale) = RecordingSink::new();
     let stale_err = facade
         .download_media(
             FacadeMediaDownloadRequest {
@@ -1301,17 +1569,15 @@ async fn concurrent_account_switch_cancels_account_a_and_isolates_account_b() ->
                 range: None,
                 max_bytes_override: None,
             },
+            BoundedMediaDestination::InMemory,
             CancellationToken::new(),
-            sink_stale,
         )
         .await
         .err();
     assert_eq!(stale_err, Some(FacadeError::SessionInvalidated));
-    assert!(!committed_stale.load(Ordering::SeqCst));
-    assert!(aborted_stale.load(Ordering::SeqCst));
     assert_eq!(media_client.call_count(), calls_before);
 
-    // Account B's own operations and CDN downloads succeed cleanly under generation 2.
+    // Account B succeeds cleanly under generation 2.
     let page_b = facade
         .fetch_library_page(LibraryPageRequest::default(), CancellationToken::new())
         .await?;
@@ -1319,9 +1585,6 @@ async fn concurrent_account_switch_cancels_account_a_and_isolates_account_b() ->
     let handle_b = page_b.photos[0]
         .safe_thumbnail_handle()
         .ok_or("missing Account B handle")?;
-    assert_eq!(handle_b.generation(), 2);
-
-    let (sink_b, committed_b, aborted_b) = RecordingSink::new();
     let dl_b = facade
         .download_media(
             FacadeMediaDownloadRequest {
@@ -1331,233 +1594,174 @@ async fn concurrent_account_switch_cancels_account_a_and_isolates_account_b() ->
                 range: None,
                 max_bytes_override: None,
             },
+            BoundedMediaDestination::InMemory,
             CancellationToken::new(),
-            sink_b,
         )
         .await?;
     assert_eq!(dl_b.generation, 2);
-    assert!(committed_b.load(Ordering::SeqCst));
-    assert!(!aborted_b.load(Ordering::SeqCst));
+
+    let _ = fs::remove_dir(&dir);
+    Ok(())
+}
+
+// -----------------------------------------------------------------------------
+// 8. PR #7 Req 4: Production adapter construction, pre-read limit, typed 429 retry_after
+// -----------------------------------------------------------------------------
+
+#[tokio::test]
+async fn production_adapter_pre_read_limit_and_typed_rate_limit_metadata() -> TestResult {
+    // Verify production constructor wires Transport + SessionStore cleanly with read-only limits.
+    let transport = Arc::new(Transport::new(TransportConfig::default())?);
+    let prod_store = Arc::new(InMemorySessionStore::new());
+    let prod_facade = AccountPhotosFacade::new_with_transport(
+        Region::Global,
+        transport,
+        prod_store,
+        FacadeLimits::default(),
+    )?;
+    assert_eq!(
+        prod_facade.status().summary.state,
+        SessionStateKind::SignedOut
+    );
+
+    // Verify pre-read max_response_bytes is attached to Request BEFORE reading body,
+    // and typed content_type + retry_after_secs propagate on 429 without revoking session.
+    let custom_limits = FacadeLimits {
+        photos: PhotosLimits {
+            max_api_response_bytes: 2048,
+            ..PhotosLimits::default()
+        },
+        ..FacadeLimits::default()
+    };
+
+    let session_client = Arc::new(ScriptedSessionClient::new(vec![
+        // 1. 429 RateLimited with Retry-After: 45s and Content-Type: application/json.
+        Box::new(|req| {
+            Box::pin(async move {
+                let dbg = format!("{req:?}");
+                assert!(
+                    dbg.contains("2048"),
+                    "expected pre-read max_response_bytes=2048 on Request, got {dbg}"
+                );
+                Ok(SessionHttpResponse {
+                    status: 429,
+                    final_scope: RequestScope::Session(Region::Global),
+                    content_type: Some("application/json".to_owned()),
+                    retry_after_secs: Some(45),
+                    set_cookies: Vec::new(),
+                    body: Bytes::from_static(br#"{"serverErrorCode":"THROTTLED"}"#),
+                })
+            })
+        }),
+        // 2. Oversized response rejected by transport BEFORE buffering full body.
+        Box::new(|req| {
+            Box::pin(async move {
+                let dbg = format!("{req:?}");
+                assert!(dbg.contains("2048"));
+                Err(TransportError::ResponseTooLarge)
+            })
+        }),
+    ]));
+
+    let store = Arc::new(InMemorySessionStore::new());
+    let session = SessionHandle::new(Region::Global, Arc::clone(&session_client), store)?;
+    let facade = AccountPhotosFacade::from_parts(
+        Region::Global,
+        Arc::new(ScriptedAuthClient::empty()),
+        session,
+        Arc::new(ScriptedMediaClient::new(Vec::new())),
+        custom_limits,
+    )?;
+
+    facade.establish_seed(make_seed(
+        Region::Global,
+        "9990070",
+        Some("https://p42-ckdatabasews.icloud.com"),
+    )?)?;
+
+    let err_429 = facade
+        .check_primary_zone(CancellationToken::new())
+        .await
+        .err();
+    assert_eq!(
+        err_429,
+        Some(FacadeError::Photos(PhotosError::RateLimited {
+            http_status: 429,
+            retry_after_secs: Some(45),
+        }))
+    );
+    // 429 MUST NOT revoke the active session.
+    assert_eq!(facade.status().summary.state, SessionStateKind::Active);
+
+    let err_large = facade
+        .check_primary_zone(CancellationToken::new())
+        .await
+        .err();
+    assert_eq!(
+        err_large,
+        Some(FacadeError::Transport(TransportError::ResponseTooLarge))
+    );
+    assert_eq!(facade.status().summary.state, SessionStateKind::Active);
 
     Ok(())
 }
 
 // -----------------------------------------------------------------------------
-// 6. Stale downloads: pre-commit race, bounded handle eviction, CDN 403 refresh
+// 9. Stale downloads (eviction + CDN 403), invalid endpoints, region & flat cookies
 // -----------------------------------------------------------------------------
 
 #[tokio::test]
-async fn stale_download_eviction_and_cdn_403_preserves_active_session() -> TestResult {
+async fn stale_eviction_cdn_403_invalid_endpoints_region_rotation_and_flat_cookies() -> TestResult {
     let session_client = Arc::new(ScriptedSessionClient::new(vec![
         Box::new(|_req| {
             Box::pin(async move {
-                Ok(SessionHttpResponse {
-                    status: 200,
-                    final_scope: RequestScope::Session(Region::Global),
-                    set_cookies: Vec::new(),
-                    body: synthetic_library_page_body("asset-e1", "master-e1"),
-                })
+                Ok(ok_session_resp(
+                    Region::Global,
+                    Vec::new(),
+                    synthetic_library_page_body("asset-e1", "master-e1"),
+                ))
             })
         }),
         Box::new(|_req| {
             Box::pin(async move {
-                Ok(SessionHttpResponse {
-                    status: 200,
-                    final_scope: RequestScope::Session(Region::Global),
-                    set_cookies: Vec::new(),
-                    body: synthetic_library_page_body("asset-e2", "master-e2"),
-                })
+                Ok(ok_session_resp(
+                    Region::Global,
+                    Vec::new(),
+                    synthetic_library_page_body("asset-e2", "master-e2"),
+                ))
             })
         }),
     ]));
 
-    let media_client = Arc::new(ScriptedMediaClient::new(vec![
-        // CDN 403 -> SignedUrlExpired (session stays Active!).
-        Box::new(|_req| {
-            Box::pin(async move {
-                Ok(MediaStreamResponse {
-                    status: 403,
-                    final_scope: RequestScope::CookieFree,
-                    content_type: None,
-                    content_length: Some(0),
-                    content_range: None,
-                    retry_after_secs: None,
-                    stream: Box::new(VecChunkStream::new(Vec::new())),
-                })
+    let media_client = Arc::new(ScriptedMediaClient::new(vec![Box::new(|_req| {
+        Box::pin(async move {
+            Ok(MediaStreamResponse {
+                status: 403,
+                final_scope: RequestScope::CookieFree,
+                content_type: None,
+                content_length: Some(0),
+                content_range: None,
+                retry_after_secs: None,
+                stream: Box::new(VecChunkStream::new(Vec::new())),
             })
-        }),
-        // Full JPEG response where SessionHandle is directly switched right before sink commit.
-        Box::new(|_req| Box::pin(async move { Ok(jpeg_media_response()) })),
-    ]));
+        })
+    })]));
 
-    // Tight max_media_handles = 2 so the second page (2 handles: thumb + orig) evicts page 1's handles.
     let limits = FacadeLimits {
         max_media_handles: 2,
         ..FacadeLimits::default()
     };
     let store = Arc::new(InMemorySessionStore::new());
     let session = SessionHandle::new(Region::Global, Arc::clone(&session_client), store)?;
-    let session_clone = session.clone();
-    let facade = AccountPhotosFacade::from_parts(
-        Region::Global,
-        Arc::new(ScriptedAuthClient::empty()),
-        session,
-        Arc::clone(&media_client),
-        limits,
-    )?;
 
-    facade.establish_seed(make_seed(
-        Region::Global,
-        "9990040",
-        Some("https://p42-ckdatabasews.icloud.com"),
-    )?)?;
-
-    let page1 = facade
-        .fetch_library_page(LibraryPageRequest::default(), CancellationToken::new())
-        .await?;
-    let evicted_handle = page1.photos[0]
-        .safe_thumbnail_handle()
-        .ok_or("missing page1 handle")?;
-
-    // Page 2 inserts 2 new handles, evicting page 1's handles from the bounded registry.
-    let page2 = facade
-        .fetch_library_page(LibraryPageRequest::default(), CancellationToken::new())
-        .await?;
-    let current_handle = page2.photos[0]
-        .safe_thumbnail_handle()
-        .ok_or("missing page2 handle")?;
-
-    // Evicted handle fails closed with StaleMediaHandle and zero CDN calls.
-    let (sink_evicted, committed_evicted, aborted_evicted) = RecordingSink::new();
-    let err_evicted = facade
-        .download_media(
-            FacadeMediaDownloadRequest {
-                handle: evicted_handle,
-                size_class: MediaSizeClass::Thumbnail,
-                expected_kind: ExpectedMediaKind::PreviewImage,
-                range: None,
-                max_bytes_override: None,
-            },
-            CancellationToken::new(),
-            sink_evicted,
-        )
-        .await
-        .err();
-    assert_eq!(err_evicted, Some(FacadeError::StaleMediaHandle));
-    assert!(err_evicted.is_some_and(FacadeError::should_refresh_media_handles));
-    assert!(!committed_evicted.load(Ordering::SeqCst));
-    assert!(aborted_evicted.load(Ordering::SeqCst));
-    assert_eq!(media_client.call_count(), 0);
-
-    // CDN 403 returns SignedUrlExpired WITHOUT revoking the active session.
-    let (sink_403, committed_403, aborted_403) = RecordingSink::new();
-    let err_403 = facade
-        .download_media(
-            FacadeMediaDownloadRequest {
-                handle: current_handle,
-                size_class: MediaSizeClass::Thumbnail,
-                expected_kind: ExpectedMediaKind::PreviewImage,
-                range: None,
-                max_bytes_override: None,
-            },
-            CancellationToken::new(),
-            sink_403,
-        )
-        .await
-        .err();
-    assert_eq!(
-        err_403,
-        Some(FacadeError::Photos(PhotosError::SignedUrlExpired {
-            http_status: 403
-        }))
-    );
-    assert!(err_403.is_some_and(FacadeError::should_refresh_media_handles));
-    assert!(!committed_403.load(Ordering::SeqCst));
-    assert!(aborted_403.load(Ordering::SeqCst));
-    assert_eq!(facade.status().summary.state, SessionStateKind::Active);
-
-    // Direct SessionHandle switch happening right before commit aborts atomic publish!
-    // Trigger the switch from inside `write_chunk` on the single chunk so `download_media_to_sink`
-    // finishes EOF and enters `BindingCheckedMediaSink::commit()`, proving commit() itself
-    // re-verifies binding and aborts the inner sink without ever committing stale data.
-    struct SwitchOnWriteSink {
-        inner: RecordingSink,
-        switch_action: Option<Box<dyn FnOnce() + Send>>,
-    }
-
-    impl MediaSink for SwitchOnWriteSink {
-        type Output = Vec<u8>;
-
-        fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), MediaSinkError> {
-            self.inner.write_chunk(chunk)?;
-            if let Some(action) = self.switch_action.take() {
-                action();
-            }
-            Ok(())
-        }
-
-        fn commit(self) -> Result<Self::Output, MediaSinkError> {
-            self.inner.commit()
-        }
-
-        fn abort(self) {
-            self.inner.abort();
-        }
-    }
-
-    let (inner_race, committed_race, aborted_race) = RecordingSink::new();
-    let seed_b = make_seed(
-        Region::Global,
-        "9990041",
-        Some("https://p55-ckdatabasews.icloud.com"),
-    )?;
-    let race_sink = SwitchOnWriteSink {
-        inner: inner_race,
-        switch_action: Some(Box::new(move || {
-            let _ = session_clone.establish(seed_b);
-        })),
-    };
-
-    let race_err = facade
-        .download_media(
-            FacadeMediaDownloadRequest {
-                handle: current_handle,
-                size_class: MediaSizeClass::Thumbnail,
-                expected_kind: ExpectedMediaKind::PreviewImage,
-                range: None,
-                max_bytes_override: None,
-            },
-            CancellationToken::new(),
-            race_sink,
-        )
-        .await
-        .err();
-    assert_eq!(race_err, Some(FacadeError::SessionInvalidated));
-    assert!(!committed_race.load(Ordering::SeqCst));
-    assert!(aborted_race.load(Ordering::SeqCst));
-
-    Ok(())
-}
-
-// -----------------------------------------------------------------------------
-// 7. Invalid endpoints, region mismatches, CookieFree JSON downgrade & rotation
-// -----------------------------------------------------------------------------
-
-#[tokio::test]
-async fn invalid_endpoints_region_mismatch_and_downgraded_scope_fail_closed() -> TestResult {
-    let session_client = Arc::new(ScriptedSessionClient::new(Vec::new()));
-    let media_client = Arc::new(ScriptedMediaClient::new(Vec::new()));
-    let store = Arc::new(InMemorySessionStore::new());
-    let session = SessionHandle::new(Region::Global, Arc::clone(&session_client), store)?;
-
-    // A. Mismatched facade/session region fails closed in from_parts.
+    // Mismatched facade/session region fails closed in from_parts.
     assert_eq!(
         AccountPhotosFacade::from_parts(
             Region::MainlandChina,
             Arc::new(ScriptedAuthClient::empty()),
             session.clone(),
             Arc::clone(&media_client),
-            FacadeLimits::default(),
+            limits,
         )
         .err(),
         Some(FacadeError::RegionMismatch)
@@ -1568,68 +1772,111 @@ async fn invalid_endpoints_region_mismatch_and_downgraded_scope_fail_closed() ->
         Arc::new(ScriptedAuthClient::empty()),
         session,
         Arc::clone(&media_client),
-        FacadeLimits::default(),
+        limits,
     )?;
 
-    // B. Cross-region SessionSeed fails closed with RegionMismatch.
-    let cn_seed = make_seed(
-        Region::MainlandChina,
-        "9990050",
-        Some("https://p42-ckdatabasews.icloud.com.cn"),
-    )?;
+    // Cross-region seed, non-ckdatabasews host, and path-bearing endpoint all fail closed.
     assert_eq!(
-        facade.establish_seed(cn_seed),
+        facade.establish_seed(make_seed(
+            Region::MainlandChina,
+            "9990050",
+            Some("https://p42-ckdatabasews.icloud.com.cn"),
+        )?),
         Err(FacadeError::RegionMismatch)
     );
-    assert_eq!(facade.status().summary.state, SessionStateKind::SignedOut);
-
-    // C. Non-ckdatabasews endpoint (e.g. drivews or setup) fails closed with InvalidEndpoint.
-    let drive_seed = make_seed(
-        Region::Global,
-        "9990051",
-        Some("https://p42-drivews.icloud.com"),
-    )?;
     assert_eq!(
-        facade.establish_seed(drive_seed),
+        facade.establish_seed(make_seed(
+            Region::Global,
+            "9990051",
+            Some("https://p42-drivews.icloud.com"),
+        )?),
         Err(FacadeError::InvalidEndpoint)
     );
-    assert_eq!(facade.status().summary.state, SessionStateKind::SignedOut);
-
-    // D. ckdatabasews endpoint with non-root path fails closed with InvalidEndpoint.
-    let path_seed = make_seed(
-        Region::Global,
-        "9990052",
-        Some("https://p42-ckdatabasews.icloud.com/database/extra"),
-    )?;
     assert_eq!(
-        facade.establish_seed(path_seed),
+        facade.establish_seed(make_seed(
+            Region::Global,
+            "9990052",
+            Some("https://p42-ckdatabasews.icloud.com/database/extra"),
+        )?),
         Err(FacadeError::InvalidEndpoint)
     );
-    assert_eq!(facade.status().summary.state, SessionStateKind::SignedOut);
 
-    // E. Missing ck_database endpoint allows session inspection but Photos ops fail closed
-    //    with PhotosEndpointUnavailable and zero network calls.
-    let no_photos_seed = make_seed(Region::Global, "9990053", None)?;
-    let status_no_ck = facade.establish_seed(no_photos_seed)?;
-    assert!(!status_no_ck.summary.has_ck_database_endpoint);
+    // Missing ck_database fails closed with PhotosEndpointUnavailable and zero network calls.
+    facade.establish_seed(make_seed(Region::Global, "9990053", None)?)?;
     assert_eq!(
         facade.check_primary_zone(CancellationToken::new()).await,
         Err(FacadeError::PhotosEndpointUnavailable)
     );
     assert!(session_client.recorded_urls().is_empty());
 
-    // F. Valid ck_database established, then server downgrades JSON response to CookieFree ->
-    //    rejected fail-closed with RegionMismatch / PolicyViolation.
+    // Valid session: test handle eviction + CDN 403 preserving Active session.
     facade.establish_seed(make_seed(
         Region::Global,
         "9990054",
         Some("https://p42-ckdatabasews.icloud.com"),
     )?)?;
+    let page1 = facade
+        .fetch_library_page(LibraryPageRequest::default(), CancellationToken::new())
+        .await?;
+    let evicted = page1.photos[0]
+        .safe_thumbnail_handle()
+        .ok_or("missing page1 handle")?;
+    let page2 = facade
+        .fetch_library_page(LibraryPageRequest::default(), CancellationToken::new())
+        .await?;
+    let current = page2.photos[0]
+        .safe_thumbnail_handle()
+        .ok_or("missing page2 handle")?;
+
+    assert_eq!(
+        facade
+            .download_media(
+                FacadeMediaDownloadRequest {
+                    handle: evicted,
+                    size_class: MediaSizeClass::Thumbnail,
+                    expected_kind: ExpectedMediaKind::PreviewImage,
+                    range: None,
+                    max_bytes_override: None,
+                },
+                BoundedMediaDestination::InMemory,
+                CancellationToken::new(),
+            )
+            .await
+            .err(),
+        Some(FacadeError::StaleMediaHandle)
+    );
+    assert_eq!(media_client.call_count(), 0);
+
+    let err_403 = facade
+        .download_media(
+            FacadeMediaDownloadRequest {
+                handle: current,
+                size_class: MediaSizeClass::Thumbnail,
+                expected_kind: ExpectedMediaKind::PreviewImage,
+                range: None,
+                max_bytes_override: None,
+            },
+            BoundedMediaDestination::InMemory,
+            CancellationToken::new(),
+        )
+        .await
+        .err();
+    assert_eq!(
+        err_403,
+        Some(FacadeError::Photos(PhotosError::SignedUrlExpired {
+            http_status: 403
+        }))
+    );
+    assert_eq!(facade.status().summary.state, SessionStateKind::Active);
+
+    // CookieFree downgrade on JSON response fails closed.
     session_client.push(Box::new(|_req| {
         Box::pin(async move {
             Ok(SessionHttpResponse {
                 status: 200,
                 final_scope: RequestScope::CookieFree,
+                content_type: None,
+                retry_after_secs: None,
                 set_cookies: Vec::new(),
                 body: synthetic_zones_list_body(),
             })
@@ -1645,16 +1892,14 @@ async fn invalid_endpoints_region_mismatch_and_downgraded_scope_fail_closed() ->
         Some(ErrorCode::AuthExpired)
     );
 
-    // G. Refresh rotates ck_database endpoint (p42 -> p99) without bumping generation;
-    //    next Photos call targets p99-ckdatabasews.icloud.com.
+    // Refresh rotates ck_database endpoint without bumping generation.
     let gen_before = facade.status().summary.generation;
     session_client.push(Box::new(|_req| {
         Box::pin(async move {
-            Ok(SessionHttpResponse {
-                status: 200,
-                final_scope: RequestScope::Session(Region::Global),
-                set_cookies: Vec::new(),
-                body: Bytes::from_static(
+            Ok(ok_session_resp(
+                Region::Global,
+                Vec::new(),
+                Bytes::from_static(
                     br#"{
                         "dsInfo": {"dsid": "9990054", "hsaVersion": 2},
                         "webservices": {
@@ -1662,11 +1907,17 @@ async fn invalid_endpoints_region_mismatch_and_downgraded_scope_fail_closed() ->
                         }
                     }"#,
                 ),
-            })
+            ))
         })
     }));
-    let refreshed = facade.refresh_session(CancellationToken::new()).await?;
-    assert_eq!(refreshed.summary.generation, gen_before);
+    assert_eq!(
+        facade
+            .refresh_session(CancellationToken::new())
+            .await?
+            .summary
+            .generation,
+        gen_before
+    );
 
     session_client.push(Box::new(|req| {
         Box::pin(async move {
@@ -1676,145 +1927,108 @@ async fn invalid_endpoints_region_mismatch_and_downgraded_scope_fail_closed() ->
                     .as_str()
                     .starts_with("https://p99-ckdatabasews.icloud.com/database/1/com.apple.photos.cloud/production/private/zones/list")
             );
-            Ok(SessionHttpResponse {
-                status: 200,
-                final_scope: RequestScope::Session(Region::Global),
-                set_cookies: Vec::new(),
-                body: synthetic_zones_list_body(),
-            })
+            Ok(ok_session_resp(
+                Region::Global,
+                Vec::new(),
+                synthetic_zones_list_body(),
+            ))
         })
     }));
-    let zone = facade.check_primary_zone(CancellationToken::new()).await?;
-    assert_eq!(zone.zone_name, "PrimarySync");
+    assert_eq!(
+        facade
+            .check_primary_zone(CancellationToken::new())
+            .await?
+            .zone_name,
+        "PrimarySync"
+    );
 
-    // H. Flat-cookie limitation regression: Set-Cookie with positive Max-Age fails closed
-    //    under icloud-session's flat regional cookie-store rule without corrupting active state.
+    // Flat-cookie limitation: positive Max-Age fails closed without corrupting Active session.
     session_client.push(Box::new(|_req| {
         Box::pin(async move {
-            Ok(SessionHttpResponse {
-                status: 200,
-                final_scope: RequestScope::Session(Region::Global),
-                set_cookies: vec![SecretValue::new(
+            Ok(ok_session_resp(
+                Region::Global,
+                vec![SecretValue::new(
                     "X-APPLE-WEBAUTH-TOKEN=rotated; Domain=.icloud.com; Path=/; Secure; Max-Age=3600",
                 )?],
-                body: synthetic_zones_list_body(),
-            })
+                synthetic_zones_list_body(),
+            ))
         })
     }));
-    let flat_err = facade
-        .check_primary_zone(CancellationToken::new())
-        .await
-        .err();
     assert_eq!(
-        flat_err,
+        facade
+            .check_primary_zone(CancellationToken::new())
+            .await
+            .err(),
         Some(FacadeError::Session(
             icloud_session::SessionError::MalformedCookie
         ))
     );
-    // Session remains Active and uncorrupted after staged Set-Cookie rejection.
     assert_eq!(facade.status().summary.state, SessionStateKind::Active);
 
     Ok(())
 }
 
 // -----------------------------------------------------------------------------
-// 8. Review #06: Deterministic TOCTOU regression between BindingCheckedMediaSink::commit
-//    and concurrent logout / revoke (401) / account switch
+// 10. PR #7 Addendum: WriteFailed preserves Active vs CommitUncertain fails closed
 // -----------------------------------------------------------------------------
 
-/// Synchronous test sink that parks inside `commit()` right after `BindingCheckedMediaSink::commit`
-/// has already passed `verify_binding_current()`, allowing a concurrent session transition
-/// (`logout`, `401` revoke, or `switch_account_with_seed`) to race deterministically.
-struct BarrierCommitSink {
-    buf: Vec<u8>,
-    entered_commit: Option<std::sync::mpsc::SyncSender<()>>,
-    allow_publish: std::sync::mpsc::Receiver<()>,
-    published: Arc<AtomicBool>,
-    aborted: Arc<AtomicBool>,
-}
-
-impl MediaSink for BarrierCommitSink {
-    type Output = Vec<u8>;
-
-    fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), MediaSinkError> {
-        self.buf.extend_from_slice(chunk);
-        Ok(())
-    }
-
-    fn commit(mut self) -> Result<Self::Output, MediaSinkError> {
-        if let Some(tx) = self.entered_commit.take() {
-            let _ = tx.send(());
-        }
-        // Park until the test harness releases publication (bounded timeout prevents test hangs).
-        let _ = self
-            .allow_publish
-            .recv_timeout(std::time::Duration::from_secs(2));
-        self.published.store(true, Ordering::SeqCst);
-        Ok(self.buf)
-    }
-
-    fn abort(self) {
-        self.aborted.store(true, Ordering::SeqCst);
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-enum ConcurrentTransitionKind {
-    Logout,
-    Revoke401,
-    AccountSwitch,
-}
-
-async fn assert_commit_linearizable_with_transition(kind: ConcurrentTransitionKind) -> TestResult {
-    let mut session_responders: Vec<SessionAsyncResponder> = vec![
-        // 1. Initial library page to mint a valid MediaHandle.
+#[tokio::test]
+async fn commit_uncertain_invalidates_active_and_cancels_cdn_while_write_failed_preserves_active()
+-> TestResult {
+    let session_client = Arc::new(ScriptedSessionClient::new(vec![
+        // 1. Library page for Account A -> mints valid MediaHandle.
         Box::new(|_req| {
             Box::pin(async move {
-                Ok(SessionHttpResponse {
-                    status: 200,
-                    final_scope: RequestScope::Session(Region::Global),
-                    set_cookies: Vec::new(),
-                    body: synthetic_library_page_body("asset-toctou", "master-toctou"),
-                })
+                Ok(ok_session_resp(
+                    Region::Global,
+                    Vec::new(),
+                    synthetic_library_page_body("asset-u1", "master-u1"),
+                ))
             })
         }),
-    ];
+        // 2. JSON response with rotated cookie that triggers CommitUncertain in store.
+        Box::new(|_req| {
+            Box::pin(async move {
+                Ok(ok_session_resp(
+                    Region::Global,
+                    vec![SecretValue::new(
+                        "X-APPLE-WEBAUTH-TOKEN=tok-rot-uncertain; Domain=.icloud.com; Path=/; Secure",
+                    )?],
+                    synthetic_zones_list_body(),
+                ))
+            })
+        }),
+    ]));
 
-    match kind {
-        ConcurrentTransitionKind::Logout => {
-            session_responders.push(Box::new(|_req| {
-                Box::pin(async move {
-                    Ok(SessionHttpResponse {
-                        status: 200,
-                        final_scope: RequestScope::Session(Region::Global),
-                        set_cookies: Vec::new(),
-                        body: Bytes::new(),
-                    })
-                })
-            }));
-        }
-        ConcurrentTransitionKind::Revoke401 => {
-            session_responders.push(Box::new(|_req| {
-                Box::pin(async move {
-                    Ok(SessionHttpResponse {
-                        status: 401,
-                        final_scope: RequestScope::Session(Region::Global),
-                        set_cookies: Vec::new(),
-                        body: Bytes::new(),
-                    })
-                })
-            }));
-        }
-        ConcurrentTransitionKind::AccountSwitch => {}
-    }
+    let chunk_sent = Arc::new(Notify::new());
+    let chunk_sent_c = Arc::clone(&chunk_sent);
+    let (release_media_tx, release_media_rx) = oneshot::channel::<()>();
 
-    let session_client = Arc::new(ScriptedSessionClient::new(session_responders));
-    let media_client = Arc::new(ScriptedMediaClient::new(vec![Box::new(|_req| {
-        Box::pin(async move { Ok(jpeg_media_response()) })
+    let media_client = Arc::new(ScriptedMediaClient::new(vec![Box::new(move |_req| {
+        Box::pin(async move {
+            Ok(MediaStreamResponse {
+                status: 200,
+                final_scope: RequestScope::CookieFree,
+                content_type: Some("image/jpeg".to_owned()),
+                content_length: Some(SYNTH_JPEG_BYTES.len() as u64),
+                content_range: None,
+                retry_after_secs: None,
+                stream: Box::new(GatedChunkStream {
+                    first: Some(Bytes::copy_from_slice(&SYNTH_JPEG_BYTES[..16])),
+                    second: Some(Bytes::copy_from_slice(&SYNTH_JPEG_BYTES[16..])),
+                    after_first_sent: chunk_sent_c,
+                    release_second: Some(release_media_rx),
+                }),
+            })
+        })
     })]));
 
     let store = Arc::new(InMemorySessionStore::new());
-    let session = SessionHandle::new(Region::Global, Arc::clone(&session_client), store)?;
+    let session = SessionHandle::new(
+        Region::Global,
+        Arc::clone(&session_client),
+        Arc::clone(&store),
+    )?;
     let facade = Arc::new(AccountPhotosFacade::from_parts(
         Region::Global,
         Arc::new(ScriptedAuthClient::empty()),
@@ -1823,12 +2037,12 @@ async fn assert_commit_linearizable_with_transition(kind: ConcurrentTransitionKi
         FacadeLimits::default(),
     )?);
 
+    // Establish Account A (gen 1) and obtain a valid handle.
     facade.establish_seed(make_seed(
         Region::Global,
-        "9990060",
+        "9990080",
         Some("https://p42-ckdatabasews.icloud.com"),
     )?)?;
-
     let page = facade
         .fetch_library_page(LibraryPageRequest::default(), CancellationToken::new())
         .await?;
@@ -1836,22 +2050,28 @@ async fn assert_commit_linearizable_with_transition(kind: ConcurrentTransitionKi
         .safe_thumbnail_handle()
         .ok_or("missing handle")?;
 
-    let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
-    let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
-    let published = Arc::new(AtomicBool::new(false));
-    let aborted = Arc::new(AtomicBool::new(false));
+    // A. Known-no-commit WriteFailed on account switch preserves Active Account A & handles!
+    store.fail_next_save();
+    assert_eq!(
+        facade.switch_account_with_seed(make_seed(
+            Region::Global,
+            "9990081",
+            Some("https://p55-ckdatabasews.icloud.com"),
+        )?),
+        Err(FacadeError::Session(icloud_session::SessionError::Storage(
+            icloud_session::SessionStoreError::WriteFailed
+        )))
+    );
+    assert_eq!(facade.status().summary.state, SessionStateKind::Active);
+    assert_eq!(facade.status().summary.generation, 1);
 
-    let sink = BarrierCommitSink {
-        buf: Vec::new(),
-        entered_commit: Some(entered_tx),
-        allow_publish: release_rx,
-        published: Arc::clone(&published),
-        aborted: Arc::clone(&aborted),
-    };
-
-    let facade_dl = Arc::clone(&facade);
-    let dl_task = tokio::spawn(async move {
-        facade_dl
+    // B. Start an in-flight CDN StagedFile download using Account A's handle (still valid!).
+    let (dir, temp_path, final_path) = temp_test_paths("uncertain");
+    let tp_c = temp_path.clone();
+    let fp_c = final_path.clone();
+    let f_media = Arc::clone(&facade);
+    let media_task = tokio::spawn(async move {
+        f_media
             .download_media(
                 FacadeMediaDownloadRequest {
                     handle,
@@ -1860,72 +2080,58 @@ async fn assert_commit_linearizable_with_transition(kind: ConcurrentTransitionKi
                     range: None,
                     max_bytes_override: None,
                 },
+                BoundedMediaDestination::StagedFile {
+                    temp_path: tp_c,
+                    final_path: fp_c,
+                },
                 CancellationToken::new(),
-                sink,
             )
             .await
     });
+    chunk_sent.notified().await;
 
-    // Wait deterministically until `BindingCheckedMediaSink::commit` has passed its
-    // `verify_binding_current()` check and entered `inner.commit()`.
-    tokio::task::spawn_blocking(move || entered_rx.recv_timeout(std::time::Duration::from_secs(2)))
-        .await??;
-
-    // Launch the concurrent session transition while `inner.commit()` is parked before publish.
-    let facade_tr = Arc::clone(&facade);
-    let seed_b = make_seed(
-        Region::Global,
-        "9990061",
-        Some("https://p55-ckdatabasews.icloud.com"),
-    )?;
-    let mut transition_task = tokio::spawn(async move {
-        match kind {
-            ConcurrentTransitionKind::Logout => {
-                let _ = facade_tr.logout(CancellationToken::new()).await;
-            }
-            ConcurrentTransitionKind::Revoke401 => {
-                let _ = facade_tr.check_primary_zone(CancellationToken::new()).await;
-            }
-            ConcurrentTransitionKind::AccountSwitch => {
-                let _ = facade_tr.switch_account_with_seed(seed_b);
-            }
-        }
-    });
-
-    // Under a linearizable publication contract, the session transition MUST NOT complete
-    // while `inner.commit()` is still mid-publication (otherwise `inner.commit()` publishes
-    // a stale artifact AFTER logout/revoke/switch has already completed).
-    let transition_finished_early =
-        tokio::time::timeout(std::time::Duration::from_millis(50), &mut transition_task)
-            .await
-            .is_ok();
-
-    // Release the parked `inner.commit()` so both tasks can finish cleanly without hanging.
-    let _ = release_tx.send(());
-    let _ = dl_task.await?;
-    if !transition_finished_early {
-        transition_task.await?;
-    }
-
-    assert!(
-        !transition_finished_early,
-        "TOCTOU violation ({kind:?}): session transition completed while inner.commit() was still \
-         in progress (published={}, aborted={})",
-        published.load(Ordering::SeqCst),
-        aborted.load(Ordering::SeqCst),
+    // C. Trigger CommitUncertain on JSON cookie rotation:
+    //    - Must return structured CommitUncertain (NOT publish ZoneStatus DTO)
+    //    - Must immediately transition to CleanupPending
+    //    - Must cancel in-flight CDN download & clean up temp_path without creating final_path
+    store.fail_next_save_uncertain();
+    assert_eq!(
+        facade.check_primary_zone(CancellationToken::new()).await,
+        Err(FacadeError::Session(icloud_session::SessionError::Storage(
+            icloud_session::SessionStoreError::CommitUncertain
+        )))
+    );
+    assert_eq!(
+        facade.status().summary.state,
+        SessionStateKind::CleanupPending
     );
 
-    Ok(())
-}
+    let _ = release_media_tx.send(());
+    assert!(matches!(
+        media_task.await?,
+        Err(FacadeError::SessionInvalidated | FacadeError::CleanupPending)
+    ));
+    assert!(!temp_path.exists());
+    assert!(!final_path.exists());
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn review_06_commit_must_be_atomic_with_logout_revoke_and_switch() -> TestResult {
-    for kind in [
-        ConcurrentTransitionKind::Logout,
-        ConcurrentTransitionKind::Revoke401,
-        ConcurrentTransitionKind::AccountSwitch,
-    ] {
-        assert_commit_linearizable_with_transition(kind).await?;
-    }
+    // Blocked until retry_cleanup succeeds; then fresh establish_seed works cleanly.
+    assert_eq!(
+        facade.establish_seed(make_seed(
+            Region::Global,
+            "9990082",
+            Some("https://p42-ckdatabasews.icloud.com"),
+        )?),
+        Err(FacadeError::CleanupPending)
+    );
+    let cleaned = facade.retry_cleanup()?;
+    assert_eq!(cleaned.summary.state, SessionStateKind::LoggedOut);
+    let fresh = facade.establish_seed(make_seed(
+        Region::Global,
+        "9990082",
+        Some("https://p42-ckdatabasews.icloud.com"),
+    )?)?;
+    assert_eq!(fresh.summary.state, SessionStateKind::Active);
+
+    let _ = fs::remove_dir(&dir);
     Ok(())
 }

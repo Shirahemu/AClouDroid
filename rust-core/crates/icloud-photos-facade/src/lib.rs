@@ -29,25 +29,26 @@ mod registry;
 mod transport;
 
 pub use crate::contract::{
-    DEFAULT_MAX_MEDIA_HANDLES, FacadeAlbum, FacadeAlbumAssetsPage, FacadeAlbumRelation,
-    FacadeLimits, FacadeMasterPayload, FacadeMediaDownloadRequest, FacadeMediaDownloadResult,
-    FacadePhotoChangesPage, FacadePhotoItem, FacadePhotoPage, FacadeRefreshUrlsResult,
-    FacadeRefreshedMediaHandles, FacadeSecondFactorChallenge, FacadeSessionStatus,
-    FacadeTrustedPhone, MAX_CONFIGURABLE_MEDIA_HANDLES, MediaHandle, MediaVariant, SignInOutcome,
+    BoundedMediaDestination, DEFAULT_MAX_MEDIA_HANDLES, FacadeAlbum, FacadeAlbumAssetsPage,
+    FacadeAlbumRelation, FacadeLimits, FacadeMasterPayload, FacadeMediaDownloadRequest,
+    FacadeMediaDownloadResult, FacadePhotoChangesPage, FacadePhotoItem, FacadePhotoPage,
+    FacadeRefreshUrlsResult, FacadeRefreshedMediaHandles, FacadeSecondFactorChallenge,
+    FacadeSessionStatus, FacadeTrustedPhone, MAX_CONFIGURABLE_MEDIA_HANDLES, MediaHandle,
+    MediaVariant, PublishedMedia, SignInOutcome,
 };
 pub use crate::error::FacadeError;
 pub use crate::facade::AccountPhotosFacade;
 pub use crate::transport::MediaHttpClient;
 
 // Re-export typed request/response & enum vocabulary needed by callers without exposing
-// raw credentials, cookies, headers, or signed URLs.
+// raw credentials, cookies, headers, signed URLs, or arbitrary commit-gate callbacks.
 pub use icloud_auth::{RecoveryReason, SecretPassword, VerificationMethod};
 pub use icloud_photos::{
     AlbumAssetsRequest, AlbumKind, BinaryMetadataStatus, ByteRange, ChangesRequest,
     CloudKitServerErrorCode, ContentRange, CountsRequest, ExpectedMediaKind, LibraryCounts,
-    LibraryPageRequest, MediaDownloadLimits, MediaMagic, MediaSink, MediaSinkError, MediaSizeClass,
-    MediaType, PaginationLimits, PhotosLimits, RecentlyDeletedIds, RecentlyDeletedPageRequest,
-    RecordError, RefreshUrlsRequest, SmartAlbum, SmartAlbumPageRequest, ZoneStatus,
+    LibraryPageRequest, MediaDownloadLimits, MediaMagic, MediaSizeClass, MediaType,
+    PaginationLimits, PhotosLimits, RecentlyDeletedIds, RecentlyDeletedPageRequest, RecordError,
+    RefreshUrlsRequest, SmartAlbum, SmartAlbumPageRequest, ZoneStatus,
 };
 pub use icloud_session::{SessionStateKind, SessionStore, SessionSummary};
 pub use icloud_transport::CancellationToken;

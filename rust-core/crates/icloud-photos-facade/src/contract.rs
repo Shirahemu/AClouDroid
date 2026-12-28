@@ -10,7 +10,9 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::PathBuf;
 
+use bytes::Bytes;
 use icloud_auth::{RecoveryReason, SecondFactorChallenge, TrustedPhone};
 use icloud_photos::{
     AlbumKind, BinaryMetadataStatus, ByteRange, ContentRange, ExpectedMediaKind,
@@ -412,11 +414,73 @@ pub struct FacadeMediaDownloadRequest {
     pub max_bytes_override: Option<u64>,
 }
 
-/// Committed media download metadata returned alongside the caller's atomic [`icloud_photos::MediaSink::Output`].
+/// Concrete, bounded, non-reentrant destination contract for [`crate::AccountPhotosFacade::download_media`].
+///
+/// The public facade intentionally does **not** accept arbitrary caller-supplied `MediaSink`
+/// callbacks under `SessionHandle`'s publication gate (which could perform blocking/network I/O
+/// or re-enter `SessionHandle` transitions).
+///
+/// - [`Self::InMemory`] stages bytes in memory up to [`MediaDownloadLimits`] and publishes
+///   [`PublishedMedia::Bytes`] synchronously under a scoped `PublishPermit`.
+/// - [`Self::StagedFile`] streams into `temp_path` *without* holding `PublishPermit`, flushes
+///   and syncs the staged file before acquiring `PublishPermit`, and executes only an atomic
+///   local `rename(temp_path, final_path)` under the permit. On any error, cancellation, or
+///   binding invalidation, `temp_path` is removed in cleanup.
+///
+/// # Post-Logout Cleanup Boundary
+/// A file whose atomic publication completed strictly *before* a subsequent `logout()` or
+/// account switch is not retroactively deleted by `download_media` (completed network transfers
+/// and atomic renames are irreversible); generation-scoped cleanup of previously published
+/// artifacts is owned by the platform/Android integration layer using
+/// [`FacadeMediaDownloadResult::generation`].
+#[derive(Clone, Eq, PartialEq)]
+pub enum BoundedMediaDestination {
+    InMemory,
+    StagedFile {
+        temp_path: PathBuf,
+        final_path: PathBuf,
+    },
+}
+
+impl fmt::Debug for BoundedMediaDestination {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InMemory => f.write_str("BoundedMediaDestination::InMemory"),
+            Self::StagedFile { .. } => {
+                f.write_str("BoundedMediaDestination::StagedFile([REDACTED])")
+            }
+        }
+    }
+}
+
+/// Published output of a bounded media download.
+#[derive(Clone, Eq, PartialEq)]
+pub enum PublishedMedia {
+    Bytes(Bytes),
+    File { path: PathBuf },
+}
+
+impl fmt::Debug for PublishedMedia {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Bytes(b) => f
+                .debug_struct("PublishedMedia::Bytes")
+                .field("len", &b.len())
+                .finish(),
+            Self::File { .. } => f.write_str("PublishedMedia::File([REDACTED])"),
+        }
+    }
+}
+
+/// Committed media download metadata returned alongside [`PublishedMedia`].
+///
+/// `generation` identifies the exact session generation that committed this artifact so the
+/// platform integration layer can perform generation-scoped cleanup on subsequent logout or
+/// account switch.
 #[derive(Debug, Eq, PartialEq)]
-pub struct FacadeMediaDownloadResult<T> {
+pub struct FacadeMediaDownloadResult {
     pub generation: u64,
-    pub output: T,
+    pub media: PublishedMedia,
     pub status: u16,
     pub bytes_written: u64,
     pub content_type: Option<String>,
