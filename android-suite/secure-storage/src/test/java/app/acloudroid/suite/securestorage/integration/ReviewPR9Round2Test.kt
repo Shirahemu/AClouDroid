@@ -45,8 +45,10 @@ class ReviewPR9Round2Test {
         scope: String,
         quota: MediaQuotaConfig = MediaQuotaConfig(),
         closeDrainTimeoutMillis: Long = 2_000L,
+        rootDir: File = tempFolder.newFolder(),
+        signInAttemptIdGenerator: MonotonicSignInAttemptIdGenerator =
+            SingleOwnerScopeRegistry.signInAttemptIdGenerator(),
     ): Harness {
-        val rootDir = tempFolder.newFolder()
         val storeDir = File(rootDir, "store")
         val coordDir = File(rootDir, "coord")
         val mediaDir = File(rootDir, "media")
@@ -74,6 +76,7 @@ class ReviewPR9Round2Test {
             lockFile = File(rootDir, ".coord.lock"),
             storeScope = scope,
             closeDrainTimeoutMillis = closeDrainTimeoutMillis,
+            signInAttemptIdGenerator = signInAttemptIdGenerator,
         ).getOrNull() ?: error("Failed to claim coordinator")
         assertTrue(oracle.bind(coordinator))
         val nativeCallback = KeystoreNativeCallbackAdapter(coordinator, adapter)
@@ -608,6 +611,105 @@ class ReviewPR9Round2Test {
             } finally {
                 inFlightLease.close()
             }
+        }
+    }
+
+    // =========================================================================
+    // Cross-incarnation attemptId uniqueness, owner binding, and overflow fail-closed
+    // =========================================================================
+
+    @Test
+    fun crossIncarnationStaleAttemptCannotReplayViaOldOrMisroutedNewAdapter() {
+        val sharedRoot = tempFolder.newFolder()
+        val scope = "r2-cross-incarnation-attempt"
+
+        // Owner A opens, cleans cold start, and authorizes attemptA (without committing).
+        val hA = openHarness(scope = scope, rootDir = sharedRoot)
+        assertEquals(NativeCallbackStatus.OK, hA.nativeCallback.completeCleanup())
+        val attemptA = hA.coordinator.authorizeSignInAttempt().getOrNull()!!
+
+        // Close Owner A (revokes authority, drains, releases scope slot).
+        hA.close()
+
+        // Owner B reopens the EXACT SAME scope and authorizes attemptB.
+        openHarness(scope = scope, rootDir = sharedRoot).use { hB ->
+            assertEquals(NativeCallbackStatus.OK, hB.nativeCallback.completeCleanup())
+            val attemptB = hB.coordinator.authorizeSignInAttempt().getOrNull()!!
+
+            // Process-wide strictly monotonic IDs: attemptB MUST NEVER reuse attemptA's numeric value!
+            assertTrue(
+                "attemptB (${attemptB.value}) must be strictly greater than attemptA (${attemptA.value})",
+                attemptB.value > attemptA.value,
+            )
+            assertTrue(hB.nativeCallback.ownerIncarnation.value > hA.nativeCallback.ownerIncarnation.value)
+
+            // 1) Stale callback via OLD adapter A fails closed on every entrypoint & zeroizes inputs.
+            run {
+                val d = "100001-a".toByteArray()
+                val c = "X-APPLE-WEBAUTH-TOKEN=\"A_OLD\"".toByteArray()
+                val cl = "client-a".toByteArray()
+                assertEquals(
+                    NativeCallbackStatus.COMMIT_UNCERTAIN,
+                    hA.nativeCallback.saveAtomicForAttempt(attemptA.value, 1, 1L, d, c, cl),
+                )
+                assertTrue(d.all { it == 0.toByte() })
+                assertTrue(c.all { it == 0.toByte() })
+                assertTrue(cl.all { it == 0.toByte() })
+                assertArrayEquals(byteArrayOf(NativeCallbackStatus.LOAD_TAG_READ_FAILED), hA.nativeCallback.load())
+                assertEquals(NativeCallbackStatus.CLEANUP_STATUS_READ_FAILED, hA.nativeCallback.isCleanupPending())
+                assertEquals(NativeCallbackStatus.CLEANUP_FAILED, hA.nativeCallback.markCleanupPending())
+                assertEquals(NativeCallbackStatus.CLEANUP_FAILED, hA.nativeCallback.completeCleanup())
+            }
+
+            // 2) Stale attemptA MISROUTED through NEW adapter B fails closed (WRITE_FAILED),
+            //    zeroizes inputs, and does NOT consume B's attemptB!
+            run {
+                val d = "100001-a".toByteArray()
+                val c = "X-APPLE-WEBAUTH-TOKEN=\"A_MISROUTED\"".toByteArray()
+                val cl = "client-a".toByteArray()
+                assertEquals(
+                    NativeCallbackStatus.WRITE_FAILED,
+                    hB.nativeCallback.saveAtomicForAttempt(attemptA.value, 1, 1L, d, c, cl),
+                )
+                assertTrue(d.all { it == 0.toByte() })
+                assertTrue(c.all { it == 0.toByte() })
+                assertTrue(cl.all { it == 0.toByte() })
+                assertEquals(LifecycleGateState.READY_FOR_SIGN_IN, hB.coordinator.currentSnapshot().state)
+            }
+
+            // 3) Legitimate B commits cleanly with attemptB.
+            assertEquals(
+                NativeCallbackStatus.OK,
+                hB.nativeCallback.saveAtomicForAttempt(
+                    attemptId = attemptB.value,
+                    regionCode = 1,
+                    generation = 1L,
+                    dsid = "200002-b".toByteArray(),
+                    cookieHeader = "X-APPLE-WEBAUTH-TOKEN=\"B_OK\"".toByteArray(),
+                    clientId = "client-b".toByteArray(),
+                ),
+            )
+            assertEquals(LifecycleGateState.ACTIVE_SESSION, hB.coordinator.currentSnapshot().state)
+        }
+    }
+
+    @Test
+    fun signInAttemptCounterOverflowFailsClosedWithoutWrappingOrReusingIds() {
+        // Use an isolated generator starting at Long.MAX_VALUE - 1 without touching the real global generator.
+        val isolatedGenerator = MonotonicSignInAttemptIdGenerator(Long.MAX_VALUE - 1L)
+        openHarness(
+            scope = "r2-attempt-overflow",
+            signInAttemptIdGenerator = isolatedGenerator,
+        ).use { h ->
+            assertEquals(NativeCallbackStatus.OK, h.nativeCallback.completeCleanup())
+
+            val lastValid = h.coordinator.authorizeSignInAttempt()
+            assertEquals(IntegrationResult.Success(SignInAttemptId(Long.MAX_VALUE)), lastValid)
+
+            // Generator is now exhausted at Long.MAX_VALUE: next authorize MUST fail closed without wrapping!
+            val overflowed = h.coordinator.authorizeSignInAttempt()
+            assertEquals(IntegrationResult.Failure(IntegrationErrorCode.OWNER_CONFLICT), overflowed)
+            assertEquals(null, isolatedGenerator.nextOrNull())
         }
     }
 }

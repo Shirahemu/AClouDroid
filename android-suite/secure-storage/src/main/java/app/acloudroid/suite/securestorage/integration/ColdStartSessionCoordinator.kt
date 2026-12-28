@@ -14,7 +14,6 @@ import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
 
 /**
@@ -113,11 +112,12 @@ class ColdStartSessionCoordinator internal constructor(
     private val fileOps: FileStorageOps,
     private val authorityLease: ScopeAuthorityLease,
     private val closeDrainTimeoutMillis: Long = DEFAULT_CLOSE_DRAIN_TIMEOUT_MILLIS,
+    private val signInAttemptIdGenerator: MonotonicSignInAttemptIdGenerator =
+        SingleOwnerScopeRegistry.signInAttemptIdGenerator(),
 ) : EpochLivenessOracle, AutoCloseable {
 
     private val lifecycleLock = ReentrantLock()
     private val coordinatorMarkerFile = File(stateDir, COORDINATOR_CLEANUP_MARKER_NAME)
-    private val signInAttemptCounter = AtomicLong(1L)
     private val retiredSessionGenerations = HashSet<Long>()
     private var activeBinding: ActiveSessionBinding? = null
     private var authorizedSignInAttempt: AuthorizedSignInAttempt? = null
@@ -175,7 +175,8 @@ class ColdStartSessionCoordinator internal constructor(
             if (expectedEpoch != null && expectedEpoch != snapshot.epoch) {
                 return IntegrationResult.Failure(IntegrationErrorCode.STALE_EPOCH)
             }
-            val attemptId = SignInAttemptId(signInAttemptCounter.getAndIncrement())
+            val attemptId = signInAttemptIdGenerator.nextOrNull()
+                ?: return IntegrationResult.Failure(IntegrationErrorCode.OWNER_CONFLICT)
             authorizedSignInAttempt = AuthorizedSignInAttempt(
                 id = attemptId,
                 ownerIncarnation = authorityLease.incarnation,
@@ -1197,6 +1198,8 @@ class ColdStartSessionCoordinator internal constructor(
             fileOps: FileStorageOps = PosixFileStorageOps(),
             storeScope: String = AndroidKeystoreSessionStore.DEFAULT_SCOPE,
             closeDrainTimeoutMillis: Long = DEFAULT_CLOSE_DRAIN_TIMEOUT_MILLIS,
+            signInAttemptIdGenerator: MonotonicSignInAttemptIdGenerator =
+                SingleOwnerScopeRegistry.signInAttemptIdGenerator(),
         ): IntegrationResult<ColdStartSessionCoordinator> {
             val ownerKey = SingleOwnerScopeRegistry.canonicalScopeKey(stateDir, storeScope)
             val incarnation = SingleOwnerScopeRegistry.nextIncarnation()
@@ -1211,6 +1214,7 @@ class ColdStartSessionCoordinator internal constructor(
                     fileOps = fileOps,
                     authorityLease = lease,
                     closeDrainTimeoutMillis = closeDrainTimeoutMillis,
+                    signInAttemptIdGenerator = signInAttemptIdGenerator,
                 ),
             )
         }

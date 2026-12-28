@@ -47,6 +47,35 @@ internal class ScopeAuthorityLease(
 }
 
 /**
+ * Strictly monotonic, overflow-safe [SignInAttemptId] generator (`1..Long.MAX_VALUE`).
+ *
+ * Intentionally exposes NO reset, decrement, or setter API so issued IDs can never be repeated.
+ * Returns `null` fail-closed at `Long.MAX_VALUE` instead of wrapping around.
+ */
+internal class MonotonicSignInAttemptIdGenerator(
+    initialValue: Long = 0L,
+) {
+    init {
+        require(initialValue >= 0L) { "Initial attempt counter must be non-negative" }
+    }
+
+    private val counter = AtomicLong(initialValue)
+
+    fun nextOrNull(): SignInAttemptId? {
+        while (true) {
+            val current = counter.get()
+            if (current == Long.MAX_VALUE) {
+                return null
+            }
+            val next = current + 1L
+            if (counter.compareAndSet(current, next)) {
+                return SignInAttemptId(next)
+            }
+        }
+    }
+}
+
+/**
  * Process-wide single-owner registry ensuring only one active owner incarnation exists per
  * canonical storage scope within the app process, with a shared [CanonicalScopeAuthority]
  * lock boundary across incarnations.
@@ -54,12 +83,15 @@ internal class ScopeAuthorityLease(
 internal object SingleOwnerScopeRegistry {
     private val incarnationCounter = AtomicLong(1L)
     private val epochCounter = AtomicLong(1L)
+    private val signInAttemptGenerator = MonotonicSignInAttemptIdGenerator(0L)
     private val authorities = ConcurrentHashMap<String, CanonicalScopeAuthority>()
     private val owners = ConcurrentHashMap<String, Any>()
 
     fun nextIncarnation(): OwnerIncarnation = OwnerIncarnation(incarnationCounter.getAndIncrement())
 
     fun nextInitialEpoch(): LifecycleEpoch = LifecycleEpoch(epochCounter.getAndIncrement() * 1000L)
+
+    fun signInAttemptIdGenerator(): MonotonicSignInAttemptIdGenerator = signInAttemptGenerator
 
     fun canonicalScopeKey(rootDir: File, scope: String): String =
         "${CanonicalScopeRegistry.canonicalKey(rootDir)}|$scope"

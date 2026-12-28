@@ -143,7 +143,15 @@ class KeystoreNativeCallbackAdapter(
     private val sessionBridge: KeystoreSessionBridge,
 ) : SessionStoreNativeCallback {
 
+    private val boundIncarnation: OwnerIncarnation = coordinator.ownerIncarnation
     private val inCallback = ThreadLocal.withInitial { false }
+
+    val ownerIncarnation: OwnerIncarnation
+        get() = boundIncarnation
+
+    private fun isBoundOwnerActive(): Boolean =
+        coordinator.ownerIncarnation == boundIncarnation &&
+            coordinator.scopeAuthorityLease().isAuthoritative()
 
     /**
      * Primitive-`Long` JNI ABI entrypoint for mandatory attempt-bound initial sign-in in
@@ -264,6 +272,10 @@ class KeystoreNativeCallbackAdapter(
             inCallback.set(true)
             acquiredGuard = true
 
+            if (!isBoundOwnerActive()) {
+                return NativeCallbackStatus.COMMIT_UNCERTAIN
+            }
+
             val regionWire = validateRegionCode(regionCode)
                 ?: return NativeCallbackStatus.WRITE_FAILED
             if (generation < 0L) {
@@ -297,6 +309,9 @@ class KeystoreNativeCallbackAdapter(
         }
         inCallback.set(true)
         try {
+            if (!isBoundOwnerActive()) {
+                return byteArrayOf(NativeCallbackStatus.LOAD_TAG_READ_FAILED)
+            }
             return when (sessionBridge.loadNoRestore()) {
                 is SessionStoreResult.Success -> byteArrayOf(NativeCallbackStatus.LOAD_TAG_NONE)
                 is SessionStoreResult.Failure -> byteArrayOf(NativeCallbackStatus.LOAD_TAG_READ_FAILED)
@@ -350,6 +365,9 @@ class KeystoreNativeCallbackAdapter(
         }
         inCallback.set(true)
         try {
+            if (!isBoundOwnerActive()) {
+                return NativeCallbackStatus.CLEANUP_STATUS_READ_FAILED
+            }
             val snap = coordinator.currentSnapshot()
             if (snap.state == LifecycleGateState.CLEANUP_PENDING ||
                 snap.state == LifecycleGateState.CLOSED_COLD_START
