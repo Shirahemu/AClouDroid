@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  AClouDroid Android Keystore-backed session storage library manifest.
+  Intentionally declares zero Android permissions, zero exported components,
+  zero backup hooks, and zero network or background service declarations.
+-->
+<manifest />
