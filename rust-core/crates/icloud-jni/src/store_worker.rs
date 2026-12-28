@@ -11,14 +11,20 @@
 //! - Cleanly invokes `on_worker_shutdown` (detaching JNI thread & deleting global ref) on close.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use icloud_session::{SessionStore, SessionStoreError, StoredSessionRecord};
 
 use crate::handles::CallbackReentrancyGuard;
 use crate::protocol::DEFAULT_STORE_QUEUE_CAPACITY;
+
+/// Default maximum time `StoreWorkerHandle::shutdown()` waits for the blocking worker to drain
+/// and exit before quarantining the worker fail-closed.
+pub const DEFAULT_STORE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Backend executed exclusively on the dedicated blocking store worker thread.
 pub trait StoreBackend: Send + 'static {
@@ -53,6 +59,9 @@ enum StoreCommand {
 struct WorkerState {
     tx: Mutex<Option<SyncSender<StoreCommand>>>,
     join: Mutex<Option<JoinHandle<()>>>,
+    done_lock: Mutex<bool>,
+    done_cvar: Condvar,
+    quarantined: AtomicBool,
 }
 
 /// Owned handle to the dedicated blocking `SessionStore` callback worker.
@@ -71,6 +80,14 @@ impl StoreWorkerHandle {
         mut backend: B,
     ) -> Result<(Self, StoreWorkerProxy), std::io::Error> {
         let (tx, rx) = mpsc::sync_channel::<StoreCommand>(DEFAULT_STORE_QUEUE_CAPACITY);
+        let state = Arc::new(WorkerState {
+            tx: Mutex::new(Some(tx)),
+            join: Mutex::new(None),
+            done_lock: Mutex::new(false),
+            done_cvar: Condvar::new(),
+            quarantined: AtomicBool::new(false),
+        });
+        let worker_state = Arc::clone(&state);
         let join = thread::Builder::new()
             .name("icloud-jni-store".to_owned())
             .spawn(move || {
@@ -115,12 +132,16 @@ impl StoreWorkerHandle {
                 let _ = catch_unwind(AssertUnwindSafe(|| {
                     backend.on_worker_shutdown();
                 }));
+
+                if let Ok(mut done) = worker_state.done_lock.lock() {
+                    *done = true;
+                    worker_state.done_cvar.notify_all();
+                }
             })?;
 
-        let state = Arc::new(WorkerState {
-            tx: Mutex::new(Some(tx)),
-            join: Mutex::new(Some(join)),
-        });
+        if let Ok(mut join_guard) = state.join.lock() {
+            *join_guard = Some(join);
+        }
         let handle = Self {
             state: Arc::clone(&state),
         };
@@ -128,18 +149,72 @@ impl StoreWorkerHandle {
         Ok((handle, proxy))
     }
 
-    /// Idempotently closes the bounded channel and joins the blocking worker thread so
-    /// platform JNI global refs and thread attachments are released deterministically.
+    pub fn is_quarantined(&self) -> bool {
+        self.state.quarantined.load(Ordering::Acquire)
+    }
+
+    /// Idempotently closes the bounded channel and waits up to `DEFAULT_STORE_SHUTDOWN_TIMEOUT`
+    /// for the blocking worker to drain and release JNI refs; quarantines fail-closed on timeout.
     pub fn shutdown(&self) {
+        let _ = self.shutdown_with_timeout(DEFAULT_STORE_SHUTDOWN_TIMEOUT);
+    }
+
+    /// Bounded shutdown returning `true` if the worker exited and joined cleanly within `timeout`,
+    /// or `false` if it timed out and was quarantined fail-closed without blocking indefinitely.
+    pub fn shutdown_with_timeout(&self, timeout: Duration) -> bool {
         if let Ok(mut tx_guard) = self.state.tx.lock() {
             let _ = tx_guard.take();
         }
-        let join = self.state.join.lock().ok().and_then(|mut g| g.take());
-        if let Some(handle) = join {
-            // Avoid self-join if shutdown is ever triggered unexpectedly on the worker thread.
-            if handle.thread().id() != thread::current().id() {
+        let is_same_thread = self
+            .state
+            .join
+            .lock()
+            .ok()
+            .and_then(|g| {
+                g.as_ref()
+                    .map(|h| h.thread().id() == thread::current().id())
+            })
+            .unwrap_or(false);
+        if is_same_thread {
+            self.state.quarantined.store(true, Ordering::Release);
+            return false;
+        }
+
+        let deadline = Instant::now() + timeout;
+        let exited = match self.state.done_lock.lock() {
+            Ok(mut done) => {
+                let mut finished = *done;
+                while !finished {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let remaining = deadline.saturating_duration_since(now);
+                    match self.state.done_cvar.wait_timeout(done, remaining) {
+                        Ok((guard, _)) => {
+                            done = guard;
+                            finished = *done;
+                        }
+                        Err(_) => {
+                            finished = false;
+                            break;
+                        }
+                    }
+                }
+                finished
+            }
+            Err(_) => false,
+        };
+
+        if exited {
+            let join = self.state.join.lock().ok().and_then(|mut g| g.take());
+            if let Some(handle) = join {
                 let _ = handle.join();
             }
+            true
+        } else {
+            self.state.quarantined.store(true, Ordering::Release);
+            false
         }
     }
 }
@@ -159,6 +234,9 @@ impl StoreWorkerProxy {
     where
         F: FnOnce(SyncSender<Result<T, SessionStoreError>>) -> StoreCommand,
     {
+        if self.state.quarantined.load(Ordering::Acquire) {
+            return Err(err_on_unavailable);
+        }
         let (reply_tx, reply_rx) = mpsc::sync_channel::<Result<T, SessionStoreError>>(1);
         let cmd = build(reply_tx);
         {
@@ -179,6 +257,9 @@ impl StoreWorkerProxy {
 
 impl SessionStore for StoreWorkerProxy {
     fn save_atomic(&self, record: &StoredSessionRecord) -> Result<(), SessionStoreError> {
+        if self.state.quarantined.load(Ordering::Acquire) {
+            return Err(SessionStoreError::WriteFailed);
+        }
         let cloned = record
             .try_clone()
             .map_err(|_| SessionStoreError::WriteFailed)?;

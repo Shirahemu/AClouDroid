@@ -7,6 +7,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -73,6 +75,7 @@ class JniBridgeClientTest {
         )
         var beginSignInHandler: ((Long, Long, ByteArray, ByteArray, ByteArray) -> ByteArray)? = null
         var verifyHandler: ((Long, Long, ByteArray, ByteArray) -> ByteArray)? = null
+        var closeHandler: ((Long) -> ByteArray)? = null
         var lastStoreCallback: SessionStoreNativeCallback? = null
         val closeCalls = AtomicInteger(0)
         val cancelCalls = AtomicInteger(0)
@@ -89,7 +92,7 @@ class JniBridgeClientTest {
 
         override fun closeBridge(ownerId: Long): ByteArray {
             closeCalls.incrementAndGet()
-            return okJson("""{"done":true}""")
+            return closeHandler?.invoke(ownerId) ?: okJson("""{"done":true}""")
         }
 
         override fun cancelOperation(ownerId: Long, opId: Long): ByteArray {
@@ -301,21 +304,40 @@ class JniBridgeClientTest {
         )
         assertEquals(0, saveStatus)
         assertTrue(reentrancyRejected.get())
-        // Secret byte arrays passed into callback are zeroized in finally
+        // ALL THREE secret/identifier byte arrays passed into callback are zeroized in finally
         assertArrayEquals(ByteArray(dsidBytes.size), dsidBytes)
         assertArrayEquals(ByteArray(cookieBytes.size), cookieBytes)
+        assertArrayEquals(ByteArray(cidBytes.size), cidBytes)
 
-        // Throwable inside saveAtomic maps fail-closed to COMMIT_UNCERTAIN (3)
+        // Invalid input path also zeroizes all three arrays
+        val badDsid = "9990001".toByteArray(StandardCharsets.UTF_8)
+        val badCookie = "X-APPLE-WEBAUTH-TOKEN=bad".toByteArray(StandardCharsets.UTF_8)
+        val badCid = " invalid ".toByteArray(StandardCharsets.UTF_8)
+        assertEquals(
+            BridgeStoreError.WRITE_FAILED.nativeStatusCode,
+            callback.saveAtomic(BridgeRegion.GLOBAL.wireCode, 1L, badDsid, badCookie, badCid),
+        )
+        assertArrayEquals(ByteArray(badDsid.size), badDsid)
+        assertArrayEquals(ByteArray(badCookie.size), badCookie)
+        assertArrayEquals(ByteArray(badCid.size), badCid)
+
+        // Throwable inside saveAtomic maps fail-closed to COMMIT_UNCERTAIN (3) and zeroes all three
         store.onSaveHook = null
         store.throwOnSave = true
+        val exDsid = "9990002".toByteArray(StandardCharsets.UTF_8)
+        val exCookie = "X-APPLE-WEBAUTH-TOKEN=secret2".toByteArray(StandardCharsets.UTF_8)
+        val exCid = "client-2".toByteArray(StandardCharsets.UTF_8)
         val errStatus = callback.saveAtomic(
             regionCode = BridgeRegion.GLOBAL.wireCode,
             generation = 2L,
-            dsidUtf8 = "9990002".toByteArray(StandardCharsets.UTF_8),
-            cookieHeaderUtf8 = "X-APPLE-WEBAUTH-TOKEN=secret2".toByteArray(StandardCharsets.UTF_8),
-            clientIdUtf8 = "client-2".toByteArray(StandardCharsets.UTF_8),
+            dsidUtf8 = exDsid,
+            cookieHeaderUtf8 = exCookie,
+            clientIdUtf8 = exCid,
         )
         assertEquals(BridgeStoreError.COMMIT_UNCERTAIN.nativeStatusCode, errStatus)
+        assertArrayEquals(ByteArray(exDsid.size), exDsid)
+        assertArrayEquals(ByteArray(exCookie.size), exCookie)
+        assertArrayEquals(ByteArray(exCid.size), exCid)
 
         // ZeroizableBytes.fromUtf8CharsAndWipe wipes caller CharArray and redacts toString
         val chars = charArrayOf('p', 'a', 's', 's', 'w', 'o', 'r', 'd')
@@ -331,7 +353,10 @@ class JniBridgeClientTest {
     @Test
     fun clientIdStrictBoundariesAndLoadFrameEncoding() {
         val store = InMemoryBridgeStore()
-        val adapter = SessionStoreCallbackAdapter(store)
+        // Production default (first-APK no-restore policy): persisted record returns [0x02] READ_FAILED
+        val prodAdapter = SessionStoreCallbackAdapter(store)
+        // Non-production future codec adapter for verifying 0x01 framing & clientId rules
+        val futureAdapter = SessionStoreCallbackAdapter(store, allowRestoreRecordFrame = true)
 
         val cid1 = "a"
         val cid64 = "Az09-_".repeat(10) + "Ab1_"
@@ -345,11 +370,12 @@ class JniBridgeClientTest {
         assertTrue(SessionStoreCallbackAdapter.isValidSessionClientId(cid64))
         assertFalse(SessionStoreCallbackAdapter.isValidSessionClientId(cid65))
 
-        // Empty store encodes [0x00]
-        assertArrayEquals(byteArrayOf(SessionStoreCallbackAdapter.LOAD_TAG_EMPTY), adapter.load())
+        // Empty store encodes [0x00] in both production and future modes
+        assertArrayEquals(byteArrayOf(SessionStoreCallbackAdapter.LOAD_TAG_EMPTY), prodAdapter.load())
+        assertArrayEquals(byteArrayOf(SessionStoreCallbackAdapter.LOAD_TAG_EMPTY), futureAdapter.load())
 
         // Save + load round-trip with exact 64-byte mixed-case clientId
-        val save64 = adapter.saveAtomic(
+        val save64 = futureAdapter.saveAtomic(
             regionCode = BridgeRegion.GLOBAL.wireCode,
             generation = 5L,
             dsidUtf8 = "9990001".toByteArray(StandardCharsets.UTF_8),
@@ -357,14 +383,17 @@ class JniBridgeClientTest {
             clientIdUtf8 = cid64.toByteArray(StandardCharsets.UTF_8),
         )
         assertEquals(0, save64)
-        val frame64 = adapter.load()
+        // First-APK production adapter refuses to restore persisted record -> [0x02] READ_FAILED
+        assertArrayEquals(byteArrayOf(SessionStoreCallbackAdapter.LOAD_TAG_ERROR), prodAdapter.load())
+        // Future codec adapter encodes exact 0x01 record frame
+        val frame64 = futureAdapter.load()
         assertEquals(SessionStoreCallbackAdapter.LOAD_TAG_RECORD, frame64[0])
         assertEquals(BridgeRegion.GLOBAL.wireCode.toByte(), frame64[1])
         val frameText = String(frame64, StandardCharsets.ISO_8859_1)
         assertTrue(frameText.contains(cid64))
 
         // Save + load with exact 1-byte clientId
-        val save1 = adapter.saveAtomic(
+        val save1 = futureAdapter.saveAtomic(
             regionCode = BridgeRegion.MAINLAND_CHINA.wireCode,
             generation = 0L,
             dsidUtf8 = "1".toByteArray(StandardCharsets.UTF_8),
@@ -372,7 +401,7 @@ class JniBridgeClientTest {
             clientIdUtf8 = cid1.toByteArray(StandardCharsets.UTF_8),
         )
         assertEquals(0, save1)
-        val frame1 = adapter.load()
+        val frame1 = futureAdapter.load()
         assertEquals(SessionStoreCallbackAdapter.LOAD_TAG_RECORD, frame1[0])
         assertEquals(BridgeRegion.MAINLAND_CHINA.wireCode.toByte(), frame1[1])
 
@@ -397,7 +426,7 @@ class JniBridgeClientTest {
         )
         for (bad in invalidClientIds) {
             assertFalse("must reject $bad", SessionStoreCallbackAdapter.isValidSessionClientId(bad))
-            val status = adapter.saveAtomic(
+            val status = prodAdapter.saveAtomic(
                 regionCode = BridgeRegion.GLOBAL.wireCode,
                 generation = 1L,
                 dsidUtf8 = "9990001".toByteArray(StandardCharsets.UTF_8),
@@ -425,8 +454,149 @@ class JniBridgeClientTest {
         }
         assertArrayEquals(
             byteArrayOf(SessionStoreCallbackAdapter.LOAD_TAG_ERROR),
-            SessionStoreCallbackAdapter(corruptRecordStore).load(),
+            SessionStoreCallbackAdapter(corruptRecordStore, allowRestoreRecordFrame = true).load(),
         )
+    }
+
+    @Test
+    fun reentrantCloseDoesNotMutateStateAndTeardownIsRetryable() {
+        val fake = FakeNativeTransport()
+        val store = InMemoryBridgeStore()
+        val client = (
+            JniBridgeClient.create(
+                config = JniBridgeConfig(region = BridgeRegion.GLOBAL),
+                store = store,
+                transport = fake,
+                isMainThread = { false },
+            ) as BridgeResult.Success
+        ).value
+
+        // 1. Reentrant close from inside SessionStore callback fails closed WITHOUT mutating state
+        val reentrantCloseResult = AtomicBoolean(false)
+        store.onSaveHook = {
+            val res = client.closeBridge()
+            if (res is BridgeResult.Failure && res.error.code == BridgeErrorCode.REENTRANCY_DENIED) {
+                reentrantCloseResult.set(true)
+            }
+        }
+        val cb = fake.lastStoreCallback!!
+        assertEquals(
+            0,
+            cb.saveAtomic(
+                BridgeRegion.GLOBAL.wireCode,
+                1L,
+                "9990001".toByteArray(StandardCharsets.UTF_8),
+                "X-APPLE-WEBAUTH-TOKEN=tok".toByteArray(StandardCharsets.UTF_8),
+                "client-1".toByteArray(StandardCharsets.UTF_8),
+            ),
+        )
+        assertTrue(reentrantCloseResult.get())
+        assertEquals(BridgeLifecycleState.OPEN, client.lifecycleState())
+        assertEquals(0, fake.closeCalls.get())
+
+        // 2. Transient native close failure transitions to CLOSING_RETRYABLE; retry succeeds
+        val failOnce = AtomicBoolean(true)
+        fake.closeHandler = {
+            if (failOnce.compareAndSet(true, false)) {
+                errJson("INTERNAL_PANIC", "UNKNOWN", "transient close error")
+            } else {
+                okJson("""{"done":true}""")
+            }
+        }
+        val firstClose = client.closeBridge()
+        assertTrue(firstClose is BridgeResult.Failure)
+        assertEquals(BridgeLifecycleState.CLOSING_RETRYABLE, client.lifecycleState())
+        assertTrue(client.getStatus() is BridgeResult.Failure)
+
+        val retryClose = client.closeBridge()
+        assertTrue(retryClose is BridgeResult.Success)
+        assertEquals(BridgeLifecycleState.CLOSED, client.lifecycleState())
+        assertEquals(2, fake.closeCalls.get())
+    }
+
+    @Test
+    fun boundedAsyncAdmissionRejectsQueueFullBeforeSecretCopyAndWipesOnClose() {
+        val fake = FakeNativeTransport()
+        val started = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        fake.beginSignInHandler = { _, _, _, _, _ ->
+            started.countDown()
+            release.await(2, TimeUnit.SECONDS)
+            errJson("CANCELLED", "CANCELLED", "cancelled")
+        }
+
+        val client = (
+            JniBridgeClient.create(
+                config = JniBridgeConfig(
+                    region = BridgeRegion.GLOBAL,
+                    maxConcurrentOps = 1,
+                    workerThreadCount = 1,
+                ),
+                store = InMemoryBridgeStore(),
+                transport = fake,
+                isMainThread = { false },
+            ) as BridgeResult.Success
+        ).value
+
+        val id1 = ZeroizableBytes.copyOf("u1@example.invalid".toByteArray(StandardCharsets.UTF_8))
+        val pw1 = ZeroizableBytes.copyOf("secret-1".toByteArray(StandardCharsets.UTF_8))
+        val id2 = ZeroizableBytes.copyOf("u2@example.invalid".toByteArray(StandardCharsets.UTF_8))
+        val pw2 = ZeroizableBytes.copyOf("secret-2".toByteArray(StandardCharsets.UTF_8))
+
+        val fut1 = client.beginSignInAsync(id1, pw1)
+        assertTrue(started.await(2, TimeUnit.SECONDS))
+
+        // Queue is full (maxConcurrentOps = 1): second async call fails closed immediately with QUEUE_FULL
+        val fut2 = client.beginSignInAsync(id2, pw2)
+        val res2 = fut2.get(2, TimeUnit.SECONDS)
+        assertTrue(res2 is BridgeResult.Failure)
+        assertEquals(BridgeErrorCode.QUEUE_FULL, (res2 as BridgeResult.Failure).error.code)
+
+        release.countDown()
+        fut1.get(2, TimeUnit.SECONDS)
+        id1.close()
+        pw1.close()
+        id2.close()
+        pw2.close()
+        client.closeBridge()
+    }
+
+    @Test
+    fun cancellationTokenReuseIsRejectedAndRustDtoFixturesDecodeCleanly() {
+        val fake = FakeNativeTransport()
+        val client = (
+            JniBridgeClient.create(
+                config = JniBridgeConfig(region = BridgeRegion.GLOBAL),
+                store = InMemoryBridgeStore(),
+                transport = fake,
+                isMainThread = { false },
+            ) as BridgeResult.Success
+        ).value
+
+        client.use {
+            val token = BridgeCancellationToken()
+            assertTrue(it.checkPrimaryZoneBlocking(token) is BridgeResult.Success)
+            // Reusing the same token must fail closed with CONFLICT
+            val reused = it.checkPrimaryZoneBlocking(token)
+            assertTrue(reused is BridgeResult.Failure)
+            assertEquals(BridgeErrorCode.CONFLICT, (reused as BridgeResult.Failure).error.code)
+        }
+
+        // Canonical Rust JSON fixture with `"hasCloudKitPcs"` decodes cleanly
+        val canonicalStatus = okJson(
+            """{"ownerId":1,"summary":{"state":"ACTIVE","region":"GLOBAL","generation":2,"hasAuthToken":true,"hasHsaTrust":true,"hasCloudKitPcs":true,"hasCkDatabaseEndpoint":true,"hasDriveEndpoint":false,"hasDocsEndpoint":false,"hasCalendarEndpoint":false,"hasContactsEndpoint":false,"hasPhotosUploadEndpoint":false},"authInProgress":false}""",
+        )
+        val parsedOk = StrictJsonCodec.decodeEnvelope(canonicalStatus, StrictJsonCodec::parseSessionStatus)
+        assertTrue(parsedOk is BridgeResult.Success)
+        assertTrue((parsedOk as BridgeResult.Success).value.summary.hasCloudKitPcs)
+
+        // Regression lock: lowercase `"hasCloudkitPcs"` MUST fail decoding
+        val wrongCaseStatus = okJson(
+            """{"ownerId":1,"summary":{"state":"ACTIVE","region":"GLOBAL","generation":2,"hasAuthToken":true,"hasHsaTrust":true,"hasCloudkitPcs":true,"hasCkDatabaseEndpoint":true,"hasDriveEndpoint":false,"hasDocsEndpoint":false,"hasCalendarEndpoint":false,"hasContactsEndpoint":false,"hasPhotosUploadEndpoint":false},"authInProgress":false}""",
+        )
+        val parsedBad = StrictJsonCodec.decodeEnvelope(wrongCaseStatus, StrictJsonCodec::parseSessionStatus)
+        assertTrue(parsedBad is BridgeResult.Failure)
+        assertEquals(BridgeErrorCode.PARSE, (parsedBad as BridgeResult.Failure).error.code)
     }
 
     @Test

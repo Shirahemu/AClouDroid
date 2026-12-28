@@ -43,6 +43,14 @@ android {
 
     testOptions {
         unitTests.isReturnDefaultValues = false
+        unitTests.all { test ->
+            val hostLibDir = providers.gradleProperty("acloudroid.jni.hostLibDir").orNull
+            if (!hostLibDir.isNullOrBlank()) {
+                test.jvmArgs("-Xcheck:jni")
+                test.systemProperty("java.library.path", hostLibDir)
+                test.systemProperty("acloudroid.jni.requireHostTest", "true")
+            }
+        }
     }
 }
 

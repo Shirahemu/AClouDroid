@@ -1,23 +1,39 @@
 package app.acloudroid.suite.jnibridge
 
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.CompletableFuture
-import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.Semaphore
 import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Cooperative cancellation token bound to an in-flight bridge operation.
+ * Explicit bridge lifecycle state preventing reentrant close corruption and supporting
+ * retryable teardown if native close fails.
+ */
+enum class BridgeLifecycleState {
+    OPEN,
+    CLOSING,
+    CLOSING_RETRYABLE,
+    CLOSED,
+}
+
+/**
+ * Single-use cooperative cancellation token bound to one in-flight bridge operation.
  *
- * Calling [cancel] signals Rust's `nativeCancelOperation(ownerId, opId)` idempotently.
- * Cancellation before the commit-point aborts the operation (`CANCELLED`), whereas
- * cancellation after an irreversible commit surfaces [BridgeResult.CommittedAfterCancel].
+ * Calling [cancel] signals Rust's `nativeCancelOperation(ownerId, opId)` idempotently
+ * (including before native registration via Rust's pending-cancellation handshake).
+ * Reusing the same token across multiple operations fails closed with [BridgeErrorCode.CONFLICT].
  */
 class BridgeCancellationToken {
     private val cancelled = AtomicBoolean(false)
+    private val claimed = AtomicBoolean(false)
+
     @Volatile
     private var onCancelHook: (() -> Unit)? = null
 
@@ -28,6 +44,8 @@ class BridgeCancellationToken {
             onCancelHook?.invoke()
         }
     }
+
+    internal fun tryClaim(): Boolean = claimed.compareAndSet(false, true)
 
     internal fun bind(hook: () -> Unit) {
         onCancelHook = hook
@@ -44,14 +62,13 @@ class BridgeCancellationToken {
 /**
  * Configuration for creating a [JniBridgeClient].
  *
- * [stagedMediaRoot] is configured ONLY by the trusted platform/host layer (never supplied
- * per-download by UI) and verified on the Rust side with no-follow symlink checks.
+ * Raw filesystem paths are intentionally absent from this configuration; media staging
+ * requires the Review #9 owner/epoch/generation staging lease.
  */
 data class JniBridgeConfig(
     val region: BridgeRegion,
     val maxConcurrentOps: Int = BridgeConstants.DEFAULT_MAX_CONCURRENT_OPS,
     val maxMediaHandles: Int = BridgeConstants.DEFAULT_MAX_MEDIA_HANDLES,
-    val stagedMediaRoot: String? = null,
     val workerThreadCount: Int = 4,
 )
 
@@ -72,51 +89,111 @@ internal object DefaultMainThreadDetector {
  * Typed, lifecycle-bound Kotlin wrapper over the Rust `icloud-jni` `cdylib`.
  *
  * Guarantees:
- * - Performs explicit ABI & DTO schema handshake before creating a bridge handle.
- * - Rejects synchronous calls from the Android UI/main thread ([BridgeErrorCode.MAIN_THREAD_BLOCKED])
- *   and reentrant calls from inside `SessionStore` callbacks ([BridgeErrorCode.REENTRANCY_DENIED]).
- * - Provides async dispatch onto a dedicated bounded daemon worker pool so UI threads never block.
- * - Passes secrets (`appleId`, `password`, 2FA `code`) strictly as separate bounded `ByteArray`s
- *   and performs best-effort zeroization in `finally` blocks.
- * - Enforces owner/generation/attempt handle binding and idempotent [close].
- * - Preserves exact pre-commit vs post-commit cancellation semantics ([BridgeResult.CommittedAfterCancel]).
+ * - Explicit ABI & DTO schema handshake before creating a bridge handle.
+ * - Rejects calls from the Android UI/main thread ([BridgeErrorCode.MAIN_THREAD_BLOCKED])
+ *   and reentrant calls from inside `SessionStore` callbacks ([BridgeErrorCode.REENTRANCY_DENIED])
+ *   BEFORE mutating lifecycle state (including [closeBridge]).
+ * - Strictly bounded async admission & `ArrayBlockingQueue` checked BEFORE copying secrets,
+ *   with guaranteed exactly-once secret buffer wiping across reject, `shutdownNow`, pre-start
+ *   cancel, invalid input, exception, and success.
+ * - Single-use [BridgeCancellationToken] with pending-cancellation handshake and exact
+ *   pre-commit vs post-commit semantics ([BridgeResult.CommittedAfterCancel]).
  */
 class JniBridgeClient private constructor(
     val ownerHandle: BridgeOwnerHandle,
     val region: BridgeRegion,
     val handshake: AbiHandshakeResult,
     private val transport: NativeBridgeTransport,
-    private val workerPool: ExecutorService,
+    private val workerPool: ThreadPoolExecutor,
+    private val workerThreadGroupName: String,
+    private val asyncAdmission: Semaphore,
     private val isMainThread: () -> Boolean,
 ) : AutoCloseable {
-    private val closed = AtomicBoolean(false)
+    private val lifecycle = AtomicReference(BridgeLifecycleState.OPEN)
     private val nextOpId = AtomicLong(1L)
 
-    fun isClosed(): Boolean = closed.get()
+    fun lifecycleState(): BridgeLifecycleState = lifecycle.get()
+
+    fun isClosed(): Boolean = lifecycle.get() == BridgeLifecycleState.CLOSED
 
     /**
-     * Idempotent teardown: closes the Rust bridge handle (cancelling in-flight operations,
-     * clearing handle tables, shutting down Tokio & `StoreWorker`, and releasing JNI global refs)
-     * and shuts down the Kotlin blocking worker pool.
+     * Lifecycle-safe, retryable, idempotent teardown.
+     *
+     * - Reentrant call from inside a `SessionStore` callback is rejected BEFORE mutating state.
+     * - Main/UI thread call is rejected BEFORE mutating state.
+     * - If native `closeBridge` fails, state transitions to [BridgeLifecycleState.CLOSING_RETRYABLE]
+     *   so new operations are blocked while teardown can be retried cleanly.
+     * - Never self-joins if invoked from a worker pool thread.
      */
-    override fun close() {
-        if (!closed.compareAndSet(false, true)) {
-            return
+    fun closeBridge(): BridgeResult<Unit> {
+        if (CallbackReentrancyState.isInCallback()) {
+            return BridgeResult.Failure(
+                BridgeError.local(
+                    BridgeErrorCode.REENTRANCY_DENIED,
+                    "Reentrant closeBridge from inside a SessionStore callback is forbidden.",
+                ),
+            )
         }
-        try {
-            if (!CallbackReentrancyState.isInCallback()) {
-                transport.closeBridge(ownerHandle.ownerId)
-            }
-        } catch (_: Throwable) {
-            // Best-effort fail-closed teardown without leaking exceptions.
-        } finally {
-            workerPool.shutdown()
-            try {
-                if (!workerPool.awaitTermination(2, TimeUnit.SECONDS)) {
-                    workerPool.shutdownNow()
+        if (isMainThread()) {
+            return BridgeResult.Failure(
+                BridgeError.local(
+                    BridgeErrorCode.MAIN_THREAD_BLOCKED,
+                    "Blocking closeBridge is forbidden on the Android UI/main thread.",
+                ),
+            )
+        }
+
+        while (true) {
+            when (val current = lifecycle.get()) {
+                BridgeLifecycleState.CLOSED -> return BridgeResult.Success(Unit)
+                BridgeLifecycleState.CLOSING -> return BridgeResult.Failure(
+                    BridgeError.local(BridgeErrorCode.CONFLICT, "Bridge close is already in progress."),
+                )
+                BridgeLifecycleState.OPEN, BridgeLifecycleState.CLOSING_RETRYABLE -> {
+                    if (lifecycle.compareAndSet(current, BridgeLifecycleState.CLOSING)) {
+                        break
+                    }
                 }
+            }
+        }
+
+        val nativeResult = try {
+            val raw = transport.closeBridge(ownerHandle.ownerId)
+            StrictJsonCodec.decodeEnvelope(raw) { Unit }
+        } catch (_: Throwable) {
+            BridgeResult.Failure(
+                BridgeError.local(BridgeErrorCode.INTERNAL_PANIC, "Native closeBridge call failed."),
+            )
+        }
+
+        if (nativeResult is BridgeResult.Failure) {
+            lifecycle.set(BridgeLifecycleState.CLOSING_RETRYABLE)
+            return nativeResult
+        }
+
+        lifecycle.set(BridgeLifecycleState.CLOSED)
+        shutdownWorkerPoolAndWipeQueuedSecrets()
+        return BridgeResult.Success(Unit)
+    }
+
+    override fun close() {
+        closeBridge()
+    }
+
+    private fun shutdownWorkerPoolAndWipeQueuedSecrets() {
+        val drained = workerPool.shutdownNow()
+        for (runnable in drained) {
+            if (runnable is ManagedSecretTask<*>) {
+                runnable.abortBeforeRun(
+                    BridgeError.local(BridgeErrorCode.HANDLE_CLOSED, "Bridge was closed before task started."),
+                )
+            }
+        }
+        val onOwnWorker = Thread.currentThread().name.startsWith(workerThreadGroupName)
+        if (!onOwnWorker) {
+            try {
+                workerPool.awaitTermination(2, TimeUnit.SECONDS)
             } catch (_: InterruptedException) {
-                workerPool.shutdownNow()
                 Thread.currentThread().interrupt()
             }
         }
@@ -142,32 +219,54 @@ class JniBridgeClient private constructor(
         password: ZeroizableBytes,
         cancelToken: BridgeCancellationToken = BridgeCancellationToken(),
     ): CompletableFuture<BridgeResult<SignInOutcome>> {
-        val idCopy = try {
-            appleId.useCopy { it.copyOf() }
-        } catch (_: Throwable) {
-            return CompletableFuture.completedFuture(
-                BridgeResult.Failure(
-                    BridgeError.local(BridgeErrorCode.INVALID_REQUEST, "Apple ID buffer is closed."),
-                ),
-            )
+        if (lifecycle.get() != BridgeLifecycleState.OPEN) {
+            return failedFuture(BridgeErrorCode.HANDLE_CLOSED, "Bridge handle is closing or closed.")
         }
-        val pwCopy = try {
-            password.useCopy { it.copyOf() }
+        if (cancelToken.isCancelled()) {
+            return failedFuture(BridgeErrorCode.CANCELLED, "The operation was cancelled.")
+        }
+        val idSize = try {
+            appleId.size()
+        } catch (_: Throwable) {
+            return failedFuture(BridgeErrorCode.INVALID_REQUEST, "Apple ID buffer is closed.")
+        }
+        val pwSize = try {
+            password.size()
+        } catch (_: Throwable) {
+            return failedFuture(BridgeErrorCode.INVALID_REQUEST, "Password buffer is closed.")
+        }
+        if (idSize == 0 || pwSize == 0) {
+            return failedFuture(BridgeErrorCode.INVALID_REQUEST, "Credentials must not be empty.")
+        }
+        if (idSize > BridgeConstants.MAX_APPLE_ID_BYTES || pwSize > BridgeConstants.MAX_PASSWORD_BYTES) {
+            return failedFuture(BridgeErrorCode.PAYLOAD_TOO_LARGE, "Credential secret exceeded bridge byte limit.")
+        }
+        // Bounded admission check BEFORE copying any secret bytes!
+        if (!asyncAdmission.tryAcquire()) {
+            return failedFuture(BridgeErrorCode.QUEUE_FULL, "Bridge async queue is at capacity.")
+        }
+
+        val idCopy: ByteArray
+        val pwCopy: ByteArray
+        try {
+            idCopy = appleId.useCopy { it.copyOf() }
+        } catch (_: Throwable) {
+            asyncAdmission.release()
+            return failedFuture(BridgeErrorCode.INVALID_REQUEST, "Apple ID buffer is closed.")
+        }
+        try {
+            pwCopy = password.useCopy { it.copyOf() }
         } catch (_: Throwable) {
             idCopy.fill(0)
-            return CompletableFuture.completedFuture(
-                BridgeResult.Failure(
-                    BridgeError.local(BridgeErrorCode.INVALID_REQUEST, "Password buffer is closed."),
-                ),
-            )
+            asyncAdmission.release()
+            return failedFuture(BridgeErrorCode.INVALID_REQUEST, "Password buffer is closed.")
         }
-        return submitOnWorker {
-            try {
-                beginSignInBlocking(idCopy, pwCopy, cancelToken)
-            } finally {
-                idCopy.fill(0)
-                pwCopy.fill(0)
-            }
+
+        return enqueueSecretTask(
+            secretBuffers = arrayOf(idCopy, pwCopy),
+            cancelToken = cancelToken,
+        ) {
+            beginSignInBlocking(idCopy, pwCopy, cancelToken)
         }
     }
 
@@ -213,8 +312,19 @@ class JniBridgeClient private constructor(
         attempt: AuthAttemptHandle,
         phoneId: Int,
         cancelToken: BridgeCancellationToken = BridgeCancellationToken(),
-    ): CompletableFuture<BridgeResult<SecondFactorChallenge>> = submitOnWorker {
-        requestSmsCodeBlocking(attempt, phoneId, cancelToken)
+    ): CompletableFuture<BridgeResult<SecondFactorChallenge>> {
+        if (lifecycle.get() != BridgeLifecycleState.OPEN) {
+            return failedFuture(BridgeErrorCode.HANDLE_CLOSED, "Bridge handle is closing or closed.")
+        }
+        if (cancelToken.isCancelled()) {
+            return failedFuture(BridgeErrorCode.CANCELLED, "The operation was cancelled.")
+        }
+        if (!asyncAdmission.tryAcquire()) {
+            return failedFuture(BridgeErrorCode.QUEUE_FULL, "Bridge async queue is at capacity.")
+        }
+        return enqueueSecretTask(emptyArray(), cancelToken) {
+            requestSmsCodeBlocking(attempt, phoneId, cancelToken)
+        }
     }
 
     fun requestSmsCodeBlocking(
@@ -255,21 +365,34 @@ class JniBridgeClient private constructor(
         method: VerificationMethod,
         cancelToken: BridgeCancellationToken = BridgeCancellationToken(),
     ): CompletableFuture<BridgeResult<SignInOutcome>> {
+        if (lifecycle.get() != BridgeLifecycleState.OPEN) {
+            return failedFuture(BridgeErrorCode.HANDLE_CLOSED, "Bridge handle is closing or closed.")
+        }
+        if (cancelToken.isCancelled()) {
+            return failedFuture(BridgeErrorCode.CANCELLED, "The operation was cancelled.")
+        }
+        val codeSize = try {
+            code.size()
+        } catch (_: Throwable) {
+            return failedFuture(BridgeErrorCode.INVALID_REQUEST, "Verification code buffer is closed.")
+        }
+        if (codeSize == 0) {
+            return failedFuture(BridgeErrorCode.INVALID_REQUEST, "Verification code must not be empty.")
+        }
+        if (codeSize > BridgeConstants.MAX_VERIFICATION_CODE_BYTES) {
+            return failedFuture(BridgeErrorCode.PAYLOAD_TOO_LARGE, "Verification code exceeded bridge byte limit.")
+        }
+        if (!asyncAdmission.tryAcquire()) {
+            return failedFuture(BridgeErrorCode.QUEUE_FULL, "Bridge async queue is at capacity.")
+        }
         val codeCopy = try {
             code.useCopy { it.copyOf() }
         } catch (_: Throwable) {
-            return CompletableFuture.completedFuture(
-                BridgeResult.Failure(
-                    BridgeError.local(BridgeErrorCode.INVALID_REQUEST, "Verification code buffer is closed."),
-                ),
-            )
+            asyncAdmission.release()
+            return failedFuture(BridgeErrorCode.INVALID_REQUEST, "Verification code buffer is closed.")
         }
-        return submitOnWorker {
-            try {
-                verifySecondFactorBlocking(attempt, codeCopy, method, cancelToken)
-            } finally {
-                codeCopy.fill(0)
-            }
+        return enqueueSecretTask(arrayOf(codeCopy), cancelToken) {
+            verifySecondFactorBlocking(attempt, codeCopy, method, cancelToken)
         }
     }
 
@@ -303,13 +426,8 @@ class JniBridgeClient private constructor(
                 )
             }
             val methodFields = when (method) {
-                VerificationMethod.TrustedDevice -> mapOf(
-                    "method" to "TRUSTED_DEVICE",
-                )
-                is VerificationMethod.Sms -> mapOf(
-                    "method" to "SMS",
-                    "phoneId" to method.phoneId,
-                )
+                VerificationMethod.TrustedDevice -> mapOf("method" to "TRUSTED_DEVICE")
+                is VerificationMethod.Sms -> mapOf("method" to "SMS", "phoneId" to method.phoneId)
             }
             val payload = LinkedHashMap<String, Any?>()
             payload["schemaVersion"] = BridgeConstants.DTO_SCHEMA_VERSION
@@ -582,24 +700,41 @@ class JniBridgeClient private constructor(
         }
     }
 
-    private fun <T> submitOnWorker(task: () -> BridgeResult<T>): CompletableFuture<BridgeResult<T>> {
-        if (closed.get()) {
-            return CompletableFuture.completedFuture(
-                BridgeResult.Failure(
-                    BridgeError.local(BridgeErrorCode.HANDLE_CLOSED, "Bridge handle has already been closed."),
-                ),
-            )
-        }
+    private fun <T> enqueueSecretTask(
+        secretBuffers: Array<ByteArray>,
+        cancelToken: BridgeCancellationToken,
+        taskBody: () -> BridgeResult<T>,
+    ): CompletableFuture<BridgeResult<T>> {
+        val managed = ManagedSecretTask(
+            secretBuffers = secretBuffers,
+            admission = asyncAdmission,
+            cancelToken = cancelToken,
+            taskBody = taskBody,
+        )
         return try {
-            CompletableFuture.supplyAsync({ task() }, workerPool)
+            workerPool.execute(managed)
+            managed.future
+        } catch (_: RejectedExecutionException) {
+            val code = if (lifecycle.get() == BridgeLifecycleState.OPEN) {
+                BridgeErrorCode.QUEUE_FULL
+            } else {
+                BridgeErrorCode.HANDLE_CLOSED
+            }
+            managed.abortBeforeRun(BridgeError.local(code, "Bridge async queue rejected task."))
+            managed.future
         } catch (_: Throwable) {
-            CompletableFuture.completedFuture(
-                BridgeResult.Failure(
-                    BridgeError.local(BridgeErrorCode.HANDLE_CLOSED, "Bridge worker pool is shut down."),
-                ),
+            managed.abortBeforeRun(
+                BridgeError.local(BridgeErrorCode.INTERNAL_PANIC, "Failed to enqueue bridge task."),
             )
+            managed.future
         }
     }
+
+    private fun <T> failedFuture(
+        code: BridgeErrorCode,
+        message: String,
+    ): CompletableFuture<BridgeResult<T>> =
+        CompletableFuture.completedFuture(BridgeResult.Failure(BridgeError.local(code, message)))
 
     private fun <T> executeGuardlessSync(block: () -> BridgeResult<T>): BridgeResult<T> {
         checkPreconditions()?.let { return BridgeResult.Failure(it) }
@@ -617,6 +752,14 @@ class JniBridgeClient private constructor(
         block: (opId: Long) -> BridgeResult<T>,
     ): BridgeResult<T> {
         checkPreconditions()?.let { return BridgeResult.Failure(it) }
+        if (!cancelToken.tryClaim()) {
+            return BridgeResult.Failure(
+                BridgeError.local(
+                    BridgeErrorCode.CONFLICT,
+                    "Cancellation token cannot be reused across multiple operations.",
+                ),
+            )
+        }
         if (cancelToken.isCancelled()) {
             return BridgeResult.Failure(
                 BridgeError.local(BridgeErrorCode.CANCELLED, "The operation was cancelled."),
@@ -624,7 +767,7 @@ class JniBridgeClient private constructor(
         }
         val opId = nextOpId.getAndIncrement()
         cancelToken.bind {
-            if (!closed.get() && !CallbackReentrancyState.isInCallback()) {
+            if (lifecycle.get() == BridgeLifecycleState.OPEN && !CallbackReentrancyState.isInCallback()) {
                 try {
                     transport.cancelOperation(ownerHandle.ownerId, opId)
                 } catch (_: Throwable) {
@@ -656,13 +799,77 @@ class JniBridgeClient private constructor(
                 "Blocking JNI calls are forbidden on the Android UI/main thread.",
             )
         }
-        if (closed.get()) {
+        if (lifecycle.get() != BridgeLifecycleState.OPEN) {
             return BridgeError.local(
                 BridgeErrorCode.HANDLE_CLOSED,
-                "Bridge handle has already been closed.",
+                "Bridge handle is closing or closed.",
             )
         }
         return null
+    }
+
+    private class ManagedSecretTask<T>(
+        private val secretBuffers: Array<ByteArray>,
+        private val admission: Semaphore,
+        private val cancelToken: BridgeCancellationToken,
+        private val taskBody: () -> BridgeResult<T>,
+    ) : Runnable {
+        val future = CompletableFuture<BridgeResult<T>>()
+        private val started = AtomicBoolean(false)
+        private val wiped = AtomicBoolean(false)
+        private val permitReleased = AtomicBoolean(false)
+
+        fun abortBeforeRun(error: BridgeError) {
+            if (started.compareAndSet(false, true)) {
+                wipeOnce()
+                releasePermitOnce()
+                future.complete(BridgeResult.Failure(error))
+            }
+        }
+
+        override fun run() {
+            if (!started.compareAndSet(false, true)) {
+                return
+            }
+            try {
+                if (cancelToken.isCancelled()) {
+                    future.complete(
+                        BridgeResult.Failure(
+                            BridgeError.local(BridgeErrorCode.CANCELLED, "The operation was cancelled."),
+                        ),
+                    )
+                    return
+                }
+                val result = try {
+                    taskBody()
+                } catch (_: Throwable) {
+                    BridgeResult.Failure(
+                        BridgeError.local(
+                            BridgeErrorCode.INTERNAL_PANIC,
+                            "Unexpected error in bridge worker task.",
+                        ),
+                    )
+                }
+                future.complete(result)
+            } finally {
+                wipeOnce()
+                releasePermitOnce()
+            }
+        }
+
+        private fun wipeOnce() {
+            if (wiped.compareAndSet(false, true)) {
+                for (buf in secretBuffers) {
+                    buf.fill(0)
+                }
+            }
+        }
+
+        private fun releasePermitOnce() {
+            if (permitReleased.compareAndSet(false, true)) {
+                admission.release()
+            }
+        }
     }
 
     companion object {
@@ -703,6 +910,10 @@ class JniBridgeClient private constructor(
                     ),
                 )
             }
+            val boundedMaxOps = config.maxConcurrentOps.coerceIn(
+                1,
+                BridgeConstants.MAX_CONFIGURABLE_CONCURRENT_OPS,
+            )
             val handshakeReq = StrictJsonCodec.encodeObject(
                 mapOf(
                     "schemaVersion" to BridgeConstants.DTO_SCHEMA_VERSION,
@@ -737,9 +948,8 @@ class JniBridgeClient private constructor(
                 mapOf(
                     "schemaVersion" to BridgeConstants.DTO_SCHEMA_VERSION,
                     "region" to config.region.wireName,
-                    "maxConcurrentOps" to config.maxConcurrentOps,
+                    "maxConcurrentOps" to boundedMaxOps,
                     "maxMediaHandles" to config.maxMediaHandles,
-                    "stagedMediaRoot" to config.stagedMediaRoot,
                 ),
             ) ?: return BridgeResult.Failure(
                 BridgeError.local(BridgeErrorCode.PAYLOAD_TOO_LARGE, "Create request exceeded 1 MiB."),
@@ -767,11 +977,17 @@ class JniBridgeClient private constructor(
                 )
             }
 
+            val threads = config.workerThreadCount.coerceIn(1, 8)
             val threadCounter = AtomicInteger(1)
-            val workerPool = Executors.newFixedThreadPool(
-                config.workerThreadCount.coerceIn(1, 8),
+            val prefix = "acloudroid-jni-w-$ownerId-"
+            val workerPool = ThreadPoolExecutor(
+                threads,
+                threads,
+                0L,
+                TimeUnit.MILLISECONDS,
+                ArrayBlockingQueue(boundedMaxOps),
                 ThreadFactory { r ->
-                    Thread(r, "acloudroid-jni-worker-${threadCounter.getAndIncrement()}").apply {
+                    Thread(r, "$prefix${threadCounter.getAndIncrement()}").apply {
                         isDaemon = true
                     }
                 },
@@ -783,6 +999,8 @@ class JniBridgeClient private constructor(
                     handshake = handshakeResult,
                     transport = transport,
                     workerPool = workerPool,
+                    workerThreadGroupName = prefix,
+                    asyncAdmission = Semaphore(boundedMaxOps),
                     isMainThread = isMainThread,
                 ),
             )

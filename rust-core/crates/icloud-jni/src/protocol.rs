@@ -227,10 +227,6 @@ pub struct CreateBridgeRequestDto {
     pub max_concurrent_ops: Option<usize>,
     #[serde(default)]
     pub max_media_handles: Option<usize>,
-    /// Trusted platform-owned root directory for generation-scoped `StagedFile` media downloads.
-    /// Configured once by the trusted host layer at bridge creation; UI never supplies paths.
-    #[serde(default)]
-    pub staged_media_root: Option<String>,
 }
 
 impl VersionedDto for CreateBridgeRequestDto {
@@ -288,6 +284,7 @@ pub struct SessionSummaryDto {
     pub generation: u64,
     pub has_auth_token: bool,
     pub has_hsa_trust: bool,
+    #[serde(rename = "hasCloudKitPcs")]
     pub has_cloudkit_pcs: bool,
     pub has_ck_database_endpoint: bool,
     pub has_drive_endpoint: bool,

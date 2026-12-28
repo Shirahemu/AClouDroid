@@ -118,6 +118,7 @@ interface BridgeSessionStore {
  */
 class SessionStoreCallbackAdapter(
     private val store: BridgeSessionStore,
+    private val allowRestoreRecordFrame: Boolean = false,
 ) : SessionStoreNativeCallback {
     override fun saveAtomic(
         regionCode: Int,
@@ -125,39 +126,43 @@ class SessionStoreCallbackAdapter(
         dsidUtf8: ByteArray,
         cookieHeaderUtf8: ByteArray,
         clientIdUtf8: ByteArray,
-    ): Int = CallbackReentrancyState.runInsideCallback {
-        try {
-            val region = BridgeRegion.fromWireCode(regionCode)
-                ?: return@runInsideCallback BridgeStoreError.WRITE_FAILED.nativeStatusCode
-            if (generation < 0L ||
-                !isValidSessionIdentifierBytes(dsidUtf8, BridgeConstants.MAX_DSID_BYTES) ||
-                cookieHeaderUtf8.isEmpty() || cookieHeaderUtf8.size > BridgeConstants.MAX_SECRET_BYTES ||
-                !isValidSessionClientIdBytes(clientIdUtf8)
-            ) {
-                return@runInsideCallback BridgeStoreError.WRITE_FAILED.nativeStatusCode
-            }
-            val clientId = decodeStrictUtf8(clientIdUtf8)
-                ?: return@runInsideCallback BridgeStoreError.WRITE_FAILED.nativeStatusCode
-            val record = BridgeStoredSessionRecord(
-                region = region,
-                dsid = ZeroizableBytes.copyOf(dsidUtf8),
-                generation = generation,
-                cookieHeader = ZeroizableBytes.copyOf(cookieHeaderUtf8),
-                clientId = clientId,
-            )
-            record.use { rec ->
-                when (val res = store.saveAtomic(rec)) {
-                    is BridgeStoreResult.Success -> STATUS_OK
-                    is BridgeStoreResult.Failure -> res.error.nativeStatusCode
+    ): Int = try {
+        CallbackReentrancyState.runInsideCallback {
+            try {
+                val region = BridgeRegion.fromWireCode(regionCode)
+                    ?: return@runInsideCallback BridgeStoreError.WRITE_FAILED.nativeStatusCode
+                if (generation < 0L ||
+                    !isValidSessionIdentifierBytes(dsidUtf8, BridgeConstants.MAX_DSID_BYTES) ||
+                    cookieHeaderUtf8.isEmpty() ||
+                    cookieHeaderUtf8.size > BridgeConstants.MAX_SECRET_BYTES ||
+                    !isValidSessionClientIdBytes(clientIdUtf8)
+                ) {
+                    return@runInsideCallback BridgeStoreError.WRITE_FAILED.nativeStatusCode
                 }
+                val clientId = decodeStrictUtf8(clientIdUtf8)
+                    ?: return@runInsideCallback BridgeStoreError.WRITE_FAILED.nativeStatusCode
+                val record = BridgeStoredSessionRecord(
+                    region = region,
+                    dsid = ZeroizableBytes.copyOf(dsidUtf8),
+                    generation = generation,
+                    cookieHeader = ZeroizableBytes.copyOf(cookieHeaderUtf8),
+                    clientId = clientId,
+                )
+                record.use { rec ->
+                    when (val res = store.saveAtomic(rec)) {
+                        is BridgeStoreResult.Success -> STATUS_OK
+                        is BridgeStoreResult.Failure -> res.error.nativeStatusCode
+                    }
+                }
+            } catch (_: Throwable) {
+                // Unhandled throwable during saveAtomic leaves durability uncertain -> fail closed.
+                BridgeStoreError.COMMIT_UNCERTAIN.nativeStatusCode
             }
-        } catch (_: Throwable) {
-            // Unhandled throwable during saveAtomic leaves durability uncertain -> fail closed.
-            BridgeStoreError.COMMIT_UNCERTAIN.nativeStatusCode
-        } finally {
-            dsidUtf8.fill(0)
-            cookieHeaderUtf8.fill(0)
         }
+    } finally {
+        dsidUtf8.fill(0)
+        cookieHeaderUtf8.fill(0)
+        clientIdUtf8.fill(0)
     }
 
     override fun load(): ByteArray = CallbackReentrancyState.runInsideCallback {
@@ -166,7 +171,15 @@ class SessionStoreCallbackAdapter(
                 is BridgeStoreResult.Failure -> byteArrayOf(LOAD_TAG_ERROR)
                 is BridgeStoreResult.Success -> {
                     val rec = res.value ?: return@runInsideCallback byteArrayOf(LOAD_TAG_EMPTY)
-                    rec.use { encodeRecordFrame(it) }
+                    rec.use {
+                        // First-APK no-restore policy: a persisted record fails closed with READ_FAILED
+                        // unless the non-production future-restore codec is explicitly enabled.
+                        if (!allowRestoreRecordFrame) {
+                            byteArrayOf(LOAD_TAG_ERROR)
+                        } else {
+                            encodeRecordFrame(it)
+                        }
+                    }
                 }
             }
         } catch (_: Throwable) {

@@ -13,10 +13,9 @@ use std::time::Duration;
 
 use icloud_auth::AuthHttpClient;
 use icloud_photos_facade::{
-    AccountPhotosFacade, AlbumAssetsRequest, AuthAttemptId, BoundedMediaDestination,
-    CancellationToken, ChangesRequest, CountsRequest, DEFAULT_MAX_MEDIA_HANDLES, FacadeAlbum,
-    FacadeAlbumAssetsPage, FacadeError, FacadeLimits, FacadeMediaDownloadRequest,
-    FacadeMediaDownloadResult, FacadePhotoChangesPage, FacadePhotoPage, FacadeRefreshUrlsResult,
+    AccountPhotosFacade, AlbumAssetsRequest, AuthAttemptId, CancellationToken, ChangesRequest,
+    CountsRequest, DEFAULT_MAX_MEDIA_HANDLES, FacadeAlbum, FacadeAlbumAssetsPage, FacadeError,
+    FacadeLimits, FacadePhotoChangesPage, FacadePhotoPage, FacadeRefreshUrlsResult,
     FacadeSecondFactorChallenge, FacadeSessionStatus, LibraryCounts, LibraryPageRequest,
     MAX_CONFIGURABLE_MEDIA_HANDLES, MediaHttpClient, PaginationLimits, RecentlyDeletedIds,
     RecentlyDeletedPageRequest, RefreshUrlsRequest, Region, SecretPassword, SessionStateKind,
@@ -29,23 +28,20 @@ use tokio::sync::Semaphore;
 use zeroize::Zeroizing;
 
 use crate::error::{BridgeErrorCode, BridgeErrorDto, RecoveryReasonDto};
-use crate::handles::{
-    AuthAttemptTable, MediaHandleTable, OperationTable, TrustedStagedMediaRoot,
-    ensure_not_reentrant,
-};
+use crate::handles::{AuthAttemptTable, MediaHandleTable, OperationTable, ensure_not_reentrant};
 use crate::protocol::{
     AbiHandshakeRequestDto, AbiHandshakeResponseDto, AlbumAssetsRequestDto, AlbumsListDto,
     BeginSignInRequestDto, ChangesRequestDto, CountsRequestDto, CreateBridgeRequestDto,
     CreateBridgeResponseDto, DEFAULT_MAX_CONCURRENT_OPS, DTO_SCHEMA_VERSION,
-    DownloadMediaRequestDto, DownloadMediaResponseDto, FetchAlbumsRequestDto, JNI_ABI_MAJOR,
-    JNI_ABI_MINOR, LibraryCountsDto, LibraryPageRequestDto, MAX_ACTIVE_BRIDGES, MAX_APPLE_ID_BYTES,
-    MAX_CONFIGURABLE_CONCURRENT_OPS, MAX_DTO_JSON_BYTES, MAX_PASSWORD_BYTES, MAX_SECRET_BYTES,
-    MAX_VERIFICATION_CODE_BYTES, RecentlyDeletedIdsDto, RecentlyDeletedIdsRequestDto,
-    RecentlyDeletedPageRequestDto, RefreshUrlsRequestDto, RequestSmsCodeRequestDto,
-    SecondFactorChallengeDto, SessionStatusDto, SignInOutcomeDto, SmartAlbumPageRequestDto,
-    UnitResponseDto, VerifySecondFactorRequestDto, ZoneStatusDto, decode_request_json,
-    encode_error_envelope, encode_success_envelope, project_album_assets_page_dto,
-    project_changes_page_dto, project_photo_page_dto, project_refresh_urls_dto,
+    DownloadMediaRequestDto, FetchAlbumsRequestDto, JNI_ABI_MAJOR, JNI_ABI_MINOR, LibraryCountsDto,
+    LibraryPageRequestDto, MAX_ACTIVE_BRIDGES, MAX_APPLE_ID_BYTES, MAX_CONFIGURABLE_CONCURRENT_OPS,
+    MAX_DTO_JSON_BYTES, MAX_PASSWORD_BYTES, MAX_SECRET_BYTES, MAX_VERIFICATION_CODE_BYTES,
+    RecentlyDeletedIdsDto, RecentlyDeletedIdsRequestDto, RecentlyDeletedPageRequestDto,
+    RefreshUrlsRequestDto, RequestSmsCodeRequestDto, SecondFactorChallengeDto, SessionStatusDto,
+    SignInOutcomeDto, SmartAlbumPageRequestDto, UnitResponseDto, VerifySecondFactorRequestDto,
+    ZoneStatusDto, decode_request_json, encode_error_envelope, encode_success_envelope,
+    project_album_assets_page_dto, project_changes_page_dto, project_photo_page_dto,
+    project_refresh_urls_dto,
 };
 use crate::store_worker::{StoreBackend, StoreWorkerHandle, StoreWorkerProxy};
 
@@ -146,13 +142,6 @@ trait FacadeOps: Send + Sync {
         req: CountsRequest,
         cancel: CancellationToken,
     ) -> BoxFuture<'a, Result<LibraryCounts, FacadeError>>;
-
-    fn download_media<'a>(
-        &'a self,
-        req: FacadeMediaDownloadRequest,
-        dest: BoundedMediaDestination,
-        cancel: CancellationToken,
-    ) -> BoxFuture<'a, Result<FacadeMediaDownloadResult, FacadeError>>;
 }
 
 impl<A, C, M, St> FacadeOps for AccountPhotosFacade<A, C, M, St>
@@ -307,15 +296,6 @@ where
     ) -> BoxFuture<'a, Result<LibraryCounts, FacadeError>> {
         Box::pin(AccountPhotosFacade::fetch_counts(self, req, cancel))
     }
-
-    fn download_media<'a>(
-        &'a self,
-        req: FacadeMediaDownloadRequest,
-        dest: BoundedMediaDestination,
-        cancel: CancellationToken,
-    ) -> BoxFuture<'a, Result<FacadeMediaDownloadResult, FacadeError>> {
-        Box::pin(AccountPhotosFacade::download_media(self, req, dest, cancel))
-    }
 }
 
 /// Owned per-bridge runtime, facade, handle tables, and blocking store worker.
@@ -328,7 +308,6 @@ pub struct BridgeInstance {
     ops: Mutex<OperationTable>,
     auth_attempts: Mutex<AuthAttemptTable>,
     media_handles: Mutex<MediaHandleTable>,
-    staged_media_root: Option<TrustedStagedMediaRoot>,
     store_worker: StoreWorkerHandle,
 }
 
@@ -351,7 +330,6 @@ impl BridgeInstance {
         facade: Arc<dyn FacadeOps>,
         max_concurrent_ops: usize,
         max_media_handles: usize,
-        staged_media_root: Option<TrustedStagedMediaRoot>,
         store_worker: StoreWorkerHandle,
     ) -> Result<Self, BridgeErrorDto> {
         let runtime = RuntimeBuilder::new_multi_thread()
@@ -371,7 +349,6 @@ impl BridgeInstance {
             ops: Mutex::new(OperationTable::new()),
             auth_attempts: Mutex::new(AuthAttemptTable::new(owner_id)),
             media_handles: Mutex::new(MediaHandleTable::new(owner_id, max_media_handles)),
-            staged_media_root,
             store_worker,
         })
     }
@@ -459,7 +436,7 @@ impl BridgeInstance {
     fn cancel_op(&self, op_id: u64) -> bool {
         self.ops
             .lock()
-            .map(|ops| ops.cancel(op_id))
+            .map(|mut ops| ops.cancel(op_id))
             .unwrap_or(false)
     }
 
@@ -548,7 +525,7 @@ impl BridgeRegistry {
             Ok(r) => r,
             Err(err) => return encode_error_envelope(err),
         };
-        let (max_concurrent_ops, limits, staged_media_root) = match parse_create_config(&req) {
+        let (max_concurrent_ops, limits) = match parse_create_config(&req) {
             Ok(v) => v,
             Err(err) => return encode_error_envelope(err),
         };
@@ -583,7 +560,6 @@ impl BridgeRegistry {
             region,
             max_concurrent_ops,
             limits.max_media_handles,
-            staged_media_root,
             facade,
             store_worker,
         )
@@ -614,7 +590,7 @@ impl BridgeRegistry {
             Ok(r) => r,
             Err(err) => return encode_error_envelope(err),
         };
-        let (max_concurrent_ops, limits, staged_media_root) = match parse_create_config(&req) {
+        let (max_concurrent_ops, limits) = match parse_create_config(&req) {
             Ok(v) => v,
             Err(err) => return encode_error_envelope(err),
         };
@@ -638,7 +614,6 @@ impl BridgeRegistry {
             region,
             max_concurrent_ops,
             limits.max_media_handles,
-            staged_media_root,
             facade,
             store_worker,
         )
@@ -649,7 +624,6 @@ impl BridgeRegistry {
         region: Region,
         max_concurrent_ops: usize,
         max_media_handles: usize,
-        staged_media_root: Option<TrustedStagedMediaRoot>,
         facade: Arc<dyn FacadeOps>,
         store_worker: StoreWorkerHandle,
     ) -> Vec<u8> {
@@ -673,7 +647,6 @@ impl BridgeRegistry {
             facade,
             max_concurrent_ops,
             max_media_handles,
-            staged_media_root,
             store_worker,
         ) {
             Ok(inst) => Arc::new(inst),
@@ -1309,7 +1282,7 @@ impl BridgeRegistry {
             Err(err) => return encode_error_envelope(err),
         };
         let current_gen = instance.facade.status().summary.generation;
-        let resolved_handle = {
+        let _resolved_handle = {
             let guard = match instance.media_handles.lock() {
                 Ok(g) => g,
                 Err(_) => {
@@ -1321,46 +1294,14 @@ impl BridgeRegistry {
                 Err(err) => return encode_error_envelope(err),
             }
         };
-        let Some(ref trusted_root) = instance.staged_media_root else {
-            return encode_error_envelope(BridgeErrorDto::simple(BridgeErrorCode::PolicyViolation));
-        };
-        let req = match req_dto.into_facade_request(resolved_handle) {
-            Ok(r) => r,
-            Err(err) => return encode_error_envelope(err),
-        };
-        let (temp_path, final_path, relative_path) = match trusted_root.resolve_staged_destination(
-            owner_id,
-            current_gen,
-            op_id,
-            &req_dto.artifact_key,
-        ) {
-            Ok(parts) => parts,
-            Err(err) => return encode_error_envelope(err),
-        };
-        let dest = BoundedMediaDestination::StagedFile {
-            temp_path,
-            final_path,
-        };
-
-        let (_permit, cancel, _op_guard) = match instance.begin_op(op_id) {
+        let (_permit, _cancel, _op_guard) = match instance.begin_op(op_id) {
             Ok(v) => v,
             Err(err) => return encode_error_envelope(err),
         };
-
-        match instance.block_on(instance.facade.download_media(req, dest, cancel.clone())) {
-            Ok(Ok(dl)) => encode_success_envelope(
-                DownloadMediaResponseDto::from_facade(
-                    owner_id,
-                    req_dto.artifact_key,
-                    relative_path,
-                    dl,
-                ),
-                true,
-                cancel.is_cancelled(),
-            ),
-            Ok(Err(err)) => encode_error_envelope(BridgeErrorDto::from_facade_error(err)),
-            Err(err) => encode_error_envelope(err),
-        }
+        // Review #9 / #10 integration gate: raw staged root is NOT callable in production.
+        // Fail closed until the unified owner/epoch/generation staging lease with bounded
+        // storage quotas and cache validation is aligned with the Secure agent and wired.
+        encode_error_envelope(BridgeErrorDto::simple(BridgeErrorCode::PolicyViolation))
     }
 }
 
@@ -1433,7 +1374,7 @@ fn is_abi_compatible(
 
 fn parse_create_config(
     req: &CreateBridgeRequestDto,
-) -> Result<(usize, FacadeLimits, Option<TrustedStagedMediaRoot>), BridgeErrorDto> {
+) -> Result<(usize, FacadeLimits), BridgeErrorDto> {
     let max_concurrent_ops = req.max_concurrent_ops.unwrap_or(DEFAULT_MAX_CONCURRENT_OPS);
     if max_concurrent_ops == 0 || max_concurrent_ops > MAX_CONFIGURABLE_CONCURRENT_OPS {
         return Err(BridgeErrorDto::simple(BridgeErrorCode::InvalidRequest));
@@ -1449,11 +1390,7 @@ fn parse_create_config(
     limits
         .validate()
         .map_err(BridgeErrorDto::from_facade_error)?;
-    let staged_media_root = match req.staged_media_root.as_deref() {
-        Some(raw) => Some(TrustedStagedMediaRoot::new(raw)?),
-        None => None,
-    };
-    Ok((max_concurrent_ops, limits, staged_media_root))
+    Ok((max_concurrent_ops, limits))
 }
 
 fn decode_bounded_secret_utf8(

@@ -2,7 +2,7 @@
 //! thread-local callback reentrancy guard.
 
 use std::cell::Cell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use icloud_photos_facade::{AuthAttemptId, MediaHandle, MediaVariant};
 use icloud_transport::CancellationToken;
@@ -201,11 +201,15 @@ impl MediaHandleTable {
     }
 }
 
-/// Bounded per-owner registry of in-flight operation cancellation tokens.
+/// Bounded per-owner registry of in-flight operation cancellation tokens with a
+/// pending-cancellation handshake that closes the race when `cancel_operation(op_id)`
+/// arrives before `register(op_id)`.
 pub struct OperationTable {
     closed: bool,
     max_entries: usize,
     active: HashMap<u64, CancellationToken>,
+    pending_cancellations: HashSet<u64>,
+    pending_order: VecDeque<u64>,
 }
 
 impl OperationTable {
@@ -214,6 +218,8 @@ impl OperationTable {
             closed: false,
             max_entries: MAX_CANCELLATION_HANDLES_PER_BRIDGE,
             active: HashMap::new(),
+            pending_cancellations: HashSet::new(),
+            pending_order: VecDeque::new(),
         }
     }
 
@@ -223,6 +229,9 @@ impl OperationTable {
         }
         if op_id == 0 {
             return Err(BridgeErrorDto::simple(BridgeErrorCode::InvalidRequest));
+        }
+        if self.pending_cancellations.remove(&op_id) {
+            return Err(BridgeErrorDto::simple(BridgeErrorCode::Cancelled));
         }
         if self.active.contains_key(&op_id) {
             return Err(BridgeErrorDto::simple(BridgeErrorCode::Conflict));
@@ -235,13 +244,25 @@ impl OperationTable {
         Ok(token)
     }
 
-    pub fn cancel(&self, op_id: u64) -> bool {
+    pub fn cancel(&mut self, op_id: u64) -> bool {
+        if self.closed || op_id == 0 {
+            return false;
+        }
         if let Some(token) = self.active.get(&op_id) {
             token.cancel();
-            true
-        } else {
-            false
+            return true;
         }
+        if self.pending_cancellations.insert(op_id) {
+            while self.pending_order.len() >= self.max_entries {
+                if let Some(oldest) = self.pending_order.pop_front() {
+                    self.pending_cancellations.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            self.pending_order.push_back(op_id);
+        }
+        true
     }
 
     pub fn remove(&mut self, op_id: u64) {
@@ -250,6 +271,8 @@ impl OperationTable {
 
     pub fn close_and_cancel_all(&mut self) {
         self.closed = true;
+        self.pending_cancellations.clear();
+        self.pending_order.clear();
         for (_, token) in self.active.drain() {
             token.cancel();
         }

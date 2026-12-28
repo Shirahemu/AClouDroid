@@ -22,7 +22,8 @@ use bytes::Bytes;
 use icloud_auth::{AuthHeaderSnapshot, AuthHttpClient, AuthHttpFuture, AuthHttpResponse};
 use icloud_jni::error::internal_panic_envelope_bytes;
 use icloud_jni::jni_abi::{
-    decode_is_cleanup_pending_status, decode_loaded_record_frame, is_valid_session_client_id,
+    decode_first_apk_no_restore_load_frame, decode_is_cleanup_pending_status,
+    decode_loaded_record_frame, is_valid_session_client_id,
 };
 use icloud_jni::protocol::{
     AbiHandshakeRequestDto, AbiHandshakeResponseDto, BeginSignInRequestDto, CreateBridgeRequestDto,
@@ -255,7 +256,6 @@ fn create_synthetic_bridge(
         region: RegionDto::Global,
         max_concurrent_ops,
         max_media_handles: Some(64),
-        staged_media_root: None,
     })?;
     let resp_bytes =
         registry.create_bridge_with_facade(&req, store, move |region, store_proxy, limits| {
@@ -1197,5 +1197,172 @@ fn panic_boundary_and_binary_load_frame_validation() -> Result<(), Box<dyn std::
         "X-APPLE-WEBAUTH-TOKEN=abc"
     );
 
+    // First-APK no-restore policy: ONLY exact [0x00] returns Ok(None); 0x01 record, 0x02,
+    // empty, and trailing bytes all fail closed with ReadFailed.
+    assert!(decode_first_apk_no_restore_load_frame(&[0x00])?.is_none());
+    assert_eq!(
+        decode_first_apk_no_restore_load_frame(&frame).err(),
+        Some(SessionStoreError::ReadFailed)
+    );
+    assert_eq!(
+        decode_first_apk_no_restore_load_frame(&[0x02]).err(),
+        Some(SessionStoreError::ReadFailed)
+    );
+    assert_eq!(
+        decode_first_apk_no_restore_load_frame(&[]).err(),
+        Some(SessionStoreError::ReadFailed)
+    );
+    assert_eq!(
+        decode_first_apk_no_restore_load_frame(&[0x00, 0x00]).err(),
+        Some(SessionStoreError::ReadFailed)
+    );
+
+    Ok(())
+}
+
+#[test]
+fn canonical_dto_field_names_and_kotlin_request_roundtrip() -> Result<(), Box<dyn std::error::Error>>
+{
+    let registry = BridgeRegistry::new();
+
+    // Verify raw stagedMediaRoot is rejected fail-closed (`deny_unknown_fields`, Review #9/#10)
+    let raw_root_create = br#"{"schemaVersion":1,"region":"GLOBAL","stagedMediaRoot":"/tmp/evil"}"#;
+    let raw_root_env: ResponseEnvelope<()> = decode_env(&registry.create_bridge_with_facade(
+        raw_root_create,
+        SessionStoreBackendAdapter::new(InMemorySessionStore::new()),
+        |region, store_proxy, limits| {
+            let session =
+                SessionHandle::new(region, Arc::new(ScriptedSession::empty()), store_proxy)?;
+            AccountPhotosFacade::from_parts(
+                region,
+                Arc::new(ScriptedAuth::new(vec![], vec![])),
+                session,
+                Arc::new(UnusedMedia),
+                limits,
+            )
+        },
+    ))?;
+    assert!(!raw_root_env.ok);
+    assert_eq!(
+        raw_root_env.error.map(|e| e.code),
+        Some(BridgeErrorCode::InvalidRequest)
+    );
+
+    // Verify Rust emits canonical `"hasCloudKitPcs"` (uppercase K) matching Kotlin StrictJsonCodec
+    let owner_id = create_synthetic_bridge(
+        &registry,
+        Arc::new(ScriptedAuth::new(vec![], vec![])),
+        Arc::new(ScriptedSession::empty()),
+        SessionStoreBackendAdapter::new(InMemorySessionStore::new()),
+        None,
+    )?;
+    let status_raw = registry.get_status(owner_id);
+    let status_json = std::str::from_utf8(&status_raw)?;
+    assert!(status_json.contains("\"hasCloudKitPcs\":false"));
+    assert!(!status_json.contains("\"hasCloudkitPcs\""));
+
+    // Verify Rust decodes real Kotlin-encoded request JSONs cleanly
+    let kotlin_handshake = br#"{"schemaVersion":1,"expectedAbiMajor":1,"expectedAbiMinor":0,"expectedDtoSchemaVersion":1}"#;
+    let hs_env: ResponseEnvelope<AbiHandshakeResponseDto> =
+        decode_env(&registry.handshake(kotlin_handshake))?;
+    assert!(hs_env.ok);
+
+    let _ = registry.close_bridge(owner_id);
+    Ok(())
+}
+
+#[test]
+fn pending_cancellation_before_op_registration_aborts_fail_closed()
+-> Result<(), Box<dyn std::error::Error>> {
+    let registry = BridgeRegistry::new();
+    let (auth_resps, sess_resps) = two_factor_auth_responses()?;
+    let owner_id = create_synthetic_bridge(
+        &registry,
+        Arc::new(ScriptedAuth::new(auth_resps, sess_resps)),
+        Arc::new(ScriptedSession::empty()),
+        SessionStoreBackendAdapter::new(InMemorySessionStore::new()),
+        None,
+    )?;
+
+    // Cancel op_id=555 BEFORE begin_sign_in registers op_id=555!
+    let cancel_env: ResponseEnvelope<UnitResponseDto> =
+        decode_env(&registry.cancel_operation(owner_id, 555))?;
+    assert!(cancel_env.ok);
+    assert_eq!(cancel_env.data.map(|d| d.done), Some(true));
+
+    let begin_req = serde_json::to_vec(&BeginSignInRequestDto {
+        schema_version: DTO_SCHEMA_VERSION,
+    })?;
+    let begin_env: ResponseEnvelope<SignInOutcomeDto> = decode_env(&registry.begin_sign_in(
+        owner_id,
+        555,
+        &begin_req,
+        b"synthetic@example.invalid",
+        b"synthetic-pass",
+    ))?;
+    assert!(!begin_env.ok);
+    assert!(!begin_env.committed);
+    assert_eq!(
+        begin_env.error.map(|e| e.code),
+        Some(BridgeErrorCode::Cancelled)
+    );
+
+    let _ = registry.close_bridge(owner_id);
+    Ok(())
+}
+
+#[test]
+fn store_worker_bounded_shutdown_quarantines_on_timeout() -> Result<(), Box<dyn std::error::Error>>
+{
+    use icloud_jni::StoreWorkerHandle;
+
+    struct BlockingStore {
+        entered: Arc<Barrier>,
+        release: Arc<Barrier>,
+    }
+
+    impl StoreBackend for BlockingStore {
+        fn save_atomic(&mut self, _record: &StoredSessionRecord) -> Result<(), SessionStoreError> {
+            Ok(())
+        }
+        fn load(&mut self) -> Result<Option<StoredSessionRecord>, SessionStoreError> {
+            Ok(None)
+        }
+        fn mark_cleanup_pending(&mut self) -> Result<(), SessionStoreError> {
+            self.entered.wait();
+            self.release.wait();
+            Ok(())
+        }
+        fn complete_cleanup(&mut self) -> Result<(), SessionStoreError> {
+            Ok(())
+        }
+        fn is_cleanup_pending(&mut self) -> Result<bool, SessionStoreError> {
+            Ok(false)
+        }
+    }
+
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let (worker, proxy) = StoreWorkerHandle::spawn(BlockingStore {
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+    })?;
+
+    let proxy_bg = proxy.clone();
+    let caller = thread::spawn(move || proxy_bg.mark_cleanup_pending());
+    entered.wait();
+
+    // Shutdown times out cleanly instead of hanging forever and marks worker quarantined
+    let joined = worker.shutdown_with_timeout(Duration::from_millis(30));
+    assert!(!joined);
+    assert!(worker.is_quarantined());
+    assert_eq!(
+        proxy.is_cleanup_pending(),
+        Err(SessionStoreError::ReadFailed)
+    );
+
+    // Unblock background thread so test process exits cleanly
+    release.wait();
+    let _ = caller.join();
     Ok(())
 }

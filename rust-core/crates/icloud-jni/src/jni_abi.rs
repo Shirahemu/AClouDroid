@@ -23,6 +23,7 @@
 use std::ffi::{CStr, c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
+use std::sync::Once;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
 use icloud_session::{Dsid, SessionStoreError, StoredSessionRecord};
@@ -143,6 +144,13 @@ pub struct JniNativeInterface {
 /// Process-wide cached `JavaVM` pointer populated in `JNI_OnLoad` / `createBridge`.
 /// Holds NO session or account state.
 static CACHED_JVM: AtomicPtr<JavaVm> = AtomicPtr::new(ptr::null_mut());
+static REDACTED_PANIC_HOOK: Once = Once::new();
+
+fn install_redacted_panic_hook() {
+    REDACTED_PANIC_HOOK.call_once(|| {
+        std::panic::set_hook(Box::new(|_| {}));
+    });
+}
 
 /// JNI 1.6 library load hook invoked by the JVM when `System.loadLibrary("icloud_jni")` runs.
 ///
@@ -155,6 +163,7 @@ pub unsafe extern "system" fn JNI_OnLoad(vm: *mut JavaVm, _reserved: *mut c_void
     if vm.is_null() {
         return -1;
     }
+    install_redacted_panic_hook();
     CACHED_JVM.store(vm, Ordering::Release);
     JNI_VERSION_1_6
 }
@@ -230,13 +239,64 @@ unsafe fn read_bounded_byte_array(
     Ok(buf)
 }
 
+/// Reads a bounded secret `jbyteArray` directly into a `Zeroizing<Vec<u8>>` from allocation
+/// so even partial reads or JNI exceptions scrub the Rust buffer deterministically on drop.
 unsafe fn read_bounded_secret_array(
     env: *mut JniEnv,
     arr: JByteArray,
     max_len: usize,
 ) -> Result<Zeroizing<Vec<u8>>, BridgeErrorDto> {
-    let bytes = unsafe { read_bounded_byte_array(env, arr, max_len)? };
-    Ok(Zeroizing::new(bytes))
+    if arr.is_null() {
+        return Err(BridgeErrorDto::simple(BridgeErrorCode::InvalidRequest));
+    }
+    let Some(f) = (unsafe { jni_fn(env) }) else {
+        return Err(BridgeErrorDto::simple(BridgeErrorCode::InternalPanic));
+    };
+    let len_raw = unsafe { (f.get_array_length)(env, arr) };
+    if unsafe { clear_exception_if_pending(env) } {
+        return Err(BridgeErrorDto::simple(BridgeErrorCode::InvalidRequest));
+    }
+    let Ok(len) = usize::try_from(len_raw) else {
+        return Err(BridgeErrorDto::simple(BridgeErrorCode::InvalidRequest));
+    };
+    if len > max_len {
+        return Err(BridgeErrorDto::simple(BridgeErrorCode::PayloadTooLarge));
+    }
+    let mut buf = Zeroizing::new(vec![0u8; len]);
+    if len > 0 {
+        unsafe {
+            (f.get_byte_array_region)(env, arr, 0, len_raw, buf.as_mut_ptr().cast::<JByte>());
+        }
+        if unsafe { clear_exception_if_pending(env) } {
+            return Err(BridgeErrorDto::simple(BridgeErrorCode::InvalidRequest));
+        }
+    }
+    Ok(buf)
+}
+
+/// Best-effort zeroes a local JVM `jbyteArray` in place and deletes its local reference.
+unsafe fn zeroize_and_delete_local_byte_array(
+    env: *mut JniEnv,
+    f: &JniNativeInterface,
+    arr: JByteArray,
+    len: usize,
+) {
+    if arr.is_null() {
+        return;
+    }
+    if len > 0 {
+        if let Ok(jsize_len) = JSize::try_from(len) {
+            let zeros = vec![0i8; len];
+            unsafe {
+                (f.set_byte_array_region)(env, arr, 0, jsize_len, zeros.as_ptr());
+                let _ = clear_exception_if_pending(env);
+            }
+        }
+    }
+    unsafe {
+        (f.delete_local_ref)(env, arr);
+        let _ = clear_exception_if_pending(env);
+    }
 }
 
 unsafe fn write_byte_array(env: *mut JniEnv, bytes: &[u8]) -> JByteArray {
@@ -255,7 +315,7 @@ unsafe fn write_byte_array(env: *mut JniEnv, bytes: &[u8]) -> JByteArray {
             (f.set_byte_array_region)(env, out, 0, len, bytes.as_ptr().cast::<JByte>());
         }
         if unsafe { clear_exception_if_pending(env) } {
-            unsafe { (f.delete_local_ref)(env, out) };
+            unsafe { zeroize_and_delete_local_byte_array(env, f, out, bytes.len()) };
             return ptr::null_mut();
         }
     }
@@ -481,21 +541,21 @@ impl StoreBackend for JniSessionStoreBackend {
             return Err(SessionStoreError::WriteFailed);
         }
 
+        let cookie_bytes = record.cookie_header.expose_secret().as_bytes();
         let dsid_arr = unsafe { write_byte_array(env, dsid_bytes) };
         if dsid_arr.is_null() {
             return Err(SessionStoreError::WriteFailed);
         }
-        let cookie_arr =
-            unsafe { write_byte_array(env, record.cookie_header.expose_secret().as_bytes()) };
+        let cookie_arr = unsafe { write_byte_array(env, cookie_bytes) };
         if cookie_arr.is_null() {
-            unsafe { (f.delete_local_ref)(env, dsid_arr) };
+            unsafe { zeroize_and_delete_local_byte_array(env, f, dsid_arr, dsid_bytes.len()) };
             return Err(SessionStoreError::WriteFailed);
         }
         let client_id_arr = unsafe { write_byte_array(env, cid_bytes) };
         if client_id_arr.is_null() {
             unsafe {
-                (f.delete_local_ref)(env, cookie_arr);
-                (f.delete_local_ref)(env, dsid_arr);
+                zeroize_and_delete_local_byte_array(env, f, cookie_arr, cookie_bytes.len());
+                zeroize_and_delete_local_byte_array(env, f, dsid_arr, dsid_bytes.len());
             }
             return Err(SessionStoreError::WriteFailed);
         }
@@ -517,9 +577,9 @@ impl StoreBackend for JniSessionStoreBackend {
         };
         let had_exception = unsafe { clear_exception_if_pending(env) };
         unsafe {
-            (f.delete_local_ref)(env, client_id_arr);
-            (f.delete_local_ref)(env, cookie_arr);
-            (f.delete_local_ref)(env, dsid_arr);
+            zeroize_and_delete_local_byte_array(env, f, client_id_arr, cid_bytes.len());
+            zeroize_and_delete_local_byte_array(env, f, cookie_arr, cookie_bytes.len());
+            zeroize_and_delete_local_byte_array(env, f, dsid_arr, dsid_bytes.len());
         }
         if had_exception {
             // An unhandled throwable during save_atomic leaves durability uncertain -> fail closed.
@@ -550,13 +610,16 @@ impl StoreBackend for JniSessionStoreBackend {
             }
             return Err(SessionStoreError::ReadFailed);
         }
+        // First-APK no-restore policy: null / malformed / persisted record (0x01) all fail closed
+        // with `ReadFailed`. Only exact `[0x00]` (confirmed empty) returns `Ok(None)`.
         if obj.is_null() {
-            return Ok(None);
+            return Err(SessionStoreError::ReadFailed);
         }
         let raw = unsafe { read_bounded_secret_array(env, obj, MAX_LOAD_FRAME_BYTES) };
-        unsafe { (f.delete_local_ref)(env, obj) };
+        let arr_len = raw.as_ref().map(|v| v.len()).unwrap_or(0);
+        unsafe { zeroize_and_delete_local_byte_array(env, f, obj, arr_len) };
         let frame = raw.map_err(|_| SessionStoreError::ReadFailed)?;
-        decode_loaded_record_frame(&frame)
+        decode_first_apk_no_restore_load_frame(&frame)
     }
 
     fn mark_cleanup_pending(&mut self) -> Result<(), SessionStoreError> {
@@ -669,7 +732,21 @@ pub fn is_valid_session_client_id(bytes: &[u8]) -> bool {
     is_valid_session_identifier(bytes, MAX_CLIENT_ID_BYTES)
 }
 
-/// Decodes the binary frame returned by Kotlin `SessionStoreNativeCallback.load()`.
+/// First-APK production `load()` frame decoder (strict no-restore policy):
+/// - Exact `[0x00]` => `Ok(None)` (confirmed empty store).
+/// - Record frame `0x01`, `0x02` (`READ_FAILED`), empty, unknown tag, or trailing bytes =>
+///   fail closed with `Err(SessionStoreError::ReadFailed)`.
+pub fn decode_first_apk_no_restore_load_frame(
+    frame: &[u8],
+) -> Result<Option<StoredSessionRecord>, SessionStoreError> {
+    if frame == [LOAD_TAG_EMPTY] {
+        Ok(None)
+    } else {
+        Err(SessionStoreError::ReadFailed)
+    }
+}
+
+/// Future-restore binary frame codec (NOT invoked by first-APK production `JniSessionStoreBackend::load`).
 ///
 /// Wire tags:
 /// - `0x00` (exact length 1): empty (`Ok(None)`)

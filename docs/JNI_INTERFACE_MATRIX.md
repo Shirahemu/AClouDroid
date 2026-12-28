@@ -89,14 +89,10 @@ Every method returns strict UTF-8 JSON `ByteArray` containing `ResponseEnvelope<
 ### 3.1 Review #9 Integration Gate: Owner/Session-Bound `StagedFile` Staging Lease (BLOCKER — Draft for Secure Agent Alignment)
 
 > [!CAUTION]
-> **INTEGRATION BLOCKER (NOT YET COMPLETE):**
-> The current `TrustedStagedMediaRoot` in `icloud-jni` is **NOT sufficient** for production media wiring and must **NOT** be treated as satisfying Review #9. Specifically:
-> - **Current baseline only**: validates an absolute root directory with `symlink_metadata` no-follow, rejects arbitrary per-request paths from UI (`artifactKey` `[A-Za-z0-9_-]{1,64}` only), creates `gen-<generation>` subdirs, and passes `BoundedMediaDestination::StagedFile` to `AccountPhotosFacade::download_media` (which holds Rust `PublishPermit` across atomic rename).
-> - **Explicit Blockers remaining before integration**:
->   1. **No trusted owner/session-bound staging lease yet**: `CreateBridgeRequestDto.stagedMediaRoot` still accepts a string parameter at bridge creation rather than receiving a host-provisioned, owner/session-bound staging lease from a trusted storage layer (arbitrary JNI callers must not supply raw paths).
->   2. **No bounded storage quotas / reservation**: `TrustedStagedMediaRoot` does not enforce max entry count, total byte budget, per-lease byte reservation, or fail-closed eviction on quota exhaustion.
->   3. **No coordinated cache validation & generation/orphan cleanup**: orphan `.tmp` sweep, post-logout/account-switch `gen-<old>` directory purge, and cache-read validation are not yet bound to a shared lease/storage owner with `:secure-storage` / `PhotosSandboxCache`.
->   4. **No proof tests for owner/lease/quota/validation invariants**: synthetic tests proving lease revocation, quota exhaustion, eviction failure, and cross-generation isolation under the lease do not exist yet.
+> **INTEGRATION BLOCKERS (NOT YET COMPLETE — Review #9 & #10):**
+> 1. **Production `downloadMedia` is fail-closed (`POLICY_VIOLATION`)**: `stagedMediaRoot` has been **removed** from production `CreateBridgeRequestDto` / `JniBridgeConfig` so neither UI nor arbitrary JNI callers can pass raw filesystem paths or bypass the Review #9 staging lease.
+> 2. **Unified owner/epoch/generation Staging Lease not yet wired**: requires cross-agent alignment with the Secure agent for bounded storage quotas (`maxEntries`, `maxTotalBytes`, `maxEntryBytes`), pre-stream reservation, fail-closed eviction, orphan `.tmp` / stale generation purge, and cache validation — strictly preserving the single tracked `AccountPhotosFacade::download_media` + Rust `PublishPermit` path with **zero** foreign callbacks under `PublishPermit`, **zero** inverted locks, **zero** raw paths in UI DTOs, and **FD/SAF explicitly excluded** from the Rust staging boundary.
+> 3. **Host JNI & Android Instrumentation with packaged ARM64 `libicloud_jni.so`**: cross-compiling `aarch64-linux-android` `libicloud_jni.so`, packaging it into the `:photos` APK (coordinating with the Photos agent), verifying exported symbols / R8 keep rules / manifest / privacy / network isolation, and running live JVM JNI + `connectedDebugAndroidTest` remain **BLOCKED** pending NDK/Android toolchain execution by the coordinator and `:photos` wiring PR.
 
 #### Target Contract for Alignment with Secure Agent
 
@@ -135,7 +131,7 @@ interface MediaStagingLeaseCallback {
 ```
 
 Open alignment items with the Secure agent before removing this blocker:
-- Whether `acquireStagingLease` returns a trusted pre-opened staging descriptor (`ParcelFileDescriptor`/FD) or a host-canonicalized directory handle inside the app's private cache sandbox (zero caller-supplied paths).
+- Host-canonicalized private sandbox staging lease representation (FD and SAF URIs are explicitly **excluded** from the Rust `StagedFile` boundary; no foreign callbacks under Rust `PublishPermit`, no inverted locks).
 - Exact quota defaults (`maxEntries`, `maxTotalBytes`, `maxThumbnailBytes`, `maxFullMediaBytes`) aligned with `PhotosSandboxCache` and `MediaDownloadLimits`.
 - Ownership of `purgeStaleGenerations` during `CleanupPending` and `ColdStartCleanupGate`.
 
@@ -162,13 +158,12 @@ interface SessionStoreNativeCallback {
     ): Int
 
     // JNI descriptor: ()[B
-    // Returns binary frame:
-    //   [0x00]                       -> empty (exact length 1; trailing bytes fail closed with READ_FAILED)
+    // First-APK no-restore policy (production default):
+    //   [0x00]                       -> empty (exact length 1 -> Ok(None))
+    //   null / [0x01...] / [0x02] / malformed / unknown tag -> fail closed with READ_FAILED
+    // Future-restore binary codec (`0x01` record frame) is kept strictly outside production
+    // (`allowRestoreRecordFrame = true` in non-production tests only):
     //   [0x01][region:1B][gen:8B BE][dsidLen:2B BE][dsid][cidLen:2B BE][cid][cookieLen:4B BE][cookie]
-    //   [0x02]                       -> READ_FAILED
-    // Any unknown tag (e.g. 0x03..0xFF), truncated/trailing frame, invalid region, invalid dsid,
-    // or invalid clientId (outside 1..=64 ASCII [A-Za-z0-9_-], no trim/normalization) fails closed
-    // with SessionStoreError::ReadFailed.
     fun load(): ByteArray
 
     // JNI descriptor: ()I  (0 = OK, 4 = CLEANUP_FAILED)
@@ -365,4 +360,10 @@ From repository root (requires JDK 25 and Android SDK `platforms;android-37.0`):
 
 ```sh
 ./gradlew -p android-suite --no-daemon :jni-bridge:testDebugUnitTest :jni-bridge:lintDebug :jni-bridge:assembleDebug :jni-bridge:assembleRelease
+
+# End-to-end host JNI smoke test against real compiled host `cdylib` with `-Xcheck:jni`:
+cargo build --manifest-path rust-core/Cargo.toml -p icloud-jni --offline
+./gradlew -p android-suite --no-daemon :jni-bridge:testDebugUnitTest \
+  -Pacloudroid.jni.hostLibDir="$(pwd)/rust-core/target/debug" \
+  --tests "app.acloudroid.suite.jnibridge.HostJniSmokeTest"
 ```
