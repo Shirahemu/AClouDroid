@@ -1,0 +1,33 @@
+[package]
+name = "icloud-jni"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Audited JNI C-ABI cdylib bridge for AccountPhotosFacade and platform SessionStore."
+
+[lib]
+name = "icloud_jni"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+bytes = "1.10"
+icloud-auth.workspace = true
+icloud-photos.workspace = true
+icloud-photos-facade = { path = "../icloud-photos-facade" }
+icloud-policy.workspace = true
+icloud-session.workspace = true
+icloud-transport.workspace = true
+icloud-types.workspace = true
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.44", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+zeroize = "1.8"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
