@@ -1,0 +1,78 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://acloudroid.invalid/schemas/drive/fixture-wire.v1.schema.json",
+  "title": "iCloud Drive Synthetic Wire Request/Response Fixture v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "case_id",
+    "operation",
+    "region",
+    "credential_scope",
+    "request",
+    "response"
+  ],
+  "properties": {
+    "schema_version": { "const": "1.0.0" },
+    "case_id": { "type": "string", "minLength": 3 },
+    "operation": {
+      "type": "string",
+      "enum": [
+        "session_validate",
+        "list_folder",
+        "retrieve_item_details",
+        "retrieve_download_url",
+        "cdn_download",
+        "fetch_app_icon",
+        "write_mutation"
+      ]
+    },
+    "region": {
+      "type": "string",
+      "enum": ["Global", "MainlandChina"]
+    },
+    "credential_scope": {
+      "type": "string",
+      "enum": ["Session(Global)", "Session(MainlandChina)", "CookieFree"]
+    },
+    "request": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["method", "url", "headers"],
+      "properties": {
+        "method": { "type": "string", "enum": ["GET", "POST"] },
+        "url": { "type": "string", "minLength": 1 },
+        "headers": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "body": {},
+        "context": {
+          "type": "object",
+          "additionalProperties": true
+        }
+      }
+    },
+    "response": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["http_status", "headers"],
+      "properties": {
+        "http_status": { "type": "integer", "minimum": 0, "maximum": 599 },
+        "headers": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "body": {},
+        "raw_body_text": { "type": "string" },
+        "body_bytes_len": { "type": "integer", "minimum": 0 },
+        "redirect_location": { "type": "string" },
+        "transport_event": {
+          "type": "string",
+          "enum": ["none", "cancelled", "timeout", "network_error"]
+        }
+      }
+    }
+  }
+}

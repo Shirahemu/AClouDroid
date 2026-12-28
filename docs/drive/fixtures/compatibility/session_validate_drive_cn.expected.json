@@ -1,0 +1,14 @@
+{
+  "schema_version": "1.0.0",
+  "case_id": "session_validate_drive_cn",
+  "status": "ok",
+  "http_status": 200,
+  "session_endpoints": {
+    "scope": {
+      "service": "drive",
+      "region": "MainlandChina"
+    },
+    "drive_url": "https://p203-drivews.icloud.com.cn",
+    "docs_url": "https://p203-docws.icloud.com.cn"
+  }
+}

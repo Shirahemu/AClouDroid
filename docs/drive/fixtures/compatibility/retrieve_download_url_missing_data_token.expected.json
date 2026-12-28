@@ -1,0 +1,7 @@
+{
+  "schema_version": "1.0.0",
+  "case_id": "retrieve_download_url_missing_data_token",
+  "status": "error",
+  "http_status": 200,
+  "error_code": "NOT_FOUND"
+}

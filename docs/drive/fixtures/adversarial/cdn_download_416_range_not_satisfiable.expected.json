@@ -1,0 +1,7 @@
+{
+  "schema_version": "1.0.0",
+  "case_id": "cdn_download_416_range_not_satisfiable",
+  "status": "error",
+  "http_status": 416,
+  "error_code": "RANGE_NOT_SATISFIABLE"
+}

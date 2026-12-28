@@ -1,0 +1,32 @@
+{
+  "schema_version": "1.0.0",
+  "case_id": "unsupported_write_operation_disabled",
+  "operation": "write_mutation",
+  "region": "Global",
+  "credential_scope": "Session(Global)",
+  "request": {
+    "method": "POST",
+    "url": "https://p101-drivews.icloud.com/moveItemsToTrash",
+    "headers": {
+      "User-Agent": "AClouDroid-Synthetic-Test/1.0",
+      "Accept": "*/*",
+      "Content-Type": "application/json",
+      "Origin": "https://www.icloud.com",
+      "Referer": "https://www.icloud.com/",
+      "Cookie": "SYNTH_SESSION_COOKIE=synthetic-redacted-placeholder"
+    },
+    "body": {
+      "items": [
+        {
+          "drivewsid": "FILE::com.apple.CloudDocs::SYNTH-FILE-0001",
+          "etag": "gqp::gm9"
+        }
+      ]
+    }
+  },
+  "response": {
+    "http_status": 0,
+    "headers": {},
+    "transport_event": "none"
+  }
+}

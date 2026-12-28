@@ -1,0 +1,8 @@
+{
+  "schema_version": "1.0.0",
+  "case_id": "cdn_download_malformed_content_range",
+  "status": "error",
+  "http_status": 206,
+  "error_code": "PARSE",
+  "notes": "Returned Content-Range start 0 does not match requested resume offset 1024."
+}

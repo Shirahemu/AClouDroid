@@ -1,0 +1,8 @@
+{
+  "schema_version": "1.0.0",
+  "case_id": "list_folder_invalid_size_overflow",
+  "status": "error",
+  "http_status": 200,
+  "error_code": "PARSE",
+  "notes": "Negative size and integer overflow beyond i64::MAX must fail closed."
+}

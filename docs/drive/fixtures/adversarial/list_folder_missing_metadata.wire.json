@@ -1,0 +1,50 @@
+{
+  "schema_version": "1.0.0",
+  "case_id": "list_folder_missing_metadata",
+  "operation": "list_folder",
+  "region": "Global",
+  "credential_scope": "Session(Global)",
+  "request": {
+    "method": "POST",
+    "url": "https://p101-drivews.icloud.com/retrieveItemDetailsInFolders",
+    "headers": {
+      "User-Agent": "AClouDroid-Synthetic-Test/1.0",
+      "Accept": "*/*",
+      "Content-Type": "application/json",
+      "Origin": "https://www.icloud.com",
+      "Referer": "https://www.icloud.com/",
+      "Cookie": "SYNTH_SESSION_COOKIE=synthetic-redacted-placeholder"
+    },
+    "body": [
+      {
+        "drivewsid": "FOLDER::com.apple.CloudDocs::SYNTH-SPARSE-0001",
+        "partialData": false,
+        "includeHierarchy": false
+      }
+    ]
+  },
+  "response": {
+    "http_status": 200,
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "body": [
+      {
+        "drivewsid": "FOLDER::com.apple.CloudDocs::SYNTH-SPARSE-0001",
+        "type": "FOLDER",
+        "items": [
+          {
+            "docwsid": "SYNTH-ORPHAN-NO-ID",
+            "name": "orphan.bin",
+            "type": "FILE"
+          },
+          {
+            "drivewsid": "FILE::com.apple.CloudDocs::SYNTH-SPARSE-FILE",
+            "name": "minimal",
+            "type": "FILE"
+          }
+        ]
+      }
+    ]
+  }
+}

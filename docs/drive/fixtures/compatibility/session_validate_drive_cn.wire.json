@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0.0",
+  "case_id": "session_validate_drive_cn",
+  "operation": "session_validate",
+  "region": "MainlandChina",
+  "credential_scope": "Session(MainlandChina)",
+  "request": {
+    "method": "POST",
+    "url": "https://setup.icloud.com.cn/setup/ws/1/validate?clientBuildNumber=2422Hotfix23&clientMasteringNumber=2422Hotfix23&clientId=SYNTH-CLIENT-0002&clientVersion=2.1",
+    "headers": {
+      "User-Agent": "AClouDroid-Synthetic-Test/1.0",
+      "Accept": "*/*",
+      "Content-Type": "application/json",
+      "Origin": "https://www.icloud.com.cn",
+      "Referer": "https://www.icloud.com.cn/",
+      "Cookie": "SYNTH_SESSION_COOKIE=synthetic-redacted-placeholder"
+    },
+    "body": {}
+  },
+  "response": {
+    "http_status": 200,
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "body": {
+      "dsInfo": {
+        "dsid": "00000000002",
+        "hsaVersion": 2
+      },
+      "webservices": {
+        "drivews": {
+          "url": "https://p203-drivews.icloud.com.cn:443",
+          "status": "active"
+        },
+        "docws": {
+          "url": "https://p203-docws.icloud.com.cn:443",
+          "status": "active"
+        }
+      },
+      "pcsRequired": false
+    }
+  }
+}

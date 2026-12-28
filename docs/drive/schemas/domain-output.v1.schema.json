@@ -1,0 +1,70 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://acloudroid.invalid/schemas/drive/domain-output.v1.schema.json",
+  "title": "iCloud Drive Expected Normalized Output Fixture v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "case_id",
+    "status"
+  ],
+  "properties": {
+    "schema_version": { "const": "1.0.0" },
+    "case_id": { "type": "string", "minLength": 3 },
+    "status": {
+      "type": "string",
+      "enum": ["ok", "error", "policy_violation"]
+    },
+    "error_code": {
+      "$ref": "domain-types.v1.schema.json#/$defs/DriveErrorCode"
+    },
+    "policy_violation": {
+      "type": "string",
+      "enum": [
+        "Malformed",
+        "InsecureScheme",
+        "UserInfo",
+        "Fragment",
+        "Port",
+        "UntrustedHost",
+        "WrongRegion",
+        "RedirectLimit",
+        "CookieLeakOnCdn"
+      ]
+    },
+    "http_status": { "type": ["integer", "null"], "minimum": 0, "maximum": 599 },
+    "session_endpoints": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["scope", "drive_url", "docs_url"],
+      "properties": {
+        "scope": { "$ref": "domain-types.v1.schema.json#/$defs/DriveServiceScope" },
+        "drive_url": { "type": ["string", "null"] },
+        "docs_url": { "type": ["string", "null"] }
+      }
+    },
+    "page": {
+      "$ref": "domain-types.v1.schema.json#/$defs/DrivePage"
+    },
+    "item": {
+      "$ref": "domain-types.v1.schema.json#/$defs/DriveItem"
+    },
+    "download_descriptor": {
+      "$ref": "domain-types.v1.schema.json#/$defs/DownloadDescriptor"
+    },
+    "download_transfer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["bytes_written", "resumed", "staging_committed"],
+      "properties": {
+        "bytes_written": { "type": "integer", "minimum": 0 },
+        "resumed": { "type": "boolean" },
+        "staging_committed": { "type": "boolean" },
+        "etag": { "type": ["string", "null"] },
+        "content_type": { "type": ["string", "null"] }
+      }
+    },
+    "notes": { "type": "string" }
+  }
+}
