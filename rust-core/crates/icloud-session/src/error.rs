@@ -7,10 +7,19 @@ use icloud_transport::TransportError;
 use icloud_types::{ErrorCode, classify_http_status};
 
 /// Storage-layer failure kind. Never includes secret payloads or file paths.
+///
+/// Implementations of [`crate::SessionStore::save_atomic`] MUST distinguish:
+/// - [`Self::WriteFailed`]: **known-no-commit** — failure occurred strictly before atomic
+///   replacement (e.g., staging/encryption/temp-write failure); the previous durable record
+///   is proven unchanged.
+/// - [`Self::CommitUncertain`]: **commit uncertain** — atomic rename may have occurred, or
+///   post-rename `fsync`/confirmation failed so durable state cannot be proven. Callers must
+///   treat the session as fail-closed `CleanupPending`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SessionStoreError {
     ReadFailed,
     WriteFailed,
+    CommitUncertain,
     CleanupFailed,
 }
 
@@ -18,7 +27,10 @@ impl fmt::Display for SessionStoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::ReadFailed => "Failed to read persisted session state",
-            Self::WriteFailed => "Failed to persist session state atomically",
+            Self::WriteFailed => "Failed to persist session state before commit",
+            Self::CommitUncertain => {
+                "Session persistence confirmation failed; cleanup is required before continuing"
+            }
             Self::CleanupFailed => "Failed to complete session cleanup",
         })
     }

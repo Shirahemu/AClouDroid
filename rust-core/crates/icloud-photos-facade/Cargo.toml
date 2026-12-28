@@ -1,0 +1,25 @@
+[package]
+name = "icloud-photos-facade"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Lifecycle-bound account/session and read-only Photos facade for the AClouDroid Rust suite."
+
+[dependencies]
+bytes = "1.10"
+icloud-auth.workspace = true
+icloud-photos.workspace = true
+icloud-policy.workspace = true
+icloud-session.workspace = true
+icloud-transport.workspace = true
+icloud-types.workspace = true
+tokio = { version = "1.44", features = ["macros", "rt", "sync", "time"] }
+
+[dev-dependencies]
+serde_json = "1.0"
+tokio = { version = "1.44", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+
+[lints]
+workspace = true

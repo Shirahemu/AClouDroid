@@ -7,6 +7,7 @@ members = [
     "crates/icloud-session",
     "crates/icloud-auth",
     "crates/icloud-photos",
+    "crates/icloud-photos-facade",
 ]
 
 [workspace.package]
@@ -17,6 +18,8 @@ license = "GPL-3.0-only"
 repository = "https://github.com/Shirahemu/AClouDroid"
 
 [workspace.dependencies]
+icloud-auth = { path = "crates/icloud-auth" }
+icloud-photos = { path = "crates/icloud-photos" }
 icloud-policy = { path = "crates/icloud-policy" }
 icloud-session = { path = "crates/icloud-session" }
 icloud-transport = { path = "crates/icloud-transport" }

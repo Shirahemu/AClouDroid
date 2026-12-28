@@ -348,6 +348,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "icloud-photos-facade"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "icloud-auth",
+ "icloud-photos",
+ "icloud-policy",
+ "icloud-session",
+ "icloud-transport",
+ "icloud-types",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "icloud-policy"
 version = "0.1.0"
 dependencies = [
