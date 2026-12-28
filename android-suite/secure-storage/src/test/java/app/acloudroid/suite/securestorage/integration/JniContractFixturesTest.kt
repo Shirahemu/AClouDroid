@@ -116,12 +116,13 @@ class JniContractFixturesTest {
                     }
                     assertEquals(NativeCallbackStatus.OK, callback.completeCleanup())
                 }
-                assertTrue(coordinator.authorizeSignInAttempt().isSuccess)
+                val attemptId = coordinator.authorizeSignInAttempt().getOrNull()!!
 
                 val dsid = "100001-fixture".toByteArray(Charsets.UTF_8)
                 val cookie = "X-APPLE-WEBAUTH-TOKEN=\"SYNTH_FIXTURE\"".toByteArray(Charsets.UTF_8)
                 val idBuf = rawId.copyOf()
-                val status = callback.saveAtomic(
+                val status = callback.saveAtomicForAttempt(
+                    attemptId = attemptId,
                     regionCode = SessionRegion.GLOBAL.wireCode.toInt(),
                     generation = gen,
                     dsid = dsid,

@@ -135,7 +135,7 @@ class ReviewP1RegressionAndStagingLeaseTest {
     fun p1_1_activeSessionCookieRefreshViaJniPreservesUiEpochAndRejectsBindingMismatch() {
         openHarness().use { h ->
             assertEquals(NativeCallbackStatus.OK, h.nativeCallback.completeCleanup())
-            assertTrue(h.coordinator.authorizeSignInAttempt().isSuccess)
+            val attemptId = h.coordinator.authorizeSignInAttempt().getOrNull()!!
 
             val dsid = "100001-synth"
             val clientId = "client-active-01"
@@ -143,10 +143,11 @@ class ReviewP1RegressionAndStagingLeaseTest {
             val cookieV2 = "X-APPLE-WEBAUTH-TOKEN=\"SYNTH_V2\""
             val cookieV3 = "X-APPLE-WEBAUTH-TOKEN=\"SYNTH_V3\""
 
-            // 1) Initial sign-in commit via JNI callback.
+            // 1) Initial sign-in commit via attempt-bound JNI callback.
             assertEquals(
                 NativeCallbackStatus.OK,
-                h.nativeCallback.saveAtomic(
+                h.nativeCallback.saveAtomicForAttempt(
+                    attemptId = attemptId,
                     regionCode = SessionRegion.GLOBAL.wireCode.toInt(),
                     generation = 5L,
                     dsid = dsid.toByteArray(),
@@ -268,7 +269,7 @@ class ReviewP1RegressionAndStagingLeaseTest {
     fun p1_1_activeSessionUncertainCommitAndLogoutOrderingForbidRetainingActiveSession() {
         openHarness().use { h ->
             assertEquals(NativeCallbackStatus.OK, h.nativeCallback.completeCleanup())
-            assertTrue(h.coordinator.authorizeSignInAttempt().isSuccess)
+            val attempt1 = h.coordinator.authorizeSignInAttempt().getOrNull()!!
             val dsid = "100001-synth"
             val clientId = "client-active-01"
             val cookieV1 = "X-APPLE-WEBAUTH-TOKEN=\"SYNTH_V1\""
@@ -276,7 +277,7 @@ class ReviewP1RegressionAndStagingLeaseTest {
 
             assertEquals(
                 NativeCallbackStatus.OK,
-                h.nativeCallback.saveAtomic(1, 1L, dsid.toByteArray(), cookieV1.toByteArray(), clientId.toByteArray()),
+                h.nativeCallback.saveAtomicForAttempt(attempt1, 1, 1L, dsid.toByteArray(), cookieV1.toByteArray(), clientId.toByteArray()),
             )
             val epochBefore = h.coordinator.currentSnapshot().epoch
 
@@ -299,10 +300,10 @@ class ReviewP1RegressionAndStagingLeaseTest {
 
             // Retry cleanup -> fresh sign-in -> logout -> late active update rejected.
             assertEquals(NativeCallbackStatus.OK, h.nativeCallback.completeCleanup())
-            assertTrue(h.coordinator.authorizeSignInAttempt().isSuccess)
+            val attempt2 = h.coordinator.authorizeSignInAttempt().getOrNull()!!
             assertEquals(
                 NativeCallbackStatus.OK,
-                h.nativeCallback.saveAtomic(1, 2L, dsid.toByteArray(), cookieV1.toByteArray(), clientId.toByteArray()),
+                h.nativeCallback.saveAtomicForAttempt(attempt2, 1, 2L, dsid.toByteArray(), cookieV1.toByteArray(), clientId.toByteArray()),
             )
             val activeEpoch = h.coordinator.currentSnapshot().epoch
             assertTrue(h.coordinator.logout(expectedEpoch = activeEpoch).isSuccess)
@@ -336,7 +337,9 @@ class ReviewP1RegressionAndStagingLeaseTest {
         // Owner A opens, signs in with gen 1, publishes sharedAsset, and keeps an open sinkA.
         val hA = openHarness(rootDir = sharedRoot, scope = scope, fakeKeystore = keystore)
         assertTrue(hA.coordinator.runColdStartCleanup().isSuccess)
+        val attemptA = hA.coordinator.authorizeSignInAttempt().getOrNull()!!
         val tokenA = hA.coordinator.commitSignIn(
+            attemptId = attemptA,
             regionWireCode = 1,
             dsidUtf8 = "100001-synth-a".toByteArray(),
             generation = 1L,
@@ -375,7 +378,9 @@ class ReviewP1RegressionAndStagingLeaseTest {
         openHarness(rootDir = sharedRoot, scope = scope, fakeKeystore = keystore).use { hB ->
             assertNotEquals(hA.coordinator.ownerIncarnation, hB.coordinator.ownerIncarnation)
             assertTrue(hB.coordinator.runColdStartCleanup().isSuccess)
+            val attemptB = hB.coordinator.authorizeSignInAttempt().getOrNull()!!
             val tokenB = hB.coordinator.commitSignIn(
+                attemptId = attemptB,
                 regionWireCode = 1,
                 dsidUtf8 = "200002-synth-b".toByteArray(),
                 generation = 1L,
@@ -463,8 +468,9 @@ class ReviewP1RegressionAndStagingLeaseTest {
             assertTrue(h.coordinator.runColdStartCleanup().isSuccess)
 
             // Account A (gen 1) reserves 60 bytes.
+            val attemptA = h.coordinator.authorizeSignInAttempt().getOrNull()!!
             val tokenA = h.coordinator.commitSignIn(
-                1, "100001-a".toByteArray(), 1L, "X-APPLE-WEBAUTH-TOKEN=\"A\"".toByteArray(), "client-a",
+                attemptA, 1, "100001-a".toByteArray(), 1L, "X-APPLE-WEBAUTH-TOKEN=\"A\"".toByteArray(), "client-a",
             ).getOrNull()!!
             val sinkA = h.mediaCache.openSink(
                 MediaWriteRequest(
@@ -482,8 +488,9 @@ class ReviewP1RegressionAndStagingLeaseTest {
             assertEquals(0L, h.mediaCache.totalActiveReservedBytesForTest())
 
             // Account B (gen 2) opens sinkB1 and reserves 70 bytes.
+            val attemptB = h.coordinator.authorizeSignInAttempt().getOrNull()!!
             val tokenB = h.coordinator.commitSignIn(
-                1, "200002-b".toByteArray(), 2L, "X-APPLE-WEBAUTH-TOKEN=\"B\"".toByteArray(), "client-b",
+                attemptB, 1, "200002-b".toByteArray(), 2L, "X-APPLE-WEBAUTH-TOKEN=\"B\"".toByteArray(), "client-b",
             ).getOrNull()!!
             val sinkB1 = h.mediaCache.openSink(
                 MediaWriteRequest(
@@ -544,8 +551,9 @@ class ReviewP1RegressionAndStagingLeaseTest {
         )
         openHarness(quota = quota).use { h ->
             assertTrue(h.coordinator.runColdStartCleanup().isSuccess)
+            val attempt = h.coordinator.authorizeSignInAttempt().getOrNull()!!
             val token = h.coordinator.commitSignIn(
-                1, "100001-a".toByteArray(), 3L, "X-APPLE-WEBAUTH-TOKEN=\"A\"".toByteArray(), "client-a",
+                attempt, 1, "100001-a".toByteArray(), 3L, "X-APPLE-WEBAUTH-TOKEN=\"A\"".toByteArray(), "client-a",
             ).getOrNull()!!
             val key = TrustedMediaAssetKey.create("rust-staged-01", MediaVariantKind.THUMBNAIL)!!
             val payload = jpegBytes(80)
@@ -637,8 +645,9 @@ class ReviewP1RegressionAndStagingLeaseTest {
     fun readVerifiedChunksDoesNotHoldCacheLockDuringConsumerAndValidatesSignatureBeforeDelivery() {
         openHarness().use { h ->
             assertTrue(h.coordinator.runColdStartCleanup().isSuccess)
+            val attempt = h.coordinator.authorizeSignInAttempt().getOrNull()!!
             val token = h.coordinator.commitSignIn(
-                1, "100001-a".toByteArray(), 1L, "X-APPLE-WEBAUTH-TOKEN=\"A\"".toByteArray(), "client-a",
+                attempt, 1, "100001-a".toByteArray(), 1L, "X-APPLE-WEBAUTH-TOKEN=\"A\"".toByteArray(), "client-a",
             ).getOrNull()!!
             val key = TrustedMediaAssetKey.create("stream-asset", MediaVariantKind.THUMBNAIL)!!
             val payload = pngBytes(256)

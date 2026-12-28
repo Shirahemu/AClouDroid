@@ -73,6 +73,36 @@ object NativeLoadFrameValidator {
  *   `CLEANUP_FAILED` (`CleanupPending`).
  */
 interface SessionStoreNativeCallback {
+    /**
+     * Mandatory attempt-bound initial sign-in publication in `READY_FOR_SIGN_IN`.
+     *
+     * Accepts primitive `attemptId: Long` (`> 0L`) for direct JNI ABI compatibility.
+     */
+    fun saveAtomicForAttempt(
+        attemptId: Long,
+        regionCode: Int,
+        generation: Long,
+        dsid: ByteArray,
+        cookieHeader: ByteArray,
+        clientId: ByteArray,
+    ): Int
+
+    /**
+     * Active-session cookie refresh strictly limited to `ACTIVE_SESSION` on the exact
+     * authoritative binding (always fails closed in `READY_FOR_SIGN_IN`).
+     */
+    fun saveAtomicActiveRefresh(
+        regionCode: Int,
+        generation: Long,
+        dsid: ByteArray,
+        cookieHeader: ByteArray,
+        clientId: ByteArray,
+    ): Int
+
+    /**
+     * Legacy 5-arg callback: strictly fails closed (`WRITE_FAILED`) in `READY_FOR_SIGN_IN`
+     * (never permitted for initial sign-in); only allowed for active-session cookie refresh.
+     */
     fun saveAtomic(
         regionCode: Int,
         generation: Long,
@@ -116,14 +146,12 @@ class KeystoreNativeCallbackAdapter(
     private val inCallback = ThreadLocal.withInitial { false }
 
     /**
-     * Explicit attempt-bound initial sign-in save from the trusted native boundary.
-     *
-     * Strictly requires `READY_FOR_SIGN_IN` and an armed attempt matching [attemptId]; never
-     * mutates an active session and never consumes a superseding attempt. Zeroizes `dsid`,
-     * `cookieHeader`, and `clientId` on every exit path after use.
+     * Primitive-`Long` JNI ABI entrypoint for mandatory attempt-bound initial sign-in in
+     * `READY_FOR_SIGN_IN`. Rejects `attemptId <= 0L` fail-closed while still zeroizing all
+     * input arrays.
      */
-    fun saveAtomicForAttempt(
-        attemptId: SignInAttemptId,
+    override fun saveAtomicForAttempt(
+        attemptId: Long,
         regionCode: Int,
         generation: Long,
         dsid: ByteArray,
@@ -136,15 +164,38 @@ class KeystoreNativeCallbackAdapter(
         cookieHeader = cookieHeader,
         clientId = clientId,
     ) { regionWire, clientIdString ->
-        coordinator.saveInitialSignInForAttemptFromNativeBoundary(
-            attemptId = attemptId,
-            regionWireCode = regionWire,
-            dsidUtf8 = dsid,
-            generation = generation,
-            cookieHeaderUtf8 = cookieHeader,
-            clientId = clientIdString,
-        )
+        if (attemptId <= 0L) {
+            NativeSaveOutcome.PROVEN_NO_COMMIT_UNCHANGED
+        } else {
+            coordinator.saveInitialSignInForAttemptFromNativeBoundary(
+                attemptId = SignInAttemptId(attemptId),
+                regionWireCode = regionWire,
+                dsidUtf8 = dsid,
+                generation = generation,
+                cookieHeaderUtf8 = cookieHeader,
+                clientId = clientIdString,
+            )
+        }
     }
+
+    /**
+     * Typed [SignInAttemptId] overload delegating to [saveAtomicForAttempt].
+     */
+    fun saveAtomicForAttempt(
+        attemptId: SignInAttemptId,
+        regionCode: Int,
+        generation: Long,
+        dsid: ByteArray,
+        cookieHeader: ByteArray,
+        clientId: ByteArray,
+    ): Int = saveAtomicForAttempt(
+        attemptId = attemptId.value,
+        regionCode = regionCode,
+        generation = generation,
+        dsid = dsid,
+        cookieHeader = cookieHeader,
+        clientId = clientId,
+    )
 
     /**
      * Explicit active-session cookie refresh save from the trusted native boundary.
@@ -153,7 +204,7 @@ class KeystoreNativeCallbackAdapter(
      * `READY_FOR_SIGN_IN` even if a new sign-in attempt is armed. Zeroizes `dsid`, `cookieHeader`,
      * and `clientId` on every exit path after use.
      */
-    fun saveAtomicActiveRefresh(
+    override fun saveAtomicActiveRefresh(
         regionCode: Int,
         generation: Long,
         dsid: ByteArray,

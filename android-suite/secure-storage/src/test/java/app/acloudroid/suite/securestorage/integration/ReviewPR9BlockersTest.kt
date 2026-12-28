@@ -130,10 +130,10 @@ class ReviewPR9BlockersTest {
         // Case A: Pending coordinator marker appears while session is active -> COMMIT_UNCERTAIN.
         openHarness(scope = "blk1-coord-marker").use { h ->
             assertEquals(NativeCallbackStatus.OK, h.nativeCallback.completeCleanup())
-            assertTrue(h.coordinator.authorizeSignInAttempt().isSuccess)
+            val attempt = h.coordinator.authorizeSignInAttempt().getOrNull()!!
             assertEquals(
                 NativeCallbackStatus.OK,
-                h.nativeCallback.saveAtomic(1, 1L, dsid.toByteArray(), cookieV1.toByteArray(), clientId.toByteArray()),
+                h.nativeCallback.saveAtomicForAttempt(attempt, 1, 1L, dsid.toByteArray(), cookieV1.toByteArray(), clientId.toByteArray()),
             )
             h.coordDir.mkdirs()
             File(h.coordDir, ColdStartSessionCoordinator.COORDINATOR_CLEANUP_MARKER_NAME)
@@ -149,10 +149,10 @@ class ReviewPR9BlockersTest {
         // Case B: Pending store marker (cleanup.pending) appears while session is active -> COMMIT_UNCERTAIN.
         openHarness(scope = "blk1-store-marker").use { h ->
             assertEquals(NativeCallbackStatus.OK, h.nativeCallback.completeCleanup())
-            assertTrue(h.coordinator.authorizeSignInAttempt().isSuccess)
+            val attempt = h.coordinator.authorizeSignInAttempt().getOrNull()!!
             assertEquals(
                 NativeCallbackStatus.OK,
-                h.nativeCallback.saveAtomic(1, 1L, dsid.toByteArray(), cookieV1.toByteArray(), clientId.toByteArray()),
+                h.nativeCallback.saveAtomicForAttempt(attempt, 1, 1L, dsid.toByteArray(), cookieV1.toByteArray(), clientId.toByteArray()),
             )
             File(h.storeDir, AndroidKeystoreSessionStore.CLEANUP_MARKER_FILE_NAME)
                 .writeText("PENDING")
@@ -167,10 +167,10 @@ class ReviewPR9BlockersTest {
         // Case C: Coordinator marker probe I/O error while session is active -> COMMIT_UNCERTAIN.
         openHarness(scope = "blk1-coord-probe-err").use { h ->
             assertEquals(NativeCallbackStatus.OK, h.nativeCallback.completeCleanup())
-            assertTrue(h.coordinator.authorizeSignInAttempt().isSuccess)
+            val attempt = h.coordinator.authorizeSignInAttempt().getOrNull()!!
             assertEquals(
                 NativeCallbackStatus.OK,
-                h.nativeCallback.saveAtomic(1, 1L, dsid.toByteArray(), cookieV1.toByteArray(), clientId.toByteArray()),
+                h.nativeCallback.saveAtomicForAttempt(attempt, 1, 1L, dsid.toByteArray(), cookieV1.toByteArray(), clientId.toByteArray()),
             )
             h.coordFileOps.failProbeForFileName =
                 ColdStartSessionCoordinator.COORDINATOR_CLEANUP_MARKER_NAME
@@ -185,10 +185,10 @@ class ReviewPR9BlockersTest {
         // Case D: Store marker probe I/O error while session is active -> COMMIT_UNCERTAIN.
         openHarness(scope = "blk1-store-probe-err").use { h ->
             assertEquals(NativeCallbackStatus.OK, h.nativeCallback.completeCleanup())
-            assertTrue(h.coordinator.authorizeSignInAttempt().isSuccess)
+            val attempt = h.coordinator.authorizeSignInAttempt().getOrNull()!!
             assertEquals(
                 NativeCallbackStatus.OK,
-                h.nativeCallback.saveAtomic(1, 1L, dsid.toByteArray(), cookieV1.toByteArray(), clientId.toByteArray()),
+                h.nativeCallback.saveAtomicForAttempt(attempt, 1, 1L, dsid.toByteArray(), cookieV1.toByteArray(), clientId.toByteArray()),
             )
             h.storeFileOps.failProbeForFileName =
                 AndroidKeystoreSessionStore.CLEANUP_MARKER_FILE_NAME
@@ -211,10 +211,10 @@ class ReviewPR9BlockersTest {
             val cookieV2 = "X-APPLE-WEBAUTH-TOKEN=\"V2\""
 
             // 1) Authorized sign-in succeeds and consumes attempt token.
-            assertTrue(h.coordinator.authorizeSignInAttempt().isSuccess)
+            val attempt = h.coordinator.authorizeSignInAttempt().getOrNull()!!
             assertEquals(
                 NativeCallbackStatus.OK,
-                h.nativeCallback.saveAtomic(1, 1L, dsid.toByteArray(), cookieV1.toByteArray(), clientId.toByteArray()),
+                h.nativeCallback.saveAtomicForAttempt(attempt, 1, 1L, dsid.toByteArray(), cookieV1.toByteArray(), clientId.toByteArray()),
             )
 
             // 2) Active cookie refresh succeeds without a new sign-in attempt.
@@ -260,8 +260,9 @@ class ReviewPR9BlockersTest {
         )
         openHarness(scope = "blk2-quota", quota = strictQuota).use { h ->
             assertTrue(h.coordinator.runColdStartCleanup().isSuccess)
+            val attempt = h.coordinator.authorizeSignInAttempt().getOrNull()!!
             val token = h.coordinator.commitSignIn(
-                1, "100001-a".toByteArray(), 1L, "X-APPLE-WEBAUTH-TOKEN=\"A\"".toByteArray(), "client-a",
+                attempt, 1, "100001-a".toByteArray(), 1L, "X-APPLE-WEBAUTH-TOKEN=\"A\"".toByteArray(), "client-a",
             ).getOrNull()!!
 
             // Commit a 60-byte file in gen_1.
@@ -380,8 +381,9 @@ class ReviewPR9BlockersTest {
     fun failedPostRenameDurabilityQuarantinesAndDeletesUnverifiedArtifact() {
         openHarness(scope = "blk2-post-rename").use { h ->
             assertTrue(h.coordinator.runColdStartCleanup().isSuccess)
+            val attempt = h.coordinator.authorizeSignInAttempt().getOrNull()!!
             val token = h.coordinator.commitSignIn(
-                1, "100001-a".toByteArray(), 1L, "X-APPLE-WEBAUTH-TOKEN=\"A\"".toByteArray(), "client-a",
+                attempt, 1, "100001-a".toByteArray(), 1L, "X-APPLE-WEBAUTH-TOKEN=\"A\"".toByteArray(), "client-a",
             ).getOrNull()!!
             val key = TrustedMediaAssetKey.create("post-rename-fail", MediaVariantKind.THUMBNAIL)!!
 
@@ -431,8 +433,9 @@ class ReviewPR9BlockersTest {
     fun processLockAcquisitionFailurePerformsOnlyInMemoryInvalidationWithoutUnlockedDiskOps() {
         openHarness(scope = "blk3-lock-fail").use { h ->
             assertTrue(h.coordinator.runColdStartCleanup().isSuccess)
+            val attempt = h.coordinator.authorizeSignInAttempt().getOrNull()!!
             val token = h.coordinator.commitSignIn(
-                1, "100001-a".toByteArray(), 1L, "X-APPLE-WEBAUTH-TOKEN=\"A\"".toByteArray(), "client-a",
+                attempt, 1, "100001-a".toByteArray(), 1L, "X-APPLE-WEBAUTH-TOKEN=\"A\"".toByteArray(), "client-a",
             ).getOrNull()!!
 
             // Populate a media file in gen_1 so we can prove cache deletion does NOT run outside OS lock!
@@ -489,8 +492,9 @@ class ReviewPR9BlockersTest {
             closeDrainTimeoutMillis = 50L,
         )
         assertTrue(hA.coordinator.runColdStartCleanup().isSuccess)
+        val attemptA = hA.coordinator.authorizeSignInAttempt().getOrNull()!!
         val tokenA = hA.coordinator.commitSignIn(
-            1, "100001-a".toByteArray(), 1L, "X-APPLE-WEBAUTH-TOKEN=\"A\"".toByteArray(), "client-a",
+            attemptA, 1, "100001-a".toByteArray(), 1L, "X-APPLE-WEBAUTH-TOKEN=\"A\"".toByteArray(), "client-a",
         ).getOrNull()!!
 
         val key = TrustedMediaAssetKey.create("drain-asset", MediaVariantKind.THUMBNAIL)!!

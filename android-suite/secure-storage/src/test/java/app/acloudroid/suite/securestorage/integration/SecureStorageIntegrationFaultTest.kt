@@ -119,13 +119,17 @@ class SecureStorageIntegrationFaultTest {
         dsid: String,
         generation: Long,
         cookie: String = "X-APPLE-WEBAUTH-TOKEN=\"SYNTH_ONLY_$generation\"",
-    ): IntegrationResult<ActiveSessionToken> = coordinator.commitSignIn(
-        regionWireCode = SessionRegion.GLOBAL.wireCode,
-        dsidUtf8 = dsid.toByteArray(Charsets.UTF_8),
-        generation = generation,
-        cookieHeaderUtf8 = cookie.toByteArray(Charsets.UTF_8),
-        clientId = "550e8400-e29b-41d4-a716-446655440000",
-    )
+    ): IntegrationResult<ActiveSessionToken> {
+        val attemptId = coordinator.authorizeSignInAttempt().getOrNull() ?: SignInAttemptId(1L)
+        return coordinator.commitSignIn(
+            attemptId = attemptId,
+            regionWireCode = SessionRegion.GLOBAL.wireCode,
+            dsidUtf8 = dsid.toByteArray(Charsets.UTF_8),
+            generation = generation,
+            cookieHeaderUtf8 = cookie.toByteArray(Charsets.UTF_8),
+            clientId = "550e8400-e29b-41d4-a716-446655440000",
+        )
+    }
 
     private fun syntheticPng(payloadSize: Int = 64): ByteArray {
         val out = ByteArray(payloadSize.coerceAtLeast(16))

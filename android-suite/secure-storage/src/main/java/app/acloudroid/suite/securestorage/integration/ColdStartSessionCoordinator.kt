@@ -276,10 +276,13 @@ class ColdStartSessionCoordinator internal constructor(
     /**
      * Commits an explicit fresh sign-in into the Android Keystore session store.
      *
-     * Requires the gate to be in [LifecycleGateState.READY_FOR_SIGN_IN] with verified clean
-     * on-disk state. To refresh cookies on an already-active session, use [updateActiveSession].
+     * Requires the gate to be in [LifecycleGateState.READY_FOR_SIGN_IN], verified clean on-disk
+     * state, AND a matching mandatory [attemptId] previously issued by [authorizeSignInAttempt].
+     * No un-bound initial sign-in bypass is permitted. To refresh cookies on an already-active
+     * session, use [updateActiveSession].
      */
     fun commitSignIn(
+        attemptId: SignInAttemptId,
         regionWireCode: Byte,
         dsidUtf8: ByteArray,
         generation: Long,
@@ -295,12 +298,12 @@ class ColdStartSessionCoordinator internal constructor(
                 return IntegrationResult.Failure(IntegrationErrorCode.OWNER_CONFLICT)
             }
             return commitSignInLocked(
+                requiredAttemptId = attemptId,
                 regionWireCode = regionWireCode,
                 dsidUtf8 = dsidUtf8,
                 generation = generation,
                 cookieHeaderUtf8 = cookieHeaderUtf8,
                 clientId = clientId,
-                requireArmedAttempt = false,
             )
         } finally {
             lifecycleLock.unlock()
@@ -358,6 +361,15 @@ class ColdStartSessionCoordinator internal constructor(
      *   invalidation/quarantine ([NativeSaveOutcome.QUARANTINED_UNCERTAIN]).
      * - `CLOSED_COLD_START` / `CLEANUP_PENDING`: proven no-commit unchanged.
      */
+    /**
+     * Legacy 5-arg native save entrypoint (without `attemptId`):
+     * - In `READY_FOR_SIGN_IN`: ALWAYS fails closed ([NativeSaveOutcome.PROVEN_NO_COMMIT_UNCHANGED])!
+     *   Initial sign-in MUST use [saveInitialSignInForAttemptFromNativeBoundary] with a mandatory
+     *   unique [SignInAttemptId] so a cancelled-before-commit attempt can never hijack a newer attempt.
+     * - In `ACTIVE_SESSION`: runs [updateActiveSessionLocked] strictly on the exact authoritative
+     *   session binding without changing UI epoch.
+     * - In `CLOSED_COLD_START` / `CLEANUP_PENDING`: fails closed unchanged.
+     */
     internal fun saveSessionFromNativeBoundary(
         regionWireCode: Byte,
         dsidUtf8: ByteArray,
@@ -374,17 +386,6 @@ class ColdStartSessionCoordinator internal constructor(
                 return NativeSaveOutcome.QUARANTINED_UNCERTAIN
             }
             return when (snapshot.state) {
-                LifecycleGateState.READY_FOR_SIGN_IN -> mapCommitOutcome(
-                    commitSignInLocked(
-                        regionWireCode = regionWireCode,
-                        dsidUtf8 = dsidUtf8,
-                        generation = generation,
-                        cookieHeaderUtf8 = cookieHeaderUtf8,
-                        clientId = clientId,
-                        requireArmedAttempt = true,
-                        requiredAttemptId = null,
-                    ),
-                )
                 LifecycleGateState.ACTIVE_SESSION -> mapActiveUpdateOutcome(
                     updateActiveSessionLocked(
                         regionWireCode = regionWireCode,
@@ -395,6 +396,7 @@ class ColdStartSessionCoordinator internal constructor(
                         expectedEpoch = null,
                     ),
                 )
+                LifecycleGateState.READY_FOR_SIGN_IN,
                 LifecycleGateState.CLOSED_COLD_START,
                 LifecycleGateState.CLEANUP_PENDING,
                 -> NativeSaveOutcome.PROVEN_NO_COMMIT_UNCHANGED
@@ -432,13 +434,12 @@ class ColdStartSessionCoordinator internal constructor(
             }
             return mapCommitOutcome(
                 commitSignInLocked(
+                    requiredAttemptId = attemptId,
                     regionWireCode = regionWireCode,
                     dsidUtf8 = dsidUtf8,
                     generation = generation,
                     cookieHeaderUtf8 = cookieHeaderUtf8,
                     clientId = clientId,
-                    requireArmedAttempt = true,
-                    requiredAttemptId = attemptId,
                 ),
             )
         } finally {
@@ -681,13 +682,12 @@ class ColdStartSessionCoordinator internal constructor(
     }
 
     private fun commitSignInLocked(
+        requiredAttemptId: SignInAttemptId,
         regionWireCode: Byte,
         dsidUtf8: ByteArray,
         generation: Long,
         cookieHeaderUtf8: ByteArray,
         clientId: String,
-        requireArmedAttempt: Boolean,
-        requiredAttemptId: SignInAttemptId? = null,
     ): IntegrationResult<ActiveSessionToken> {
         when (snapshot.state) {
             LifecycleGateState.CLOSED_COLD_START ->
@@ -699,31 +699,26 @@ class ColdStartSessionCoordinator internal constructor(
             LifecycleGateState.READY_FOR_SIGN_IN -> Unit
         }
 
-        if (requireArmedAttempt) {
-            val armed = authorizedSignInAttempt
-            if (armed == null ||
-                armed.ownerIncarnation != authorityLease.incarnation ||
-                armed.readyEpoch != snapshot.epoch
-            ) {
-                return IntegrationResult.Failure(IntegrationErrorCode.STALE_EPOCH)
-            }
-            if (requiredAttemptId != null && armed.id != requiredAttemptId) {
-                return IntegrationResult.Failure(IntegrationErrorCode.STALE_EPOCH)
-            }
-            if (armed.expectedRegionWireCode != null && armed.expectedRegionWireCode != regionWireCode) {
-                return IntegrationResult.Failure(IntegrationErrorCode.GENERATION_MISMATCH)
-            }
-            if (armed.expectedGeneration != null && armed.expectedGeneration != generation) {
-                return IntegrationResult.Failure(IntegrationErrorCode.GENERATION_MISMATCH)
-            }
-            if (armed.expectedClientId != null && armed.expectedClientId != clientId) {
-                return IntegrationResult.Failure(IntegrationErrorCode.GENERATION_MISMATCH)
-            }
-            // Reject any generation already retired within this coordinator incarnation so a late
-            // callback from a logged-out account can never hijack a newly authorized sign-in attempt.
-            if (retiredSessionGenerations.contains(generation)) {
-                return IntegrationResult.Failure(IntegrationErrorCode.STALE_EPOCH)
-            }
+        val armed = authorizedSignInAttempt
+        if (armed == null ||
+            armed.id != requiredAttemptId ||
+            armed.ownerIncarnation != authorityLease.incarnation ||
+            armed.readyEpoch != snapshot.epoch
+        ) {
+            return IntegrationResult.Failure(IntegrationErrorCode.STALE_EPOCH)
+        }
+        if (armed.expectedRegionWireCode != null && armed.expectedRegionWireCode != regionWireCode) {
+            return IntegrationResult.Failure(IntegrationErrorCode.GENERATION_MISMATCH)
+        }
+        if (armed.expectedGeneration != null && armed.expectedGeneration != generation) {
+            return IntegrationResult.Failure(IntegrationErrorCode.GENERATION_MISMATCH)
+        }
+        if (armed.expectedClientId != null && armed.expectedClientId != clientId) {
+            return IntegrationResult.Failure(IntegrationErrorCode.GENERATION_MISMATCH)
+        }
+        // Reject any generation already retired within this coordinator incarnation.
+        if (retiredSessionGenerations.contains(generation)) {
+            return IntegrationResult.Failure(IntegrationErrorCode.STALE_EPOCH)
         }
 
         var commitDurablyConfirmed = false

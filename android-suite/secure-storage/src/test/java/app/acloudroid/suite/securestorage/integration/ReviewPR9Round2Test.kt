@@ -96,11 +96,12 @@ class ReviewPR9Round2Test {
         openHarness("r2-hijack").use { h ->
             assertEquals(NativeCallbackStatus.OK, h.nativeCallback.completeCleanup())
 
-            // A authorizes and saves gen=1.
-            assertTrue(h.coordinator.authorizeSignInAttempt().isSuccess)
+            // A authorizes and saves gen=1 via mandatory attempt-bound entrypoint.
+            val attemptA = h.coordinator.authorizeSignInAttempt().getOrNull()!!
             assertEquals(
                 NativeCallbackStatus.OK,
-                h.nativeCallback.saveAtomic(
+                h.nativeCallback.saveAtomicForAttempt(
+                    attemptId = attemptA,
                     regionCode = 1,
                     generation = 1L,
                     dsid = "100001-synth-a".toByteArray(),
@@ -125,9 +126,9 @@ class ReviewPR9Round2Test {
             )
 
             // B authorizes a new sign-in attempt (even without pinning expectedGeneration!).
-            assertTrue(h.coordinator.authorizeSignInAttempt().isSuccess)
+            val attemptB = h.coordinator.authorizeSignInAttempt().getOrNull()!!
 
-            // Late A save gen=1 AFTER B authorizes -> MUST be WRITE_FAILED and NOT hijack B's attempt!
+            // Late A legacy saveAtomic AFTER B authorizes -> MUST fail closed (WRITE_FAILED) and NOT hijack B!
             val lateDsid = "100001-synth-a".toByteArray()
             val lateCookie = "X-APPLE-WEBAUTH-TOKEN=\"SYNTH_A_LATE2\"".toByteArray()
             val lateClient = "client-a".toByteArray()
@@ -152,10 +153,11 @@ class ReviewPR9Round2Test {
                 ),
             )
 
-            // B's armed attempt was NOT consumed; B's save gen=2 succeeds cleanly!
+            // B's armed attempt was NOT consumed; B's attempt-bound save gen=2 succeeds cleanly!
             assertEquals(
                 NativeCallbackStatus.OK,
-                h.nativeCallback.saveAtomic(
+                h.nativeCallback.saveAtomicForAttempt(
+                    attemptId = attemptB,
                     regionCode = 1,
                     generation = 2L,
                     dsid = "200002-synth-b".toByteArray(),
@@ -165,6 +167,109 @@ class ReviewPR9Round2Test {
             )
             assertEquals(LifecycleGateState.ACTIVE_SESSION, h.coordinator.currentSnapshot().state)
             assertEquals(AccountGeneration(2L), h.coordinator.currentSnapshot().activeGeneration)
+        }
+    }
+
+    @Test
+    fun cancelledBeforeCommitAttemptACannotHijackNewlyAuthorizedAttemptBAndRepeatAAfterLegitBFailsClosed() {
+        openHarness("r2-cancel-a-then-b").use { h ->
+            assertEquals(NativeCallbackStatus.OK, h.nativeCallback.completeCleanup())
+
+            // 1) Account A authorizes attemptA, then cancels BEFORE any commit (gen=1 never committed!).
+            val attemptA = h.coordinator.authorizeSignInAttempt().getOrNull()!!
+            assertTrue(h.coordinator.cancelSignInAttempt(attemptA).isSuccess)
+
+            // 2) Account B authorizes attemptB.
+            val attemptB = h.coordinator.authorizeSignInAttempt().getOrNull()!!
+
+            // 3) Late A tries legacy saveAtomic, attempt-bound saveAtomicForAttempt(attemptA),
+            //    and saveAtomicActiveRefresh -> ALL MUST fail closed (WRITE_FAILED) & zeroize inputs!
+            run {
+                val d = "100001-synth-a".toByteArray()
+                val c = "X-APPLE-WEBAUTH-TOKEN=\"A_LEGACY\"".toByteArray()
+                val cl = "client-a".toByteArray()
+                assertEquals(NativeCallbackStatus.WRITE_FAILED, h.nativeCallback.saveAtomic(1, 1L, d, c, cl))
+                assertTrue(d.all { it == 0.toByte() })
+                assertTrue(c.all { it == 0.toByte() })
+                assertTrue(cl.all { it == 0.toByte() })
+            }
+            run {
+                val d = "100001-synth-a".toByteArray()
+                val c = "X-APPLE-WEBAUTH-TOKEN=\"A_ATTEMPT\"".toByteArray()
+                val cl = "client-a".toByteArray()
+                assertEquals(
+                    NativeCallbackStatus.WRITE_FAILED,
+                    h.nativeCallback.saveAtomicForAttempt(attemptA, 1, 1L, d, c, cl),
+                )
+                assertTrue(d.all { it == 0.toByte() })
+                assertTrue(c.all { it == 0.toByte() })
+                assertTrue(cl.all { it == 0.toByte() })
+            }
+            run {
+                val d = "100001-synth-a".toByteArray()
+                val c = "X-APPLE-WEBAUTH-TOKEN=\"A_REFRESH\"".toByteArray()
+                val cl = "client-a".toByteArray()
+                assertEquals(
+                    NativeCallbackStatus.WRITE_FAILED,
+                    h.nativeCallback.saveAtomicActiveRefresh(1, 1L, d, c, cl),
+                )
+                assertTrue(d.all { it == 0.toByte() })
+                assertTrue(c.all { it == 0.toByte() })
+                assertTrue(cl.all { it == 0.toByte() })
+            }
+            assertEquals(LifecycleGateState.READY_FOR_SIGN_IN, h.coordinator.currentSnapshot().state)
+
+            // 4) Legitimate B signs in with attemptB (even with same generation=1!) -> OK!
+            assertEquals(
+                NativeCallbackStatus.OK,
+                h.nativeCallback.saveAtomicForAttempt(
+                    attemptId = attemptB,
+                    regionCode = 1,
+                    generation = 1L,
+                    dsid = "200002-synth-b".toByteArray(),
+                    cookieHeader = "X-APPLE-WEBAUTH-TOKEN=\"B_V1\"".toByteArray(),
+                    clientId = "client-b".toByteArray(),
+                ),
+            )
+            val epochB = h.coordinator.currentSnapshot().epoch
+            assertEquals(LifecycleGateState.ACTIVE_SESSION, h.coordinator.currentSnapshot().state)
+
+            // 5) Repeat late A AFTER legitimate B is active -> ALL MUST fail closed (WRITE_FAILED)
+            //    without touching B's active session, cookies, or UI epoch!
+            assertEquals(
+                NativeCallbackStatus.WRITE_FAILED,
+                h.nativeCallback.saveAtomicForAttempt(
+                    attemptA, 1, 1L, "100001-synth-a".toByteArray(), "X-APPLE-WEBAUTH-TOKEN=\"A_REPEAT\"".toByteArray(), "client-a".toByteArray(),
+                ),
+            )
+            assertEquals(
+                NativeCallbackStatus.WRITE_FAILED,
+                h.nativeCallback.saveAtomic(
+                    1, 1L, "100001-synth-a".toByteArray(), "X-APPLE-WEBAUTH-TOKEN=\"A_REPEAT2\"".toByteArray(), "client-a".toByteArray(),
+                ),
+            )
+            assertEquals(
+                NativeCallbackStatus.WRITE_FAILED,
+                h.nativeCallback.saveAtomicActiveRefresh(
+                    1, 1L, "100001-synth-a".toByteArray(), "X-APPLE-WEBAUTH-TOKEN=\"A_REPEAT3\"".toByteArray(), "client-a".toByteArray(),
+                ),
+            )
+            assertEquals(epochB, h.coordinator.currentSnapshot().epoch)
+            h.store.load().getOrNull()!!.use { rec ->
+                assertTrue(rec.cookieHeader.contentEqualsConstantTime("X-APPLE-WEBAUTH-TOKEN=\"B_V1\"".toByteArray()))
+            }
+
+            // 6) Legitimate B active refresh succeeds without changing UI epoch.
+            assertEquals(
+                NativeCallbackStatus.OK,
+                h.nativeCallback.saveAtomicActiveRefresh(
+                    1, 1L, "200002-synth-b".toByteArray(), "X-APPLE-WEBAUTH-TOKEN=\"B_V2\"".toByteArray(), "client-b".toByteArray(),
+                ),
+            )
+            assertEquals(epochB, h.coordinator.currentSnapshot().epoch)
+            h.store.load().getOrNull()!!.use { rec ->
+                assertTrue(rec.cookieHeader.contentEqualsConstantTime("X-APPLE-WEBAUTH-TOKEN=\"B_V2\"".toByteArray()))
+            }
         }
     }
 
@@ -245,8 +350,9 @@ class ReviewPR9Round2Test {
         )
         openHarness("r2-same-key-quota", quota = strictQuota).use { h ->
             assertTrue(h.coordinator.runColdStartCleanup().isSuccess)
+            val attempt = h.coordinator.authorizeSignInAttempt().getOrNull()!!
             val token = h.coordinator.commitSignIn(
-                1, "100001-a".toByteArray(), 1L, "X-APPLE-WEBAUTH-TOKEN=\"A\"".toByteArray(), "client-a",
+                attempt, 1, "100001-a".toByteArray(), 1L, "X-APPLE-WEBAUTH-TOKEN=\"A\"".toByteArray(), "client-a",
             ).getOrNull()!!
 
             // Commit 60-byte PNG at key K.
@@ -324,8 +430,9 @@ class ReviewPR9Round2Test {
     fun confirmRustPublishedRejectsNoRenameCrossLeaseDoubleConfirmAndPreservesOldTarget() {
         openHarness("r2-lease-proof").use { h ->
             assertTrue(h.coordinator.runColdStartCleanup().isSuccess)
+            val attempt = h.coordinator.authorizeSignInAttempt().getOrNull()!!
             val token = h.coordinator.commitSignIn(
-                1, "100001-a".toByteArray(), 1L, "X-APPLE-WEBAUTH-TOKEN=\"A\"".toByteArray(), "client-a",
+                attempt, 1, "100001-a".toByteArray(), 1L, "X-APPLE-WEBAUTH-TOKEN=\"A\"".toByteArray(), "client-a",
             ).getOrNull()!!
 
             // Commit old 64-byte PNG at key K.
@@ -454,8 +561,9 @@ class ReviewPR9Round2Test {
     fun logoutRemainsCleanupPendingUntilInFlightNativeWriterDrains() {
         openHarness("r2-logout-drain", closeDrainTimeoutMillis = 50L).use { h ->
             assertTrue(h.coordinator.runColdStartCleanup().isSuccess)
+            val attemptA = h.coordinator.authorizeSignInAttempt().getOrNull()!!
             val tokenA = h.coordinator.commitSignIn(
-                1, "100001-a".toByteArray(), 1L, "X-APPLE-WEBAUTH-TOKEN=\"A\"".toByteArray(), "client-a",
+                attemptA, 1, "100001-a".toByteArray(), 1L, "X-APPLE-WEBAUTH-TOKEN=\"A\"".toByteArray(), "client-a",
             ).getOrNull()!!
 
             val inFlightLease = h.mediaCache.acquireStagingLease(
@@ -489,12 +597,12 @@ class ReviewPR9Round2Test {
                 assertEquals(LifecycleGateState.READY_FOR_SIGN_IN, h.coordinator.currentSnapshot().state)
                 assertEquals(IntegrationResult.Success(true), h.coordinator.isSignInAllowed())
 
-                // Fresh sign-in for Account B now succeeds cleanly.
-                assertTrue(h.coordinator.authorizeSignInAttempt().isSuccess)
+                // Fresh sign-in for Account B now succeeds cleanly via attempt-bound entrypoint.
+                val attemptB = h.coordinator.authorizeSignInAttempt().getOrNull()!!
                 assertEquals(
                     NativeCallbackStatus.OK,
-                    h.nativeCallback.saveAtomic(
-                        1, 2L, "200002-b".toByteArray(), "X-APPLE-WEBAUTH-TOKEN=\"B\"".toByteArray(), "client-b".toByteArray(),
+                    h.nativeCallback.saveAtomicForAttempt(
+                        attemptB, 1, 2L, "200002-b".toByteArray(), "X-APPLE-WEBAUTH-TOKEN=\"B\"".toByteArray(), "client-b".toByteArray(),
                     ),
                 )
             } finally {

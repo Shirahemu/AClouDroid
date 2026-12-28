@@ -191,12 +191,12 @@ class SessionStoreNativeCallbackAdapterTest {
             }
 
             // Accepted minimum boundary: 1 byte ASCII.
-            assertTrue(coordinator.authorizeSignInAttempt().isSuccess)
+            val attempt1 = coordinator.authorizeSignInAttempt().getOrNull()!!
             run {
                 val id1 = "Z".toByteArray(Charsets.UTF_8)
                 assertEquals(
                     NativeCallbackStatus.OK,
-                    callback.saveAtomic(SessionRegion.GLOBAL.wireCode.toInt(), 1L, validDsid(), validCookie(), id1),
+                    callback.saveAtomicForAttempt(attempt1, SessionRegion.GLOBAL.wireCode.toInt(), 1L, validDsid(), validCookie(), id1),
                 )
                 assertAllZero("clientId(len=1)", id1)
                 store.load().getOrNull()!!.use { rec ->
@@ -207,7 +207,7 @@ class SessionStoreNativeCallbackAdapterTest {
             // Logout & prepare for exact 64-byte boundary with mixed case, digits, '-', '_'.
             assertEquals(NativeCallbackStatus.OK, callback.markCleanupPending())
             assertEquals(NativeCallbackStatus.OK, callback.completeCleanup())
-            assertTrue(coordinator.authorizeSignInAttempt().isSuccess)
+            val attempt2 = coordinator.authorizeSignInAttempt().getOrNull()!!
 
             val exact64 = "Aa09_-Bb18_-Cc27_-Dd36_-Ee45_-Ff54_-Gg63_-Hh72_-Ii81_-Jj90_-Kk12"
             assertEquals(64, exact64.length)
@@ -215,7 +215,7 @@ class SessionStoreNativeCallbackAdapterTest {
                 val id64 = exact64.toByteArray(Charsets.UTF_8)
                 assertEquals(
                     NativeCallbackStatus.OK,
-                    callback.saveAtomic(SessionRegion.GLOBAL.wireCode.toInt(), 2L, validDsid(), validCookie(), id64),
+                    callback.saveAtomicForAttempt(attempt2, SessionRegion.GLOBAL.wireCode.toInt(), 2L, validDsid(), validCookie(), id64),
                 )
                 assertAllZero("clientId(len=64)", id64)
                 // Preserved verbatim: exact length 64, no case-folding or normalization.
@@ -273,7 +273,7 @@ class SessionStoreNativeCallbackAdapterTest {
 
             assertEquals(NativeCallbackStatus.OK, callback.completeCleanup())
             assertEquals(NativeCallbackStatus.CLEANUP_NOT_PENDING, callback.isCleanupPending())
-            assertTrue(coordinator.authorizeSignInAttempt().isSuccess)
+            val attemptId = coordinator.authorizeSignInAttempt().getOrNull()!!
 
             // 2) Early reject: invalid regionCode -> WRITE_FAILED + inputs zeroized.
             run {
@@ -282,7 +282,7 @@ class SessionStoreNativeCallbackAdapterTest {
                 val clientId = validClientId()
                 assertEquals(
                     NativeCallbackStatus.WRITE_FAILED,
-                    callback.saveAtomic(99, 1L, dsid, cookie, clientId),
+                    callback.saveAtomicForAttempt(attemptId, 99, 1L, dsid, cookie, clientId),
                 )
                 assertAllZero("dsid(bad-region)", dsid)
                 assertAllZero("cookie(bad-region)", cookie)
@@ -296,7 +296,7 @@ class SessionStoreNativeCallbackAdapterTest {
                 val clientId = validClientId()
                 assertEquals(
                     NativeCallbackStatus.WRITE_FAILED,
-                    callback.saveAtomic(1, -1L, dsid, cookie, clientId),
+                    callback.saveAtomicForAttempt(attemptId, 1, -1L, dsid, cookie, clientId),
                 )
                 assertAllZero("dsid(neg-gen)", dsid)
                 assertAllZero("cookie(neg-gen)", cookie)
@@ -310,7 +310,7 @@ class SessionStoreNativeCallbackAdapterTest {
                 val clientId65 = ByteArray(65) { 'a'.code.toByte() }
                 assertEquals(
                     NativeCallbackStatus.WRITE_FAILED,
-                    callback.saveAtomic(1, 1L, dsid, cookie, clientId65),
+                    callback.saveAtomicForAttempt(attemptId, 1, 1L, dsid, cookie, clientId65),
                 )
                 assertAllZero("dsid(clientId-65)", dsid)
                 assertAllZero("cookie(clientId-65)", cookie)
@@ -327,7 +327,7 @@ class SessionStoreNativeCallbackAdapterTest {
                 val clientId = validClientId()
                 assertEquals(
                     NativeCallbackStatus.OK,
-                    callback.saveAtomic(SessionRegion.GLOBAL.wireCode.toInt(), 7L, dsid, cookie, clientId),
+                    callback.saveAtomicForAttempt(attemptId, SessionRegion.GLOBAL.wireCode.toInt(), 7L, dsid, cookie, clientId),
                 )
                 assertAllZero("dsid(success)", dsid)
                 assertAllZero("cookie(success)", cookie)
@@ -375,7 +375,7 @@ class SessionStoreNativeCallbackAdapterTest {
         coordinator.use {
             val callback = KeystoreNativeCallbackAdapter(coordinator, adapter)
             assertEquals(NativeCallbackStatus.OK, callback.completeCleanup())
-            assertTrue(coordinator.authorizeSignInAttempt().isSuccess)
+            val attemptId = coordinator.authorizeSignInAttempt().getOrNull()!!
 
             // Inject post-rename directory fsync failure -> COMMIT_UNCERTAIN + CLEANUP_PENDING + zeroized.
             storeFileOps.failPostRenameFsyncForFileName =
@@ -385,7 +385,7 @@ class SessionStoreNativeCallbackAdapterTest {
             val clientId = validClientId()
             assertEquals(
                 NativeCallbackStatus.COMMIT_UNCERTAIN,
-                callback.saveAtomic(SessionRegion.GLOBAL.wireCode.toInt(), 1L, dsid, cookie, clientId),
+                callback.saveAtomicForAttempt(attemptId, SessionRegion.GLOBAL.wireCode.toInt(), 1L, dsid, cookie, clientId),
             )
             assertAllZero("dsid(commit-uncertain)", dsid)
             assertAllZero("cookie(commit-uncertain)", cookie)
@@ -458,7 +458,7 @@ class SessionStoreNativeCallbackAdapterTest {
         coordinator.use {
             val callback = KeystoreNativeCallbackAdapter(coordinator, throwingBridge)
             assertEquals(NativeCallbackStatus.OK, callback.completeCleanup())
-            assertTrue(coordinator.authorizeSignInAttempt().isSuccess)
+            val attemptId = coordinator.authorizeSignInAttempt().getOrNull()!!
 
             // Throwable during saveAtomic -> COMMIT_UNCERTAIN + CLEANUP_PENDING + zeroized.
             val dsid = validDsid()
@@ -466,7 +466,7 @@ class SessionStoreNativeCallbackAdapterTest {
             val clientId = validClientId()
             assertEquals(
                 NativeCallbackStatus.COMMIT_UNCERTAIN,
-                callback.saveAtomic(SessionRegion.GLOBAL.wireCode.toInt(), 1L, dsid, cookie, clientId),
+                callback.saveAtomicForAttempt(attemptId, SessionRegion.GLOBAL.wireCode.toInt(), 1L, dsid, cookie, clientId),
             )
             assertAllZero("dsid(throwable)", dsid)
             assertAllZero("cookie(throwable)", cookie)
@@ -537,14 +537,14 @@ class SessionStoreNativeCallbackAdapterTest {
             val callback = KeystoreNativeCallbackAdapter(coordinator, reentrantBridge)
             callbackRef = callback
             assertEquals(NativeCallbackStatus.OK, callback.completeCleanup())
-            assertTrue(coordinator.authorizeSignInAttempt().isSuccess)
+            val attemptId = coordinator.authorizeSignInAttempt().getOrNull()!!
 
             val outerDsid = validDsid()
             val outerCookie = validCookie()
             val outerClientId = validClientId()
             assertEquals(
                 NativeCallbackStatus.OK,
-                callback.saveAtomic(1, 1L, outerDsid, outerCookie, outerClientId),
+                callback.saveAtomicForAttempt(attemptId, 1, 1L, outerDsid, outerCookie, outerClientId),
             )
 
             // Reentrant calls all failed closed with exact expected codes/tags:
