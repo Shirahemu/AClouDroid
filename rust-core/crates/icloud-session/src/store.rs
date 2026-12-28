@@ -72,6 +72,7 @@ struct InMemoryState {
     record: Option<StoredSessionRecord>,
     cleanup_pending: bool,
     fail_next_save: bool,
+    fail_next_save_uncertain: bool,
     fail_next_mark_cleanup: bool,
     fail_next_cleanup: bool,
 }
@@ -90,11 +91,21 @@ impl InMemorySessionStore {
         Self::default()
     }
 
-    /// Test helper: causes the next [`SessionStore::save_atomic`] call to fail without
-    /// modifying any previously committed record.
+    /// Test helper: causes the next [`SessionStore::save_atomic`] call to fail with
+    /// [`SessionStoreError::WriteFailed`] (known-no-commit) without modifying any previously
+    /// committed record.
     pub fn fail_next_save(&self) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.fail_next_save = true;
+        }
+    }
+
+    /// Test helper: causes the next [`SessionStore::save_atomic`] call to overwrite the
+    /// durable slot (simulating a rename whose post-commit `fsync`/confirmation failed) and
+    /// return [`SessionStoreError::CommitUncertain`].
+    pub fn fail_next_save_uncertain(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.fail_next_save_uncertain = true;
         }
     }
 
@@ -144,6 +155,10 @@ impl SessionStore for InMemorySessionStore {
             .try_clone()
             .map_err(|_| SessionStoreError::WriteFailed)?;
         guard.record = Some(cloned);
+        if guard.fail_next_save_uncertain {
+            guard.fail_next_save_uncertain = false;
+            return Err(SessionStoreError::CommitUncertain);
+        }
         Ok(())
     }
 

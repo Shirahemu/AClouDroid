@@ -24,8 +24,16 @@
 //!   transport stream, and prevents stale local state commits, but cannot un-send bytes
 //!   already transmitted onto the network or undo server-side side effects already processed.
 
+use std::cell::Cell;
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+thread_local! {
+    /// Tracks nested [`PublishPermit`] guards held on the current OS thread so re-entering
+    /// any `SessionHandle` transition method while holding a permit fails closed with
+    /// `SessionError::Conflict` instead of self-deadlocking on `publish_gate.write()`.
+    static ACTIVE_PUBLISH_PERMITS: Cell<usize> = const { Cell::new(0) };
+}
 
 use bytes::Bytes;
 use icloud_policy::{RequestScope, ValidatedUrl, validate};
@@ -39,7 +47,7 @@ use tokio::sync::watch;
 use crate::client::{SessionHttpClient, SessionHttpResponse};
 use crate::cookies::{COOKIE_WEBAUTH_HSA_TRUST, CookieSet};
 use crate::endpoints::{Dsid, ServiceEndpoints, parse_and_validate_setup_response};
-use crate::error::SessionError;
+use crate::error::{SessionError, SessionStoreError};
 use crate::store::{SessionStore, StoredSessionRecord};
 
 const CLIENT_BUILD_NUMBER: &str = "2422Hotfix23";
@@ -104,6 +112,91 @@ impl fmt::Debug for SessionBinding {
         f.debug_struct("SessionBinding")
             .field("dsid", &self.dsid)
             .field("generation", &self.generation)
+            .finish()
+    }
+}
+
+/// Atomic point-in-time snapshot of an active session captured under a single `state` lock.
+///
+/// Guarantees that `summary`, `binding`, `endpoints`, and `client_id` belong to the exact
+/// same session generation and account, preventing split-read races during concurrent
+/// `establish`, `restore_from_store`, `refresh`, or `logout`.
+#[derive(Clone)]
+pub struct ActiveSessionSnapshot {
+    pub summary: SessionSummary,
+    pub binding: SessionBinding,
+    pub endpoints: ServiceEndpoints,
+    pub client_id: String,
+}
+
+impl fmt::Debug for ActiveSessionSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ActiveSessionSnapshot")
+            .field("summary", &self.summary)
+            .field("binding", &self.binding)
+            .field("endpoints", &self.endpoints)
+            .field("client_id_len", &self.client_id.len())
+            .finish()
+    }
+}
+
+/// Scoped RAII permit proving that `binding` was active and `cancel` was uncancelled when
+/// acquired, while holding the shared `publish_gate` read lock until dropped.
+///
+/// # Non-Reentrancy & Lock-Order Contract
+/// - Global lock order: `publish_gate` -> `state` -> `store`.
+/// - Hold ONLY across the final synchronous local publication step (e.g., atomic file rename
+///   or bounded in-memory handle registration) — NEVER across `.await`, network I/O, or
+///   streaming reads (`!Send` by construction via `RwLockReadGuard`).
+/// - Re-entering any [`SessionHandle`] transition method (`establish`, `logout`, `retry_cleanup`,
+///   etc.) on the same thread while holding a `PublishPermit` fails closed with
+///   [`SessionError::Conflict`] instead of deadlocking.
+pub struct PublishPermit<'a> {
+    _guard: RwLockReadGuard<'a, ()>,
+    binding: SessionBinding,
+}
+
+impl PublishPermit<'_> {
+    /// Returns the verified active `(dsid, generation)` binding covered by this permit.
+    pub fn binding(&self) -> &SessionBinding {
+        &self.binding
+    }
+}
+
+impl Drop for PublishPermit<'_> {
+    fn drop(&mut self) {
+        ACTIVE_PUBLISH_PERMITS.with(|depth| {
+            depth.set(depth.get().saturating_sub(1));
+        });
+    }
+}
+
+impl fmt::Debug for PublishPermit<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PublishPermit")
+            .field("binding", &self.binding)
+            .finish()
+    }
+}
+
+/// Opaque handle returned by [`SessionHandle::begin_logout_local`] representing a
+/// locally-committed logout (in `CleanupPending` with secrets cleared and operations
+/// cancelled) ready for asynchronous remote best-effort logout and cleanup completion via
+/// [`SessionHandle::finish_logout`].
+///
+/// Redacts all sensitive fields in `Debug`.
+pub struct PendingLogout {
+    cleanup_epoch: u64,
+    logout_snapshot: Option<(Region, String, SecretValue)>,
+    marker_result: Result<(), SessionStoreError>,
+}
+
+impl fmt::Debug for PendingLogout {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingLogout")
+            .field("cleanup_epoch", &self.cleanup_epoch)
+            .field("has_remote_snapshot", &self.logout_snapshot.is_some())
+            .field("marker_persisted", &self.marker_result.is_ok())
             .finish()
     }
 }
@@ -188,6 +281,13 @@ impl SessionState {
 struct SessionInner<C, S> {
     client: Arc<C>,
     store: Arc<S>,
+    /// Synchronizes bounded final publication (`try_commit_bound`, shared read lock)
+    /// against session lifecycle transitions (`establish`, `logout`, revocation, restore
+    /// commit, cleanup; exclusive write lock).
+    ///
+    /// Global lock order: `publish_gate` -> `state` -> `store`. Never held across `.await`,
+    /// network I/O, or streaming reads.
+    publish_gate: RwLock<()>,
     state: Mutex<SessionState>,
 }
 
@@ -299,6 +399,7 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
             inner: Arc::new(SessionInner {
                 client,
                 store,
+                publish_gate: RwLock::new(()),
                 state: Mutex::new(SessionState {
                     kind,
                     region,
@@ -349,6 +450,45 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
         }
     }
 
+    /// Returns an atomic snapshot (`summary`, `binding`, `endpoints`, `client_id`) captured
+    /// under a single `state` lock, failing closed with the exact lifecycle error if inactive.
+    pub fn active_snapshot(&self) -> Result<ActiveSessionSnapshot, SessionError> {
+        let guard = self
+            .inner
+            .state
+            .lock()
+            .map_err(|_| SessionError::Conflict)?;
+        match guard.kind {
+            SessionStateKind::CleanupPending => return Err(SessionError::CleanupPending),
+            SessionStateKind::Expired => return Err(SessionError::SessionExpired),
+            SessionStateKind::SignedOut | SessionStateKind::LoggedOut => {
+                return Err(SessionError::NotAuthenticated);
+            }
+            SessionStateKind::Active => {}
+        }
+        let Some(dsid) = guard.dsid.clone() else {
+            return Err(SessionError::NotAuthenticated);
+        };
+        Ok(ActiveSessionSnapshot {
+            summary: guard.summary(),
+            binding: SessionBinding::new(dsid, guard.generation),
+            endpoints: guard.endpoints.clone(),
+            client_id: guard.client_id.clone(),
+        })
+    }
+
+    /// Acquires the exclusive transition write lock on `publish_gate`, failing closed with
+    /// [`SessionError::Conflict`] if the current thread already holds a [`PublishPermit`].
+    fn acquire_transition_write_lock(&self) -> Result<RwLockWriteGuard<'_, ()>, SessionError> {
+        if ACTIVE_PUBLISH_PERMITS.with(|depth| depth.get() > 0) {
+            return Err(SessionError::Conflict);
+        }
+        self.inner
+            .publish_gate
+            .write()
+            .map_err(|_| SessionError::Conflict)
+    }
+
     /// Establishes an active session from a validated [`SessionSeed`] (produced by
     /// `icloud-auth` after `/setup/ws/1/accountLogin`).
     ///
@@ -363,6 +503,7 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
             return Err(SessionError::InvalidValidationResponse);
         }
 
+        let _publish_guard = self.acquire_transition_write_lock()?;
         let mut guard = self
             .inner
             .state
@@ -393,7 +534,9 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
         };
 
         // Persist atomically before mutating active session state.
-        self.inner.store.save_atomic(&record)?;
+        // `WriteFailed` (known-no-commit) preserves prior state; `CommitUncertain` immediately
+        // invalidates epoch/binding, clears secrets, cancels operations, and enters CleanupPending.
+        self.save_atomic_or_fail_closed_locked(&mut guard, &record)?;
 
         // Cancel any stale in-flight refresh or account operations from a prior session.
         guard.cancel_active_operations();
@@ -539,7 +682,8 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
             return self.invalidate_stale_restore_if_current(restore_epoch, &cancel);
         }
 
-        // Single lock order (state -> store) with strict cancellation and epoch checks before commit.
+        // Single lock order (publish_gate -> state -> store) with strict cancellation and epoch checks before commit.
+        let _publish_guard = self.acquire_transition_write_lock()?;
         let mut guard = self
             .inner
             .state
@@ -571,7 +715,7 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
                 cookie_header: serialized,
                 client_id: record.client_id.clone(),
             };
-            self.inner.store.save_atomic(&updated)?;
+            self.save_atomic_or_fail_closed_locked(&mut guard, &updated)?;
         }
 
         guard.epoch = guard.epoch.saturating_add(1);
@@ -759,6 +903,7 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
         match response.status {
             200 => {}
             401 | 421 => {
+                let _publish_guard = self.acquire_transition_write_lock()?;
                 let mut guard = self
                     .inner
                     .state
@@ -785,6 +930,7 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
             return Err(SessionError::AccountMismatch);
         }
 
+        let _publish_guard = self.acquire_transition_write_lock()?;
         let mut guard = self
             .inner
             .state
@@ -828,7 +974,7 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
                 cookie_header: serialized,
                 client_id: guard.client_id.clone(),
             };
-            self.inner.store.save_atomic(&record)?;
+            self.save_atomic_or_fail_closed_locked(&mut guard, &record)?;
             guard.cookies = next_cookies;
         }
 
@@ -862,6 +1008,41 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
         body: RequestBody,
         cancel: CancellationToken,
     ) -> Result<SessionHttpResponse, SessionError> {
+        self.execute_account_request_inner(binding, method, raw_url, body, None, cancel)
+            .await
+    }
+
+    /// Executes an authenticated account request with an explicit `max_response_bytes` limit
+    /// enforced on [`icloud_transport::Request`] **before** the response body is buffered.
+    pub async fn execute_account_request_bounded(
+        &self,
+        binding: &SessionBinding,
+        method: Method,
+        raw_url: &str,
+        body: RequestBody,
+        max_response_bytes: u64,
+        cancel: CancellationToken,
+    ) -> Result<SessionHttpResponse, SessionError> {
+        self.execute_account_request_inner(
+            binding,
+            method,
+            raw_url,
+            body,
+            Some(max_response_bytes),
+            cancel,
+        )
+        .await
+    }
+
+    async fn execute_account_request_inner(
+        &self,
+        binding: &SessionBinding,
+        method: Method,
+        raw_url: &str,
+        body: RequestBody,
+        max_response_bytes: Option<u64>,
+        cancel: CancellationToken,
+    ) -> Result<SessionHttpResponse, SessionError> {
         if cancel.is_cancelled() {
             return Err(SessionError::Cancelled);
         }
@@ -886,7 +1067,7 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
 
         let validated_url = validate(raw_url, RequestScope::Session(region))?;
         let req_cancel = CancellationToken::new();
-        let request = Request::builder(method, validated_url.clone())
+        let mut builder = Request::builder(method, validated_url.clone())
             .header(SafeHeaderName::UserAgent, DEFAULT_USER_AGENT)?
             .header(SafeHeaderName::Accept, "*/*")?
             .credentials(
@@ -895,8 +1076,11 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
                     .with_region_origin(true),
             )
             .body(body)
-            .cancellation(req_cancel.clone())
-            .build()?;
+            .cancellation(req_cancel.clone());
+        if let Some(limit) = max_response_bytes {
+            builder = builder.max_response_bytes(limit)?;
+        }
+        let request = builder.build()?;
 
         let response = tokio::select! {
             biased;
@@ -917,6 +1101,7 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
             return Err(SessionError::RegionMismatch);
         }
 
+        let _publish_guard = self.acquire_transition_write_lock()?;
         let mut guard = self
             .inner
             .state
@@ -953,7 +1138,7 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
                     cookie_header: serialized,
                     client_id: guard.client_id.clone(),
                 };
-                self.inner.store.save_atomic(&record)?;
+                self.save_atomic_or_fail_closed_locked(&mut guard, &record)?;
                 guard.cookies = next_cookies;
             }
         }
@@ -961,11 +1146,87 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
         Ok(response)
     }
 
+    /// Acquires a scoped, `!Send` [`PublishPermit`] proving `binding` is active and `cancel`
+    /// is uncancelled while holding `publish_gate.read()` against concurrent session
+    /// transitions (`logout`, `401`/`421` revocation, `establish`/switch, restore commit, and
+    /// cleanup).
+    ///
+    /// Replaces arbitrary callback execution under the gate: callers hold the returned permit
+    /// strictly across the final synchronous local publication step (e.g., atomic rename or
+    /// bounded handle-table update), never across `.await`, network I/O, or streaming reads.
+    /// Re-entering any [`SessionHandle`] transition method on the same thread while holding
+    /// the permit fails closed with [`SessionError::Conflict`].
+    pub fn acquire_publish_permit(
+        &self,
+        binding: &SessionBinding,
+        cancel: &CancellationToken,
+    ) -> Result<PublishPermit<'_>, SessionError> {
+        if cancel.is_cancelled() {
+            return Err(SessionError::Cancelled);
+        }
+
+        let publish_guard = self
+            .inner
+            .publish_gate
+            .read()
+            .map_err(|_| SessionError::Conflict)?;
+
+        if cancel.is_cancelled() {
+            return Err(SessionError::Cancelled);
+        }
+
+        {
+            let guard = self
+                .inner
+                .state
+                .lock()
+                .map_err(|_| SessionError::Conflict)?;
+            verify_active_binding(&guard, binding)?;
+        }
+
+        ACTIVE_PUBLISH_PERMITS.with(|depth| {
+            depth.set(depth.get().saturating_add(1));
+        });
+
+        Ok(PublishPermit {
+            _guard: publish_guard,
+            binding: binding.clone(),
+        })
+    }
+
+    /// Persists `record` while holding `publish_gate.write()` + `state.lock()`.
+    ///
+    /// - `SessionStoreError::WriteFailed` (known-no-commit): previous durable state is proven
+    ///   unchanged; leaves in-memory state untouched.
+    /// - `SessionStoreError::CommitUncertain`: durable state cannot be proven; immediately
+    ///   cancels active operations, bumps `epoch`, clears in-memory secrets/endpoints, enters
+    ///   `CleanupPending`, best-effort marks store cleanup pending, and returns the structured
+    ///   persistence error.
+    fn save_atomic_or_fail_closed_locked(
+        &self,
+        guard: &mut SessionState,
+        record: &StoredSessionRecord,
+    ) -> Result<(), SessionError> {
+        match self.inner.store.save_atomic(record) {
+            Ok(()) => Ok(()),
+            Err(SessionStoreError::CommitUncertain) => {
+                guard.cancel_active_operations();
+                guard.epoch = guard.epoch.saturating_add(1);
+                guard.clear_secrets();
+                guard.kind = SessionStateKind::CleanupPending;
+                let _ = self.inner.store.mark_cleanup_pending();
+                Err(SessionError::Storage(SessionStoreError::CommitUncertain))
+            }
+            Err(err) => Err(SessionError::Storage(err)),
+        }
+    }
+
     fn invalidate_stale_restore_if_current(
         &self,
         restore_epoch: u64,
         cancel: &CancellationToken,
     ) -> Result<SessionSummary, SessionError> {
+        let _publish_guard = self.acquire_transition_write_lock()?;
         let mut guard = self
             .inner
             .state
@@ -1022,43 +1283,61 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
             .build()?)
     }
 
-    /// Signs out of the session:
-    /// 1. Under `state` lock (single lock order `state` -> `store`), immediately cancels all
-    ///    in-flight refresh/account operations, bumps `epoch`, clears/zeroizes local secrets,
-    ///    transitions to `CleanupPending`, and persists the durable cleanup marker.
-    ///    **Even if persisting the marker fails**, local state is already cleared and remains
-    ///    in `CleanupPending` (blocking new auth, requests, and restore).
-    /// 2. Performs a best-effort `POST /setup/ws/1/logout?trustBrowsers=false&allBrowsers=false`
-    ///    using the snapshotted cookies.
-    /// 3. Completes cleanup scoped to `cleanup_epoch` via [`Self::retry_cleanup_at_epoch`].
-    pub async fn logout(&self, cancel: CancellationToken) -> Result<(), SessionError> {
-        let (cleanup_epoch, logout_snapshot, marker_result) = {
-            let mut guard = self
-                .inner
-                .state
-                .lock()
-                .map_err(|_| SessionError::Conflict)?;
+    /// Executes Phase 1 of logout synchronously under `publish_gate.write()` + `state.lock()`:
+    /// immediately cancels all in-flight refresh/account operations, bumps `epoch`,
+    /// clears/zeroizes local secrets, transitions to `CleanupPending`, and persists the durable
+    /// cleanup marker.
+    ///
+    /// Callers that synchronize outer facade locks with session transitions can invoke
+    /// `begin_logout_local` while holding their synchronous transition lock, drop that lock,
+    /// and then `.await` [`Self::finish_logout`] without any `std::sync::Mutex` held across
+    /// `.await` and with zero race window against concurrent `establish()`.
+    pub fn begin_logout_local(&self) -> Result<PendingLogout, SessionError> {
+        let _publish_guard = self.acquire_transition_write_lock()?;
+        let mut guard = self
+            .inner
+            .state
+            .lock()
+            .map_err(|_| SessionError::Conflict)?;
 
-            let snapshot = if guard.cookies.has_auth_token() {
-                guard
-                    .cookies
-                    .to_cookie_header()
-                    .ok()
-                    .flatten()
-                    .map(|cookie| (guard.region, guard.client_id.clone(), cookie))
-            } else {
-                None
-            };
-
-            guard.cancel_active_operations();
-            guard.epoch = guard.epoch.saturating_add(1);
-            let cleanup_epoch = guard.epoch;
-            guard.clear_secrets();
-            guard.kind = SessionStateKind::CleanupPending;
-
-            let marker_result = self.inner.store.mark_cleanup_pending();
-            (cleanup_epoch, snapshot, marker_result)
+        let logout_snapshot = if guard.cookies.has_auth_token() {
+            guard
+                .cookies
+                .to_cookie_header()
+                .ok()
+                .flatten()
+                .map(|cookie| (guard.region, guard.client_id.clone(), cookie))
+        } else {
+            None
         };
+
+        guard.cancel_active_operations();
+        guard.epoch = guard.epoch.saturating_add(1);
+        let cleanup_epoch = guard.epoch;
+        guard.clear_secrets();
+        guard.kind = SessionStateKind::CleanupPending;
+
+        let marker_result = self.inner.store.mark_cleanup_pending();
+        Ok(PendingLogout {
+            cleanup_epoch,
+            logout_snapshot,
+            marker_result,
+        })
+    }
+
+    /// Executes Phase 2 of logout asynchronously: performs the best-effort
+    /// `POST /setup/ws/1/logout?trustBrowsers=false&allBrowsers=false` using the snapshotted
+    /// cookies and completes cleanup scoped strictly to `pending.cleanup_epoch`.
+    pub async fn finish_logout(
+        &self,
+        pending: PendingLogout,
+        cancel: CancellationToken,
+    ) -> Result<(), SessionError> {
+        let PendingLogout {
+            cleanup_epoch,
+            logout_snapshot,
+            marker_result,
+        } = pending;
 
         if let Some((region, client_id, cookie_header)) = logout_snapshot
             && !cancel.is_cancelled()
@@ -1095,6 +1374,13 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
         self.retry_cleanup_at_epoch(Some(cleanup_epoch))
     }
 
+    /// Signs out of the session by running [`Self::begin_logout_local`] followed by
+    /// [`Self::finish_logout`].
+    pub async fn logout(&self, cancel: CancellationToken) -> Result<(), SessionError> {
+        let pending = self.begin_logout_local()?;
+        self.finish_logout(pending, cancel).await
+    }
+
     /// Retries completing a pending logout cleanup marker when in `CleanupPending`.
     ///
     /// Scoped under the `state` lock (`state` -> `store`): if the session is no longer in
@@ -1105,6 +1391,7 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
     }
 
     fn retry_cleanup_at_epoch(&self, expected_epoch: Option<u64>) -> Result<(), SessionError> {
+        let _publish_guard = self.acquire_transition_write_lock()?;
         let mut guard = self
             .inner
             .state

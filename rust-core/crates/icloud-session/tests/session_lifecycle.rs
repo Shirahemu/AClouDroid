@@ -149,6 +149,8 @@ fn immediate_resp(
             Ok(SessionHttpResponse {
                 status,
                 final_scope: scope,
+                content_type: None,
+                retry_after_secs: None,
                 set_cookies: secrets,
                 body: Bytes::from_static(body),
             })
@@ -452,6 +454,8 @@ async fn staged_restore_never_exposes_credentials_before_validation_and_handles_
                 Ok(SessionHttpResponse {
                     status: 200,
                     final_scope: RequestScope::Session(Region::Global),
+                    content_type: None,
+                    retry_after_secs: None,
                     set_cookies: vec![],
                     body: Bytes::from_static(b"{}"),
                 })
@@ -644,6 +648,8 @@ async fn single_flight_refresh_rotates_cookies_and_recovers_after_aborted_leader
                 Ok(SessionHttpResponse {
                     status: 200,
                     final_scope: RequestScope::Session(Region::Global),
+                    content_type: None,
+                    retry_after_secs: None,
                     set_cookies: vec![],
                     body: Bytes::from_static(b"{}"),
                 })
@@ -657,6 +663,8 @@ async fn single_flight_refresh_rotates_cookies_and_recovers_after_aborted_leader
                 Ok(SessionHttpResponse {
                     status: 200,
                     final_scope: RequestScope::Session(Region::Global),
+                    content_type: None,
+                    retry_after_secs: None,
                     set_cookies: vec![SecretValue::new(
                         "X-APPLE-WEBAUTH-TOKEN=\"tok-rotated-2\"; Domain=.icloud.com; Path=/; Secure",
                     )?],
@@ -724,6 +732,8 @@ async fn logout_during_in_flight_refresh_prevents_session_resurrection() -> Test
             Ok(SessionHttpResponse {
                 status: 200,
                 final_scope: RequestScope::Session(Region::Global),
+                content_type: None,
+                retry_after_secs: None,
                 set_cookies: vec![SecretValue::new(
                     "X-APPLE-WEBAUTH-TOKEN=resurrected; Domain=.icloud.com; Path=/; Secure",
                 )?],
@@ -771,6 +781,8 @@ async fn account_execution_cancels_on_account_switch_and_prevents_stale_commit()
             Ok(SessionHttpResponse {
                 status: 200,
                 final_scope: RequestScope::Session(Region::Global),
+                content_type: None,
+                retry_after_secs: None,
                 set_cookies: vec![SecretValue::new(
                     "X-APPLE-WEBAUTH-TOKEN=stale-account-1; Domain=.icloud.com; Path=/; Secure",
                 )?],
@@ -890,6 +902,8 @@ async fn caller_cancellation_before_commit_prevents_restore_and_account_commit()
                 Ok(SessionHttpResponse {
                     status: 200,
                     final_scope: RequestScope::Session(Region::Global),
+                    content_type: None,
+                    retry_after_secs: None,
                     set_cookies: vec![SecretValue::new(
                         "X-APPLE-WEBAUTH-TOKEN=tok-rotated-restore; Domain=.icloud.com; Path=/; Secure",
                     )?],
@@ -905,6 +919,8 @@ async fn caller_cancellation_before_commit_prevents_restore_and_account_commit()
                 Ok(SessionHttpResponse {
                     status: 200,
                     final_scope: RequestScope::Session(Region::Global),
+                    content_type: None,
+                    retry_after_secs: None,
                     set_cookies: vec![SecretValue::new(
                         "X-APPLE-WEBAUTH-TOKEN=tok-rotated-acct; Domain=.icloud.com; Path=/; Secure",
                     )?],
@@ -977,6 +993,8 @@ async fn root_auth_deletion_on_200_and_401_421_atomically_revoke_cancel_parallel
                 Ok(SessionHttpResponse {
                     status: 200,
                     final_scope: RequestScope::Session(Region::Global),
+                    content_type: None,
+                    retry_after_secs: None,
                     set_cookies: vec![],
                     body: Bytes::from_static(b"{}"),
                 })
@@ -1129,6 +1147,8 @@ async fn refresh_200_auth_deletion_revokes_and_stale_401_after_account_switch_ne
                 Ok(SessionHttpResponse {
                     status: 401,
                     final_scope: RequestScope::Session(Region::Global),
+                    content_type: None,
+                    retry_after_secs: None,
                     set_cookies: vec![],
                     body: Bytes::from_static(b"{}"),
                 })
@@ -1165,5 +1185,441 @@ async fn refresh_200_auth_deletion_revokes_and_stale_401_after_account_switch_ne
     );
     let persisted = store.load()?.ok_or("account 3 record must remain intact")?;
     assert_eq!(persisted.dsid.as_str(), "333333");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn publish_permit_linearizes_against_transitions_and_rejects_same_thread_reentrancy()
+-> TestResult {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    #[derive(Clone, Copy)]
+    enum Transition {
+        Logout,
+        Revoke401,
+        Switch,
+    }
+
+    for transition in [
+        Transition::Logout,
+        Transition::Revoke401,
+        Transition::Switch,
+    ] {
+        let client = Arc::new(ScriptedTransport::new(match transition {
+            Transition::Logout => vec![immediate_resp(
+                200,
+                RequestScope::Session(Region::Global),
+                vec![],
+                b"{}",
+            )],
+            Transition::Revoke401 => vec![immediate_resp(
+                401,
+                RequestScope::Session(Region::Global),
+                vec![],
+                b"{}",
+            )],
+            Transition::Switch => vec![],
+        }));
+
+        let store = Arc::new(InMemorySessionStore::new());
+        let handle = SessionHandle::new(Region::Global, client, store)?;
+        handle.establish(synthetic_seed(Region::Global, "111111", "tok-1")?)?;
+        let binding = handle.active_binding().ok_or("expected active binding")?;
+
+        // Pre-cancelled token never acquires a PublishPermit.
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert_eq!(
+            handle.acquire_publish_permit(&binding, &cancelled).err(),
+            Some(SessionError::Cancelled)
+        );
+
+        // Same-thread re-entrancy into transition methods while holding a PublishPermit
+        // MUST fail closed with SessionError::Conflict instead of deadlocking!
+        {
+            let permit = handle.acquire_publish_permit(&binding, &CancellationToken::new())?;
+            assert_eq!(permit.binding(), &binding);
+            assert_eq!(
+                handle.establish(synthetic_seed(Region::Global, "333333", "tok-reentrant")?),
+                Err(SessionError::Conflict)
+            );
+            assert_eq!(handle.retry_cleanup(), Err(SessionError::Conflict));
+        }
+
+        // Park while holding PublishPermit; verify concurrent transition blocks until permit drops.
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let published = Arc::new(AtomicBool::new(false));
+        let published_c = Arc::clone(&published);
+
+        let h_pub = handle.clone();
+        let b_pub = binding.clone();
+        let pub_task = tokio::task::spawn_blocking(move || -> Result<(), SessionError> {
+            let _permit = h_pub.acquire_publish_permit(&b_pub, &CancellationToken::new())?;
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(2));
+            published_c.store(true, Ordering::SeqCst);
+            Ok(())
+        });
+
+        tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(2)))
+            .await??;
+
+        let h_tr = handle.clone();
+        let b_tr = binding.clone();
+        let seed_b = synthetic_seed(Region::Global, "222222", "tok-2")?;
+        let mut tr_task = tokio::spawn(async move {
+            match transition {
+                Transition::Logout => {
+                    let _ = h_tr.logout(CancellationToken::new()).await;
+                }
+                Transition::Revoke401 => {
+                    let _ = h_tr
+                        .execute_account_request(
+                            &b_tr,
+                            Method::Get,
+                            "https://p12-drivews.icloud.com/item",
+                            RequestBody::Empty,
+                            CancellationToken::new(),
+                        )
+                        .await;
+                }
+                Transition::Switch => {
+                    let _ = h_tr.establish(seed_b);
+                }
+            }
+        });
+
+        // Transition MUST wait for the in-progress PublishPermit to drop.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut tr_task)
+                .await
+                .is_err(),
+            "session transition must not complete while PublishPermit is held"
+        );
+        assert!(!published.load(Ordering::SeqCst));
+
+        // Release permit; publication completes strictly before transition commits.
+        let _ = release_tx.send(());
+        assert_eq!(pub_task.await?, Ok(()));
+        assert!(published.load(Ordering::SeqCst));
+        tr_task.await?;
+
+        // Subsequent stale acquire_publish_permit with old binding fails closed.
+        assert!(
+            handle
+                .acquire_publish_permit(&binding, &CancellationToken::new())
+                .is_err()
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn active_snapshot_and_bounded_account_request_propagate_typed_metadata_and_pre_read_limit()
+-> TestResult {
+    let client = Arc::new(ScriptedTransport::new(vec![
+        Box::new(|req| {
+            Box::pin(async move {
+                // Verify max_response_bytes is configured on Request BEFORE reading body.
+                let dbg = format!("{req:?}");
+                assert!(dbg.contains("4096"), "expected 4096 limit in {dbg}");
+                Ok(SessionHttpResponse {
+                    status: 429,
+                    final_scope: RequestScope::Session(Region::Global),
+                    content_type: Some("application/json".to_owned()),
+                    retry_after_secs: Some(30),
+                    set_cookies: vec![],
+                    body: Bytes::from_static(br#"{"serverErrorCode":"THROTTLED"}"#),
+                })
+            })
+        }),
+        Box::new(|req| {
+            Box::pin(async move {
+                let dbg = format!("{req:?}");
+                assert!(dbg.contains("128"), "expected 128 limit in {dbg}");
+                // Simulate transport enforcing max_response_bytes before buffering full body.
+                Err(icloud_transport::TransportError::ResponseTooLarge)
+            })
+        }),
+    ]));
+
+    let store = Arc::new(InMemorySessionStore::new());
+    let handle = SessionHandle::new(Region::Global, client, store)?;
+    assert_eq!(
+        handle.active_snapshot().err(),
+        Some(SessionError::NotAuthenticated)
+    );
+
+    let seed = synthetic_seed(Region::Global, "111111", "tok-1")?;
+    let expected_client_id = seed.client_id.clone();
+    handle.establish(seed)?;
+
+    let snap = handle.active_snapshot()?;
+    assert_eq!(snap.summary.state, SessionStateKind::Active);
+    assert_eq!(snap.binding.dsid().as_str(), "111111");
+    assert_eq!(snap.binding.generation(), 1);
+    assert_eq!(snap.client_id, expected_client_id);
+    assert!(snap.endpoints.ck_database.is_some());
+
+    let resp = handle
+        .execute_account_request_bounded(
+            &snap.binding,
+            Method::Post,
+            "https://p12-ckdatabasews.icloud.com/database/1/com.apple.photos.cloud/production/private/zones/list",
+            RequestBody::json(Bytes::from_static(b"{}")),
+            4096,
+            CancellationToken::new(),
+        )
+        .await?;
+    assert_eq!(resp.status, 429);
+    assert_eq!(resp.content_type.as_deref(), Some("application/json"));
+    assert_eq!(resp.retry_after_secs, Some(30));
+
+    let limit_err = handle
+        .execute_account_request_bounded(
+            &snap.binding,
+            Method::Post,
+            "https://p12-ckdatabasews.icloud.com/database/1/com.apple.photos.cloud/production/private/zones/list",
+            RequestBody::json(Bytes::from_static(b"{}")),
+            128,
+            CancellationToken::new(),
+        )
+        .await
+        .err();
+    assert_eq!(
+        limit_err,
+        Some(SessionError::Transport(
+            icloud_transport::TransportError::ResponseTooLarge
+        ))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn write_failed_preserves_active_while_commit_uncertain_invalidates_and_recovers()
+-> TestResult {
+    let parallel_started = Arc::new(Notify::new());
+    let parallel_started_c = Arc::clone(&parallel_started);
+    let parallel_release = Arc::new(Notify::new());
+    let parallel_release_c = Arc::clone(&parallel_release);
+
+    let stale_refresh_started = Arc::new(Notify::new());
+    let stale_refresh_started_c = Arc::clone(&stale_refresh_started);
+    let stale_refresh_release = Arc::new(Notify::new());
+    let stale_refresh_release_c = Arc::clone(&stale_refresh_release);
+
+    let client = Arc::new(ScriptedTransport::new(vec![
+        // 1. execute_account_request cookie rotation with pre-rename WriteFailed.
+        immediate_resp(
+            200,
+            RequestScope::Session(Region::Global),
+            vec!["X-APPLE-WEBAUTH-TOKEN=tok-rot-fail; Domain=.icloud.com; Path=/; Secure"],
+            b"{\"ok\":true}",
+        ),
+        // 2. Parallel in-flight account request that must be cancelled by CommitUncertain.
+        Box::new(move |_req| {
+            Box::pin(async move {
+                parallel_started_c.notify_one();
+                parallel_release_c.notified().await;
+                Ok(SessionHttpResponse {
+                    status: 200,
+                    final_scope: RequestScope::Session(Region::Global),
+                    content_type: None,
+                    retry_after_secs: None,
+                    set_cookies: vec![],
+                    body: Bytes::from_static(b"{}"),
+                })
+            })
+        }),
+        // 3. execute_account_request cookie rotation triggering CommitUncertain.
+        immediate_resp(
+            200,
+            RequestScope::Session(Region::Global),
+            vec!["X-APPLE-WEBAUTH-TOKEN=tok-rot-uncertain; Domain=.icloud.com; Path=/; Secure"],
+            b"{\"ok\":true}",
+        ),
+        // 4. Stale refresh from epoch A that returns rotated cookie AFTER switch to epoch B.
+        Box::new(move |_req| {
+            Box::pin(async move {
+                stale_refresh_started_c.notify_one();
+                stale_refresh_release_c.notified().await;
+                Ok(SessionHttpResponse {
+                    status: 200,
+                    final_scope: RequestScope::Session(Region::Global),
+                    content_type: None,
+                    retry_after_secs: None,
+                    set_cookies: vec![SecretValue::new(
+                        "X-APPLE-WEBAUTH-TOKEN=tok-stale-rot; Domain=.icloud.com; Path=/; Secure",
+                    )?],
+                    body: Bytes::from_static(
+                        br#"{"dsInfo":{"dsid":"444444"},"webservices":{"ckdatabasews":{"url":"https://p12-ckdatabasews.icloud.com"}}}"#,
+                    ),
+                })
+            })
+        }),
+    ]));
+
+    let store = Arc::new(InMemorySessionStore::new());
+    let handle = SessionHandle::new(Region::Global, client, Arc::clone(&store))?;
+    handle.establish(synthetic_seed(Region::Global, "111111", "tok-1")?)?;
+    let binding1 = handle.active_binding().ok_or("expected binding1")?;
+
+    // 1. Pre-rename WriteFailed on account switch leaves Active account 1 and durable record untouched.
+    store.fail_next_save();
+    assert_eq!(
+        handle.establish(synthetic_seed(Region::Global, "222222", "tok-2")?),
+        Err(SessionError::Storage(SessionStoreError::WriteFailed))
+    );
+    assert_eq!(handle.summary().state, SessionStateKind::Active);
+    assert_eq!(handle.active_binding(), Some(binding1.clone()));
+    let stored = store.load()?.ok_or("account 1 record must remain intact")?;
+    assert_eq!(stored.dsid.as_str(), "111111");
+    assert!(stored.cookie_header.expose_secret().contains("tok-1"));
+
+    // 2. Pre-rename WriteFailed on execute_account_request cookie rotation preserves Active.
+    store.fail_next_save();
+    assert_eq!(
+        handle
+            .execute_account_request(
+                &binding1,
+                Method::Get,
+                "https://p12-drivews.icloud.com/item",
+                RequestBody::Empty,
+                CancellationToken::new(),
+            )
+            .await
+            .err(),
+        Some(SessionError::Storage(SessionStoreError::WriteFailed))
+    );
+    assert_eq!(handle.summary().state, SessionStateKind::Active);
+    assert_eq!(handle.active_binding(), Some(binding1.clone()));
+
+    // 3. CommitUncertain on execute_account_request invalidates Active session, cancels parallel
+    //    in-flight request, clears secrets/endpoints, enters CleanupPending, and blocks new ops.
+    let h_par = handle.clone();
+    let b_par = binding1.clone();
+    let par_task = tokio::spawn(async move {
+        h_par
+            .execute_account_request(
+                &b_par,
+                Method::Get,
+                "https://p12-drivews.icloud.com/parallel",
+                RequestBody::Empty,
+                CancellationToken::new(),
+            )
+            .await
+    });
+    parallel_started.notified().await;
+
+    store.fail_next_save_uncertain();
+    assert_eq!(
+        handle
+            .execute_account_request(
+                &binding1,
+                Method::Get,
+                "https://p12-drivews.icloud.com/rotate",
+                RequestBody::Empty,
+                CancellationToken::new(),
+            )
+            .await
+            .err(),
+        Some(SessionError::Storage(SessionStoreError::CommitUncertain))
+    );
+    assert_eq!(handle.summary().state, SessionStateKind::CleanupPending);
+    assert!(handle.active_binding().is_none());
+    assert!(handle.endpoints().is_none());
+    assert!(store.is_cleanup_pending()?);
+
+    parallel_release.notify_one();
+    assert_eq!(
+        par_task.await?.err(),
+        Some(SessionError::SessionInvalidated)
+    );
+
+    // Blocked until retry_cleanup succeeds.
+    assert_eq!(
+        handle.establish(synthetic_seed(Region::Global, "333333", "tok-3")?),
+        Err(SessionError::CleanupPending)
+    );
+    assert_eq!(
+        handle.restore_from_store(CancellationToken::new()).await,
+        Err(SessionError::CleanupPending)
+    );
+
+    // Recovery via retry_cleanup -> LoggedOut.
+    handle.retry_cleanup()?;
+    assert_eq!(handle.summary().state, SessionStateKind::LoggedOut);
+    assert!(!store.is_cleanup_pending()?);
+
+    // 4. CommitUncertain on staged establish (from LoggedOut) never publishes Active and enters CleanupPending.
+    store.fail_next_save_uncertain();
+    assert_eq!(
+        handle.establish(synthetic_seed(Region::Global, "333333", "tok-3")?),
+        Err(SessionError::Storage(SessionStoreError::CommitUncertain))
+    );
+    assert_eq!(handle.summary().state, SessionStateKind::CleanupPending);
+    assert!(handle.active_binding().is_none());
+    handle.retry_cleanup()?;
+    assert_eq!(handle.summary().state, SessionStateKind::LoggedOut);
+
+    // 5. Late failure / rotation of old epoch never destroys a newer established epoch.
+    handle.establish(synthetic_seed(Region::Global, "444444", "tok-4")?)?;
+    let h_ref = handle.clone();
+    let stale_ref_task = tokio::spawn(async move { h_ref.refresh(CancellationToken::new()).await });
+    stale_refresh_started.notified().await;
+
+    // Switch to account 5 (new epoch) while account 4's refresh is in flight.
+    handle.establish(synthetic_seed(Region::Global, "555555", "tok-5")?)?;
+    // Arm CommitUncertain on store: stale refresh MUST reject by epoch BEFORE calling save_atomic!
+    store.fail_next_save_uncertain();
+    stale_refresh_release.notify_one();
+
+    assert_eq!(stale_ref_task.await?, Err(SessionError::SessionInvalidated));
+    assert_eq!(handle.summary().state, SessionStateKind::Active);
+    assert_eq!(
+        handle.account_dsid().as_ref().map(Dsid::as_str),
+        Some("555555")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn begin_logout_local_blocks_establish_before_finish_logout_polled() -> TestResult {
+    let client = Arc::new(ScriptedTransport::new(vec![immediate_resp(
+        200,
+        RequestScope::Session(Region::Global),
+        vec![],
+        b"{}",
+    )]));
+    let store = Arc::new(InMemorySessionStore::new());
+    let handle = SessionHandle::new(Region::Global, client, Arc::clone(&store))?;
+    handle.establish(synthetic_seed(Region::Global, "111111", "tok-1")?)?;
+
+    // Synchronous Phase 1 immediately transitions to CleanupPending and clears secrets.
+    let pending = handle.begin_logout_local()?;
+    assert_eq!(handle.summary().state, SessionStateKind::CleanupPending);
+    assert!(handle.active_binding().is_none());
+    assert!(store.is_cleanup_pending()?);
+    assert!(!format!("{pending:?}").contains("tok-1"));
+
+    // Any establish() racing before finish_logout() is polled MUST fail closed with CleanupPending.
+    assert_eq!(
+        handle.establish(synthetic_seed(Region::Global, "222222", "tok-2")?),
+        Err(SessionError::CleanupPending)
+    );
+
+    // Phase 2 completes remote best-effort logout and scoped cleanup -> LoggedOut.
+    handle
+        .finish_logout(pending, CancellationToken::new())
+        .await?;
+    assert_eq!(handle.summary().state, SessionStateKind::LoggedOut);
+    assert!(!store.is_cleanup_pending()?);
+
+    // New establish succeeds cleanly after finish_logout completes.
+    handle.establish(synthetic_seed(Region::Global, "222222", "tok-2")?)?;
+    assert_eq!(handle.summary().state, SessionStateKind::Active);
     Ok(())
 }
