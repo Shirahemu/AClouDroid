@@ -78,6 +78,9 @@ private data class AuthorizedSignInAttempt(
     val id: SignInAttemptId,
     val ownerIncarnation: OwnerIncarnation,
     val readyEpoch: LifecycleEpoch,
+    val expectedRegionWireCode: Byte? = null,
+    val expectedGeneration: Long? = null,
+    val expectedClientId: String? = null,
 )
 
 /**
@@ -115,6 +118,7 @@ class ColdStartSessionCoordinator internal constructor(
     private val lifecycleLock = ReentrantLock()
     private val coordinatorMarkerFile = File(stateDir, COORDINATOR_CLEANUP_MARKER_NAME)
     private val signInAttemptCounter = AtomicLong(1L)
+    private val retiredSessionGenerations = HashSet<Long>()
     private var activeBinding: ActiveSessionBinding? = null
     private var authorizedSignInAttempt: AuthorizedSignInAttempt? = null
 
@@ -137,14 +141,22 @@ class ColdStartSessionCoordinator internal constructor(
     override fun currentSnapshot(): LifecycleGateSnapshot = snapshot
 
     /**
-     * Authorizes a single explicit fresh sign-in attempt on the current `(ownerIncarnation, readyEpoch)`.
+     * Authorizes a single explicit fresh sign-in attempt on the current `(ownerIncarnation, readyEpoch)`,
+     * superseding any previously armed attempt.
      *
-     * Consumed on commit and automatically cleared on logout, cleanup, quarantine, or close so a
-     * late native refresh callback after logout can NEVER be mistaken for a new sign-in.
+     * Optional [expectedRegionWireCode], [expectedGeneration], and [expectedClientId] further pin
+     * the authorized attempt so a stale callback cannot hijack it. Consumed on commit and
+     * automatically cleared on cancel, logout, cleanup, quarantine, or close.
      */
     fun authorizeSignInAttempt(
         expectedEpoch: LifecycleEpoch? = null,
+        expectedRegionWireCode: Byte? = null,
+        expectedGeneration: Long? = null,
+        expectedClientId: String? = null,
     ): IntegrationResult<SignInAttemptId> {
+        if (expectedGeneration != null && expectedGeneration < 0L) {
+            return IntegrationResult.Failure(IntegrationErrorCode.INVALID_INPUT)
+        }
         lifecycleLock.lock()
         try {
             if (!isAuthoritativeOwnerLocked()) {
@@ -168,8 +180,33 @@ class ColdStartSessionCoordinator internal constructor(
                 id = attemptId,
                 ownerIncarnation = authorityLease.incarnation,
                 readyEpoch = snapshot.epoch,
+                expectedRegionWireCode = expectedRegionWireCode,
+                expectedGeneration = expectedGeneration,
+                expectedClientId = expectedClientId,
             )
             return IntegrationResult.Success(attemptId)
+        } finally {
+            lifecycleLock.unlock()
+        }
+    }
+
+    /**
+     * Explicitly cancels an armed sign-in attempt (e.g., cancelled or superseded 2FA).
+     * If [attemptId] is provided and does not match the currently armed attempt, this is a no-op
+     * returning [IntegrationErrorCode.STALE_EPOCH] so a stale cancellation cannot cancel a newer attempt.
+     */
+    fun cancelSignInAttempt(attemptId: SignInAttemptId? = null): IntegrationResult<Unit> {
+        lifecycleLock.lock()
+        try {
+            if (!isAuthoritativeOwnerLocked()) {
+                return IntegrationResult.Failure(IntegrationErrorCode.OWNER_CONFLICT)
+            }
+            val armed = authorizedSignInAttempt
+            if (attemptId != null && (armed == null || armed.id != attemptId)) {
+                return IntegrationResult.Failure(IntegrationErrorCode.STALE_EPOCH)
+            }
+            authorizedSignInAttempt = null
+            return IntegrationResult.Success(Unit)
         } finally {
             lifecycleLock.unlock()
         }
@@ -337,51 +374,27 @@ class ColdStartSessionCoordinator internal constructor(
                 return NativeSaveOutcome.QUARANTINED_UNCERTAIN
             }
             return when (snapshot.state) {
-                LifecycleGateState.READY_FOR_SIGN_IN -> {
-                    when (
-                        val res = commitSignInLocked(
-                            regionWireCode = regionWireCode,
-                            dsidUtf8 = dsidUtf8,
-                            generation = generation,
-                            cookieHeaderUtf8 = cookieHeaderUtf8,
-                            clientId = clientId,
-                            requireArmedAttempt = true,
-                        )
-                    ) {
-                        is IntegrationResult.Success -> NativeSaveOutcome.COMMITTED
-                        is IntegrationResult.Failure -> when (res.error) {
-                            IntegrationErrorCode.SESSION_WRITE_FAILED,
-                            IntegrationErrorCode.INVALID_INPUT,
-                            IntegrationErrorCode.GATE_CLOSED,
-                            IntegrationErrorCode.GENERATION_MISMATCH,
-                            IntegrationErrorCode.STALE_EPOCH,
-                            -> NativeSaveOutcome.PROVEN_NO_COMMIT_UNCHANGED
-                            else -> NativeSaveOutcome.QUARANTINED_UNCERTAIN
-                        }
-                    }
-                }
-                LifecycleGateState.ACTIVE_SESSION -> {
-                    when (
-                        val res = updateActiveSessionLocked(
-                            regionWireCode = regionWireCode,
-                            dsidUtf8 = dsidUtf8,
-                            generation = generation,
-                            cookieHeaderUtf8 = cookieHeaderUtf8,
-                            clientId = clientId,
-                            expectedEpoch = null,
-                        )
-                    ) {
-                        is IntegrationResult.Success -> NativeSaveOutcome.COMMITTED
-                        is IntegrationResult.Failure -> when (res.error) {
-                            IntegrationErrorCode.SESSION_WRITE_FAILED,
-                            IntegrationErrorCode.INVALID_INPUT,
-                            IntegrationErrorCode.GENERATION_MISMATCH,
-                            IntegrationErrorCode.STALE_EPOCH,
-                            -> NativeSaveOutcome.PROVEN_NO_COMMIT_UNCHANGED
-                            else -> NativeSaveOutcome.QUARANTINED_UNCERTAIN
-                        }
-                    }
-                }
+                LifecycleGateState.READY_FOR_SIGN_IN -> mapCommitOutcome(
+                    commitSignInLocked(
+                        regionWireCode = regionWireCode,
+                        dsidUtf8 = dsidUtf8,
+                        generation = generation,
+                        cookieHeaderUtf8 = cookieHeaderUtf8,
+                        clientId = clientId,
+                        requireArmedAttempt = true,
+                        requiredAttemptId = null,
+                    ),
+                )
+                LifecycleGateState.ACTIVE_SESSION -> mapActiveUpdateOutcome(
+                    updateActiveSessionLocked(
+                        regionWireCode = regionWireCode,
+                        dsidUtf8 = dsidUtf8,
+                        generation = generation,
+                        cookieHeaderUtf8 = cookieHeaderUtf8,
+                        clientId = clientId,
+                        expectedEpoch = null,
+                    ),
+                )
                 LifecycleGateState.CLOSED_COLD_START,
                 LifecycleGateState.CLEANUP_PENDING,
                 -> NativeSaveOutcome.PROVEN_NO_COMMIT_UNCHANGED
@@ -390,6 +403,114 @@ class ColdStartSessionCoordinator internal constructor(
             lifecycleLock.unlock()
         }
     }
+
+    /**
+     * Explicit attempt-bound initial sign-in save from the trusted native boundary.
+     *
+     * Strictly requires `READY_FOR_SIGN_IN` AND an armed attempt whose exact [SignInAttemptId],
+     * `(ownerIncarnation, readyEpoch)`, and any pinned parameters match; never mutates an active
+     * session and never consumes a newer superseding attempt when rejected.
+     */
+    internal fun saveInitialSignInForAttemptFromNativeBoundary(
+        attemptId: SignInAttemptId,
+        regionWireCode: Byte,
+        dsidUtf8: ByteArray,
+        generation: Long,
+        cookieHeaderUtf8: ByteArray,
+        clientId: String,
+    ): NativeSaveOutcome {
+        if (generation < 0L) {
+            return NativeSaveOutcome.PROVEN_NO_COMMIT_UNCHANGED
+        }
+        lifecycleLock.lock()
+        try {
+            if (!isAuthoritativeOwnerLocked()) {
+                return NativeSaveOutcome.QUARANTINED_UNCERTAIN
+            }
+            if (snapshot.state != LifecycleGateState.READY_FOR_SIGN_IN) {
+                return NativeSaveOutcome.PROVEN_NO_COMMIT_UNCHANGED
+            }
+            return mapCommitOutcome(
+                commitSignInLocked(
+                    regionWireCode = regionWireCode,
+                    dsidUtf8 = dsidUtf8,
+                    generation = generation,
+                    cookieHeaderUtf8 = cookieHeaderUtf8,
+                    clientId = clientId,
+                    requireArmedAttempt = true,
+                    requiredAttemptId = attemptId,
+                ),
+            )
+        } finally {
+            lifecycleLock.unlock()
+        }
+    }
+
+    /**
+     * Explicit active-session cookie-refresh save from the trusted native boundary.
+     *
+     * Strictly requires `ACTIVE_SESSION` on the exact authoritative binding; NEVER accepted in
+     * `READY_FOR_SIGN_IN` even if a new sign-in attempt for another account is currently armed.
+     */
+    internal fun saveActiveRefreshFromNativeBoundary(
+        regionWireCode: Byte,
+        dsidUtf8: ByteArray,
+        generation: Long,
+        cookieHeaderUtf8: ByteArray,
+        clientId: String,
+    ): NativeSaveOutcome {
+        if (generation < 0L) {
+            return NativeSaveOutcome.PROVEN_NO_COMMIT_UNCHANGED
+        }
+        lifecycleLock.lock()
+        try {
+            if (!isAuthoritativeOwnerLocked()) {
+                return NativeSaveOutcome.QUARANTINED_UNCERTAIN
+            }
+            if (snapshot.state != LifecycleGateState.ACTIVE_SESSION) {
+                return NativeSaveOutcome.PROVEN_NO_COMMIT_UNCHANGED
+            }
+            return mapActiveUpdateOutcome(
+                updateActiveSessionLocked(
+                    regionWireCode = regionWireCode,
+                    dsidUtf8 = dsidUtf8,
+                    generation = generation,
+                    cookieHeaderUtf8 = cookieHeaderUtf8,
+                    clientId = clientId,
+                    expectedEpoch = null,
+                ),
+            )
+        } finally {
+            lifecycleLock.unlock()
+        }
+    }
+
+    private fun mapCommitOutcome(res: IntegrationResult<ActiveSessionToken>): NativeSaveOutcome =
+        when (res) {
+            is IntegrationResult.Success -> NativeSaveOutcome.COMMITTED
+            is IntegrationResult.Failure -> when (res.error) {
+                IntegrationErrorCode.SESSION_WRITE_FAILED,
+                IntegrationErrorCode.INVALID_INPUT,
+                IntegrationErrorCode.GATE_CLOSED,
+                IntegrationErrorCode.GENERATION_MISMATCH,
+                IntegrationErrorCode.STALE_EPOCH,
+                -> NativeSaveOutcome.PROVEN_NO_COMMIT_UNCHANGED
+                else -> NativeSaveOutcome.QUARANTINED_UNCERTAIN
+            }
+        }
+
+    private fun mapActiveUpdateOutcome(res: IntegrationResult<ActiveSessionToken>): NativeSaveOutcome =
+        when (res) {
+            is IntegrationResult.Success -> NativeSaveOutcome.COMMITTED
+            is IntegrationResult.Failure -> when (res.error) {
+                IntegrationErrorCode.SESSION_WRITE_FAILED,
+                IntegrationErrorCode.INVALID_INPUT,
+                IntegrationErrorCode.GENERATION_MISMATCH,
+                IntegrationErrorCode.STALE_EPOCH,
+                -> NativeSaveOutcome.PROVEN_NO_COMMIT_UNCHANGED
+                else -> NativeSaveOutcome.QUARANTINED_UNCERTAIN
+            }
+        }
 
     /**
      * Serialized logout that immediately invalidates the active epoch/generation/binding and any
@@ -566,6 +687,7 @@ class ColdStartSessionCoordinator internal constructor(
         cookieHeaderUtf8: ByteArray,
         clientId: String,
         requireArmedAttempt: Boolean,
+        requiredAttemptId: SignInAttemptId? = null,
     ): IntegrationResult<ActiveSessionToken> {
         when (snapshot.state) {
             LifecycleGateState.CLOSED_COLD_START ->
@@ -583,6 +705,23 @@ class ColdStartSessionCoordinator internal constructor(
                 armed.ownerIncarnation != authorityLease.incarnation ||
                 armed.readyEpoch != snapshot.epoch
             ) {
+                return IntegrationResult.Failure(IntegrationErrorCode.STALE_EPOCH)
+            }
+            if (requiredAttemptId != null && armed.id != requiredAttemptId) {
+                return IntegrationResult.Failure(IntegrationErrorCode.STALE_EPOCH)
+            }
+            if (armed.expectedRegionWireCode != null && armed.expectedRegionWireCode != regionWireCode) {
+                return IntegrationResult.Failure(IntegrationErrorCode.GENERATION_MISMATCH)
+            }
+            if (armed.expectedGeneration != null && armed.expectedGeneration != generation) {
+                return IntegrationResult.Failure(IntegrationErrorCode.GENERATION_MISMATCH)
+            }
+            if (armed.expectedClientId != null && armed.expectedClientId != clientId) {
+                return IntegrationResult.Failure(IntegrationErrorCode.GENERATION_MISMATCH)
+            }
+            // Reject any generation already retired within this coordinator incarnation so a late
+            // callback from a logged-out account can never hijack a newly authorized sign-in attempt.
+            if (retiredSessionGenerations.contains(generation)) {
                 return IntegrationResult.Failure(IntegrationErrorCode.STALE_EPOCH)
             }
         }
@@ -658,8 +797,9 @@ class ColdStartSessionCoordinator internal constructor(
                 }
             }
         } catch (_: Throwable) {
-            if (commitDurablyConfirmed && committedToken != null) {
-                IntegrationResult.Success(committedToken!!)
+            val token = committedToken
+            if (commitDurablyConfirmed && token != null) {
+                IntegrationResult.Success(token)
             } else {
                 // Outside OS process lock (e.g. lock acquisition failed): in-memory invalidation ONLY,
                 // zero destructive disk/cache ops outside OS lock!
@@ -779,8 +919,9 @@ class ColdStartSessionCoordinator internal constructor(
                 }
             }
         } catch (_: Throwable) {
-            if (updateDurablyConfirmed && confirmedToken != null) {
-                IntegrationResult.Success(confirmedToken!!)
+            val token = confirmedToken
+            if (updateDurablyConfirmed && token != null) {
+                IntegrationResult.Success(token)
             } else {
                 // Outside OS process lock: in-memory invalidation ONLY, no un-locked destructive ops!
                 invalidateInMemoryToCleanupPendingLocked(advanceEpoch = true)
@@ -818,6 +959,20 @@ class ColdStartSessionCoordinator internal constructor(
                     return@withProcessLock IntegrationResult.Failure(
                         IntegrationErrorCode.CLEANUP_FAILED,
                     )
+                }
+
+                // Step 2b: Cancel and prove drain of all in-flight native writers BEFORE wiping
+                // namespaces and declaring READY_FOR_SIGN_IN. If any old native writer has not
+                // exited, remain in CLEANUP_PENDING so retryCleanup can finish once it exits.
+                for (cleaner in cacheCleaners) {
+                    val writersDrained = cleaner.cancelAndAwaitNativeWritersDrained(
+                        timeoutMillis = closeDrainTimeoutMillis,
+                    )
+                    if (!writersDrained) {
+                        return@withProcessLock IntegrationResult.Failure(
+                            IntegrationErrorCode.CLEANUP_FAILED,
+                        )
+                    }
                 }
 
                 // Step 3: Durably wipe ALL registered private cache namespaces.
@@ -890,8 +1045,12 @@ class ColdStartSessionCoordinator internal constructor(
         !closed && authorityLease.isAuthoritative()
 
     private fun clearActiveBindingLocked() {
-        activeBinding?.wipe()
-        activeBinding = null
+        val current = activeBinding
+        if (current != null) {
+            retiredSessionGenerations.add(current.generation.value)
+            current.wipe()
+            activeBinding = null
+        }
     }
 
     /**

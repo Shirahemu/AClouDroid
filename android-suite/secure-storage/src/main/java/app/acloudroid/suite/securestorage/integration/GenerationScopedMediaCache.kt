@@ -18,6 +18,7 @@ import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.BasicFileAttributes
+import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -347,6 +348,28 @@ class GenerationScopedMediaCache internal constructor(
         }
     }
 
+    override fun cancelAndAwaitNativeWritersDrained(timeoutMillis: Long): Boolean {
+        withScopeAndCacheLock {
+            cancelAndCloseAllActiveSinksLocked()
+            activeReservations.clear()
+        }
+        drainLock.lock()
+        try {
+            var remainingNanos = TimeUnit.MILLISECONDS.toNanos(timeoutMillis.coerceAtLeast(0L))
+            while (activeNativeWriterCount > 0 && remainingNanos > 0L) {
+                try {
+                    remainingNanos = allDrainedCondition.awaitNanos(remainingNanos)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    break
+                }
+            }
+            return activeNativeWriterCount == 0
+        } finally {
+            drainLock.unlock()
+        }
+    }
+
     override fun revokeAuthorityAndDrain() {
         beginRevokeAuthorityNonBlocking()
         awaitDrainedOutsideLifecycleLock(timeoutMillis = 2_000L, onLaterDrained = null)
@@ -468,14 +491,18 @@ class GenerationScopedMediaCache internal constructor(
             val dirCheck = ensureSafeGenerationDirLocked(genDir)
             if (dirCheck != null) return@withScopeAndCacheLock IntegrationResult.Failure(dirCheck)
 
-            val targetFile = File(genDir, request.assetKey.safeStorageFileName)
+            val finalFileName =
+                "${request.assetKey.safeStoragePrefix}.${UUID.randomUUID()}${TrustedMediaAssetKey.COMMITTED_SUFFIX}"
+            val targetFile = File(genDir, finalFileName)
             // Safely reserve & evict BEFORE any native writes, accounting for ALL physical files
-            // (committed + active reserved + untracked/orphan/failed-delete staged files)!
+            // (including existing committed files for the same key + active reserved + untracked/orphan).
             val quotaError = enforceQuotasWithinGenerationLocked(
                 genDir = genDir,
+                generation = request.generation,
                 incomingBytes = reserveBytes,
                 otherActiveStagedBytes = totalActiveReservedBytesLocked(),
-                excludingTargetName = targetFile.name,
+                excludingReservationKey = null,
+                pinnedTargetFileName = request.assetKey.safeStorageFileName,
                 activeGenerationReservationsCount = countActiveReservationsForGenerationLocked(
                     request.generation,
                 ),
@@ -517,6 +544,7 @@ class GenerationScopedMediaCache internal constructor(
                     genDir = genDir,
                     tempFile = tempFile,
                     targetFile = targetFile,
+                    finalFileName = finalFileName,
                     reservedBytes = reserveBytes,
                     cancelledFlag = cancelFlag,
                 ),
@@ -732,7 +760,7 @@ class GenerationScopedMediaCache internal constructor(
             }
 
             val genDir = generationDir(entry.generation)
-            val targetFile = File(genDir, entry.assetKey.safeStorageFileName)
+            val targetFile = File(genDir, entry.storageFileName)
             try {
                 when (fileOps.probeDirectoryNoFollow(cacheRootDir)) {
                     DirPresence.ABSENT -> return@withScopeAndCacheLock IntegrationErrorCode.IO_FAILED
@@ -1004,10 +1032,21 @@ class GenerationScopedMediaCache internal constructor(
                     val res = activeReservations[reservationKey]
                         ?: return@withScopeAndCacheLock IntegrationErrorCode.STALE_EPOCH
 
-                    val totalReserved = totalActiveReservedBytesLocked()
-                    val untrackedStagedOnDisk = computeUntrackedStagedBytesOnDiskLocked()
-                    if (totalReserved + untrackedStagedOnDisk + chunk.size.toLong() > quota.maxTotalCacheBytes) {
-                        return@withScopeAndCacheLock IntegrationErrorCode.QUOTA_EXCEEDED
+                    val otherActiveStagedBytes = totalActiveReservedBytesLocked(excluding = reservationKey)
+                    val quotaErr = enforceQuotasWithinGenerationLocked(
+                        genDir = genDir,
+                        generation = request.generation,
+                        incomingBytes = res.reservedBytes + chunk.size.toLong(),
+                        otherActiveStagedBytes = otherActiveStagedBytes,
+                        excludingReservationKey = reservationKey,
+                        pinnedTargetFileName = request.assetKey.safeStorageFileName,
+                        activeGenerationReservationsCount = countActiveReservationsForGenerationLocked(
+                            request.generation,
+                            excluding = reservationKey,
+                        ),
+                    )
+                    if (quotaErr != null) {
+                        return@withScopeAndCacheLock quotaErr
                     }
                     res.reservedBytes += chunk.size.toLong()
                     null
@@ -1162,9 +1201,11 @@ class GenerationScopedMediaCache internal constructor(
                     val otherActiveStagedBytes = totalActiveReservedBytesLocked(excluding = reservationKey)
                     val quotaError = enforceQuotasWithinGenerationLocked(
                         genDir = genDir,
+                        generation = request.generation,
                         incomingBytes = writtenBytes,
                         otherActiveStagedBytes = otherActiveStagedBytes,
-                        excludingTargetName = targetFile.name,
+                        excludingReservationKey = reservationKey,
+                        pinnedTargetFileName = targetFile.name,
                         activeGenerationReservationsCount = countActiveReservationsForGenerationLocked(
                             request.generation,
                             excluding = reservationKey,
@@ -1243,6 +1284,7 @@ class GenerationScopedMediaCache internal constructor(
         private val genDir: File,
         private val tempFile: File,
         private val targetFile: File,
+        private val finalFileName: String,
         override val reservedBytes: Long,
         private val cancelledFlag: AtomicBoolean,
     ) : TrustedMediaStagingLease {
@@ -1291,6 +1333,26 @@ class GenerationScopedMediaCache internal constructor(
                         )
                     }
 
+                    // Unique lease-bound targetFile MUST NOT exist before Rust PublishPermit rename!
+                    val targetPresence = try {
+                        fileOps.probeFileNoFollow(targetFile)
+                    } catch (_: Throwable) {
+                        finishAndReleaseLocked(deleteTemp = true, deleteTarget = false)
+                        return@withScopeAndCacheLock IntegrationResult.Failure(
+                            IntegrationErrorCode.IO_FAILED,
+                        )
+                    }
+                    if (targetPresence != FilePresence.ABSENT) {
+                        finishAndReleaseLocked(deleteTemp = true, deleteTarget = false)
+                        return@withScopeAndCacheLock IntegrationResult.Failure(
+                            if (targetPresence == FilePresence.NON_REGULAR_ENTRY) {
+                                IntegrationErrorCode.SYMLINK_OR_NON_REGULAR_REJECTED
+                            } else {
+                                IntegrationErrorCode.IO_FAILED
+                            },
+                        )
+                    }
+
                     val actualSize = try {
                         fileOps.regularFileSizeNoFollow(tempFile)
                     } catch (_: SymlinkOrNonRegularException) {
@@ -1323,40 +1385,29 @@ class GenerationScopedMediaCache internal constructor(
                         )
                     }
 
-                    // Read ONLY the leading 64 bytes (zero full-file buffering of originals).
-                    val detectedMagic = validateLeading64BytesNoFollow(
+                    // Stream-validate 64-byte magic/type AND compute SHA-256 identity in bounded
+                    // 8 KiB chunks (zero full-file memory buffering).
+                    val validated = streamValidateAndHashNoFollow(
                         file = tempFile,
+                        expectedSize = actualSize,
                         expectedKind = request.expectedKind,
                         declaredContentType = request.declaredContentType,
                     )
-                    if (detectedMagic == null) {
+                    if (validated == null) {
                         finishAndReleaseLocked(deleteTemp = true, deleteTarget = false)
                         return@withScopeAndCacheLock IntegrationResult.Failure(
                             IntegrationErrorCode.CONTENT_VALIDATION_FAILED,
                         )
                     }
 
-                    val targetPresence = try {
-                        fileOps.probeFileNoFollow(targetFile)
-                    } catch (_: Throwable) {
-                        finishAndReleaseLocked(deleteTemp = true, deleteTarget = false)
-                        return@withScopeAndCacheLock IntegrationResult.Failure(
-                            IntegrationErrorCode.IO_FAILED,
-                        )
-                    }
-                    if (targetPresence == FilePresence.NON_REGULAR_ENTRY) {
-                        finishAndReleaseLocked(deleteTemp = true, deleteTarget = false)
-                        return@withScopeAndCacheLock IntegrationResult.Failure(
-                            IntegrationErrorCode.SYMLINK_OR_NON_REGULAR_REJECTED,
-                        )
-                    }
-
                     val otherActiveStagedBytes = totalActiveReservedBytesLocked(excluding = reservationKey)
                     val quotaError = enforceQuotasWithinGenerationLocked(
                         genDir = genDir,
+                        generation = request.generation,
                         incomingBytes = actualSize,
                         otherActiveStagedBytes = otherActiveStagedBytes,
-                        excludingTargetName = targetFile.name,
+                        excludingReservationKey = reservationKey,
+                        pinnedTargetFileName = request.assetKey.safeStorageFileName,
                         activeGenerationReservationsCount = countActiveReservationsForGenerationLocked(
                             request.generation,
                             excluding = reservationKey,
@@ -1373,8 +1424,10 @@ class GenerationScopedMediaCache internal constructor(
                     // Locks are released cleanly BEFORE Rust executes rename under PublishPermit!
                     IntegrationResult.Success(
                         PreparedRustPublishToken(
+                            leaseId = reservationKey.sinkId,
                             expectedActualSize = actualSize,
-                            detectedMagic = detectedMagic,
+                            detectedMagic = validated.magic,
+                            expectedSha256 = validated.sha256,
                         ),
                     )
                 }
@@ -1385,7 +1438,8 @@ class GenerationScopedMediaCache internal constructor(
             token: PreparedRustPublishToken,
         ): IntegrationResult<PublishedMediaEntry> {
             return synchronized(leaseLock) {
-                if (finished || !prepared) {
+                // Reject double-confirm, unprepared lease, or cross-lease token!
+                if (finished || !prepared || token.leaseId != reservationKey.sinkId) {
                     return@synchronized IntegrationResult.Failure(IntegrationErrorCode.INVALID_INPUT)
                 }
 
@@ -1407,22 +1461,33 @@ class GenerationScopedMediaCache internal constructor(
                     }
 
                     try {
-                        // Post-rename durability fsync + verification of published artifact.
+                        // Proof of actual rename: staging tempFile MUST now be ABSENT!
+                        if (fileOps.probeFileNoFollow(tempFile) != FilePresence.ABSENT) {
+                            finishAndReleaseLocked(deleteTemp = true, deleteTarget = true)
+                            return@withScopeAndCacheLock IntegrationResult.Failure(
+                                IntegrationErrorCode.IO_FAILED,
+                            )
+                        }
+
+                        // Post-rename durability fsync + identity verification of THIS lease's unique targetFile.
                         fileOps.fsyncDirectoryNoFollow(genDir)
                         val publishedSize = fileOps.regularFileSizeNoFollow(targetFile)
                         if (publishedSize != token.expectedActualSize) {
-                            // Quarantine/delete unverified artifact on mismatch!
                             finishAndReleaseLocked(deleteTemp = true, deleteTarget = true)
                             return@withScopeAndCacheLock IntegrationResult.Failure(
                                 IntegrationErrorCode.CONTENT_VALIDATION_FAILED,
                             )
                         }
-                        val publishedMagic = validateLeading64BytesNoFollow(
+                        val publishedCheck = streamValidateAndHashNoFollow(
                             file = targetFile,
+                            expectedSize = token.expectedActualSize,
                             expectedKind = request.expectedKind,
                             declaredContentType = request.declaredContentType,
                         )
-                        if (publishedMagic != token.detectedMagic) {
+                        if (publishedCheck == null ||
+                            publishedCheck.magic != token.detectedMagic ||
+                            !MessageDigest.isEqual(publishedCheck.sha256, token.expectedSha256)
+                        ) {
                             finishAndReleaseLocked(deleteTemp = true, deleteTarget = true)
                             return@withScopeAndCacheLock IntegrationResult.Failure(
                                 IntegrationErrorCode.CONTENT_VALIDATION_FAILED,
@@ -1434,7 +1499,8 @@ class GenerationScopedMediaCache internal constructor(
                             IntegrationErrorCode.SYMLINK_OR_NON_REGULAR_REJECTED,
                         )
                     } catch (_: Throwable) {
-                        // Failed post-rename durability (e.g. dir fsync failed) => delete/quarantine unverified artifact!
+                        // Failed post-rename durability: delete ONLY this lease's unique files,
+                        // never touching another concurrent or prior successful publication!
                         finishAndReleaseLocked(deleteTemp = true, deleteTarget = true)
                         return@withScopeAndCacheLock IntegrationResult.Failure(
                             IntegrationErrorCode.IO_FAILED,
@@ -1453,6 +1519,7 @@ class GenerationScopedMediaCache internal constructor(
                             detectedMagic = token.detectedMagic,
                             declaredContentType = request.declaredContentType,
                             ownerIncarnation = lease.incarnation,
+                            storageFileName = finalFileName,
                         ),
                     )
                 }
@@ -1485,7 +1552,7 @@ class GenerationScopedMediaCache internal constructor(
                     try {
                         fileOps.fsyncDirectoryNoFollow(genDir)
                     } catch (_: Throwable) {
-                        // Best-effort fsync after quarantining unverified artifact.
+                        // Best-effort fsync after quarantining unverified lease artifact.
                     }
                 }
             }
@@ -1500,35 +1567,53 @@ class GenerationScopedMediaCache internal constructor(
         }
     }
 
-    private fun validateLeading64BytesNoFollow(
+    private class StreamValidationDigest(
+        val magic: MediaMagicKind,
+        val sha256: ByteArray,
+    )
+
+    private fun streamValidateAndHashNoFollow(
         file: File,
+        expectedSize: Long,
         expectedKind: MediaExpectedKind,
         declaredContentType: MediaContentType?,
-    ): MediaMagicKind? {
+    ): StreamValidationDigest? {
         val headerProbe = ByteArray(MediaContentValidator.MAGIC_PROBE_BYTES)
-        val headerLen = try {
+        var headerLen = 0
+        var totalRead = 0L
+        val digest = MessageDigest.getInstance("SHA-256")
+        val chunk = ByteArray(8192)
+        try {
             Files.newInputStream(
                 file.toPath(),
                 StandardOpenOption.READ,
                 LinkOption.NOFOLLOW_LINKS,
             ).use { input ->
-                var filled = 0
-                while (filled < headerProbe.size) {
-                    val n = input.read(headerProbe, filled, headerProbe.size - filled)
+                while (true) {
+                    val n = input.read(chunk)
                     if (n < 0) break
-                    if (n > 0) filled += n
+                    if (n == 0) continue
+                    totalRead += n.toLong()
+                    if (totalRead > expectedSize) return null
+                    if (headerLen < headerProbe.size) {
+                        val toCopy = minOf(n, headerProbe.size - headerLen)
+                        System.arraycopy(chunk, 0, headerProbe, headerLen, toCopy)
+                        headerLen += toCopy
+                    }
+                    digest.update(chunk, 0, n)
                 }
-                filled
             }
         } catch (_: Throwable) {
             return null
         }
-        return MediaContentValidator.validatePayloadHeader(
+        if (totalRead != expectedSize) return null
+        val magic = MediaContentValidator.validatePayloadHeader(
             prefix = headerProbe,
             length = headerLen,
             expectedKind = expectedKind,
             declaredContentType = declaredContentType,
-        )
+        ) ?: return null
+        return StreamValidationDigest(magic = magic, sha256 = digest.digest())
     }
 
     private fun verifyAuthorityAndActiveEpochLocked(
@@ -1595,37 +1680,51 @@ class GenerationScopedMediaCache internal constructor(
         }
     }
 
+    private fun totalActiveReservedBytesForGenerationLocked(
+        generation: AccountGeneration,
+        excluding: ReservationKey? = null,
+    ): Long {
+        var sum = 0L
+        for ((key, res) in activeReservations) {
+            if (key != excluding && key.generation == generation) {
+                sum += res.reservedBytes
+            }
+        }
+        return sum
+    }
+
+    @Throws(IOException::class)
     private fun computeUntrackedStagedBytesOnDiskLocked(): Long {
-        if (fileOps.probeDirectoryNoFollow(cacheRootDir) != DirPresence.DIRECTORY) return 0L
+        when (fileOps.probeDirectoryNoFollow(cacheRootDir)) {
+            DirPresence.ABSENT -> return 0L
+            DirPresence.NON_DIRECTORY -> throw SymlinkOrNonRegularException()
+            DirPresence.DIRECTORY -> Unit
+        }
         val activeNames = activeReservations.values.mapTo(HashSet()) { it.tempFileName }
         var total = 0L
-        try {
-            for (entryPath in fileOps.listEntriesNoFollow(cacheRootDir)) {
-                val attrs = Files.readAttributes(
-                    entryPath,
-                    BasicFileAttributes::class.java,
-                    LinkOption.NOFOLLOW_LINKS,
-                )
-                if (!attrs.isDirectory || attrs.isSymbolicLink) continue
-                for (child in fileOps.listEntriesNoFollow(entryPath.toFile())) {
-                    val name = child.fileName?.toString() ?: continue
-                    if (name.startsWith(TEMP_PREFIX) &&
-                        name.endsWith(TEMP_SUFFIX) &&
-                        !activeNames.contains(name)
-                    ) {
-                        val childAttrs = Files.readAttributes(
-                            child,
-                            BasicFileAttributes::class.java,
-                            LinkOption.NOFOLLOW_LINKS,
-                        )
-                        if (childAttrs.isRegularFile) {
-                            total += childAttrs.size()
-                        }
-                    }
+        for (entryPath in fileOps.listEntriesNoFollow(cacheRootDir)) {
+            val attrs = Files.readAttributes(
+                entryPath,
+                BasicFileAttributes::class.java,
+                LinkOption.NOFOLLOW_LINKS,
+            )
+            if (attrs.isSymbolicLink) throw SymlinkOrNonRegularException()
+            if (!attrs.isDirectory) continue
+            for (child in fileOps.listEntriesNoFollow(entryPath.toFile())) {
+                val name = child.fileName?.toString() ?: continue
+                if (name.startsWith(TEMP_PREFIX) &&
+                    name.endsWith(TEMP_SUFFIX) &&
+                    !activeNames.contains(name)
+                ) {
+                    val childAttrs = Files.readAttributes(
+                        child,
+                        BasicFileAttributes::class.java,
+                        LinkOption.NOFOLLOW_LINKS,
+                    )
+                    if (!childAttrs.isRegularFile) throw SymlinkOrNonRegularException()
+                    total += childAttrs.size()
                 }
             }
-        } catch (_: Throwable) {
-            // Fallback conservatively; commit() re-checks full disk quota.
         }
         return total
     }
@@ -1653,22 +1752,27 @@ class GenerationScopedMediaCache internal constructor(
 
     private fun enforceQuotasWithinGenerationLocked(
         genDir: File,
+        generation: AccountGeneration,
         incomingBytes: Long,
         otherActiveStagedBytes: Long,
-        excludingTargetName: String,
+        excludingReservationKey: ReservationKey?,
+        pinnedTargetFileName: String,
         activeGenerationReservationsCount: Int = 0,
     ): IntegrationErrorCode? {
-        if (incomingBytes > quota.maxGenerationTotalBytes ||
+        val activeGenStagedBytes =
+            totalActiveReservedBytesForGenerationLocked(generation, excluding = excludingReservationKey)
+        if (incomingBytes + activeGenStagedBytes > quota.maxGenerationTotalBytes ||
             incomingBytes + otherActiveStagedBytes > quota.maxTotalCacheBytes
         ) {
             return IntegrationErrorCode.QUOTA_EXCEEDED
         }
         return try {
-            val committedInGen = ArrayList<CommittedEntryMeta>()
+            val evictableInGen = ArrayList<CommittedEntryMeta>()
+            var pinnedTargetBytes = 0L
+            var pinnedTargetCount = 0
             for (path in fileOps.listEntriesNoFollow(genDir)) {
                 val name = path.fileName?.toString() ?: continue
                 if (!name.endsWith(TrustedMediaAssetKey.COMMITTED_SUFFIX)) continue
-                if (name == excludingTargetName) continue
                 val attrs = Files.readAttributes(
                     path,
                     BasicFileAttributes::class.java,
@@ -1677,7 +1781,16 @@ class GenerationScopedMediaCache internal constructor(
                 if (!attrs.isRegularFile) {
                     return IntegrationErrorCode.SYMLINK_OR_NON_REGULAR_REJECTED
                 }
-                committedInGen.add(
+                if (name == pinnedTargetFileName ||
+                    name.startsWith("${pinnedTargetFileName.removeSuffix(TrustedMediaAssetKey.COMMITTED_SUFFIX)}.")
+                ) {
+                    // Existing same-key target remains physically on disk until atomic rename;
+                    // MUST be counted in physical quota (never excluded and never pre-deleted!).
+                    pinnedTargetBytes += attrs.size()
+                    pinnedTargetCount += 1
+                    continue
+                }
+                evictableInGen.add(
                     CommittedEntryMeta(
                         file = path.toFile(),
                         sizeBytes = attrs.size(),
@@ -1685,29 +1798,29 @@ class GenerationScopedMediaCache internal constructor(
                     ),
                 )
             }
-            committedInGen.sortBy { it.lastModifiedMillis }
+            evictableInGen.sortBy { it.lastModifiedMillis }
 
-            var genBytes = committedInGen.sumOf { it.sizeBytes }
-            var genCount = committedInGen.size
+            var evictableBytes = evictableInGen.sumOf { it.sizeBytes }
+            var evictableCount = evictableInGen.size
             val otherGenBytes = computeOtherGenerationsBytesLocked(genDir.name)
             val untrackedStaged = computeUntrackedStagedBytesOnDiskLocked()
 
             var idx = 0
-            while (genBytes + incomingBytes > quota.maxGenerationTotalBytes ||
-                genCount + activeGenerationReservationsCount + 1 > quota.maxGenerationFileCount ||
-                otherGenBytes + genBytes + otherActiveStagedBytes + untrackedStaged + incomingBytes > quota.maxTotalCacheBytes
+            while (pinnedTargetBytes + evictableBytes + activeGenStagedBytes + incomingBytes > quota.maxGenerationTotalBytes ||
+                pinnedTargetCount + evictableCount + activeGenerationReservationsCount + 1 > quota.maxGenerationFileCount ||
+                otherGenBytes + pinnedTargetBytes + evictableBytes + otherActiveStagedBytes + untrackedStaged + incomingBytes > quota.maxTotalCacheBytes
             ) {
-                if (idx >= committedInGen.size) {
+                if (idx >= evictableInGen.size) {
                     return IntegrationErrorCode.QUOTA_EXCEEDED
                 }
-                val victim = committedInGen[idx++]
+                val victim = evictableInGen[idx++]
                 try {
                     fileOps.deleteEntryNoFollowDurable(genDir, victim.file)
                 } catch (_: Throwable) {
                     return IntegrationErrorCode.QUOTA_EXCEEDED
                 }
-                genBytes -= victim.sizeBytes
-                genCount -= 1
+                evictableBytes -= victim.sizeBytes
+                evictableCount -= 1
             }
             null
         } catch (_: SymlinkOrNonRegularException) {

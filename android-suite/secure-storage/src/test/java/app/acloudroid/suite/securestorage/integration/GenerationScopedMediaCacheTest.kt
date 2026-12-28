@@ -332,7 +332,10 @@ class GenerationScopedMediaCacheTest {
                     expectedLength = 64L,
                 ),
             ).getOrNull()!!.use { sink ->
-                assertTrue(sink.writeChunk(data).isSuccess)
+                val writeRes = sink.writeChunk(data)
+                if (writeRes is IntegrationResult.Failure) {
+                    return writeRes
+                }
                 sink.commit()
             }
         }
@@ -381,7 +384,8 @@ class GenerationScopedMediaCacheTest {
         )
         Files.delete(genLink)
 
-        // Symlink at target committed file path -> rejected on commit AND on presentation read.
+        // Symlink at target committed file path -> rejected immediately on writeChunk (before any disk write),
+        // also rejected on commit if planted after writeChunk, and rejected on presentation read.
         val genDir = File(root, "gen_1").apply { mkdirs() }
         val targetLink = File(genDir, key.safeStorageFileName).toPath()
         Files.createSymbolicLink(targetLink, outsideSecret.toPath())
@@ -394,7 +398,24 @@ class GenerationScopedMediaCacheTest {
                 expectedKind = MediaExpectedKind.PREVIEW_IMAGE,
             ),
         ).getOrNull()!!.use { sink ->
+            assertEquals(
+                IntegrationResult.Failure(IntegrationErrorCode.SYMLINK_OR_NON_REGULAR_REJECTED),
+                sink.writeChunk(pngBytes(64)),
+            )
+        }
+
+        // Also verify commit()-time NOFOLLOW rejection if a symlink is planted after writeChunk completes.
+        Files.delete(targetLink)
+        cache.openSink(
+            MediaWriteRequest(
+                epoch = LifecycleEpoch(5L),
+                generation = AccountGeneration(1L),
+                assetKey = key,
+                expectedKind = MediaExpectedKind.PREVIEW_IMAGE,
+            ),
+        ).getOrNull()!!.use { sink ->
             assertTrue(sink.writeChunk(pngBytes(64)).isSuccess)
+            Files.createSymbolicLink(targetLink, outsideSecret.toPath())
             assertEquals(
                 IntegrationResult.Failure(IntegrationErrorCode.SYMLINK_OR_NON_REGULAR_REJECTED),
                 sink.commit(),

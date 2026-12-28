@@ -115,12 +115,95 @@ class KeystoreNativeCallbackAdapter(
 
     private val inCallback = ThreadLocal.withInitial { false }
 
+    /**
+     * Explicit attempt-bound initial sign-in save from the trusted native boundary.
+     *
+     * Strictly requires `READY_FOR_SIGN_IN` and an armed attempt matching [attemptId]; never
+     * mutates an active session and never consumes a superseding attempt. Zeroizes `dsid`,
+     * `cookieHeader`, and `clientId` on every exit path after use.
+     */
+    fun saveAtomicForAttempt(
+        attemptId: SignInAttemptId,
+        regionCode: Int,
+        generation: Long,
+        dsid: ByteArray,
+        cookieHeader: ByteArray,
+        clientId: ByteArray,
+    ): Int = executeSaveAtomicGuarded(
+        regionCode = regionCode,
+        generation = generation,
+        dsid = dsid,
+        cookieHeader = cookieHeader,
+        clientId = clientId,
+    ) { regionWire, clientIdString ->
+        coordinator.saveInitialSignInForAttemptFromNativeBoundary(
+            attemptId = attemptId,
+            regionWireCode = regionWire,
+            dsidUtf8 = dsid,
+            generation = generation,
+            cookieHeaderUtf8 = cookieHeader,
+            clientId = clientIdString,
+        )
+    }
+
+    /**
+     * Explicit active-session cookie refresh save from the trusted native boundary.
+     *
+     * Strictly requires `ACTIVE_SESSION` on the exact authoritative binding; NEVER allowed in
+     * `READY_FOR_SIGN_IN` even if a new sign-in attempt is armed. Zeroizes `dsid`, `cookieHeader`,
+     * and `clientId` on every exit path after use.
+     */
+    fun saveAtomicActiveRefresh(
+        regionCode: Int,
+        generation: Long,
+        dsid: ByteArray,
+        cookieHeader: ByteArray,
+        clientId: ByteArray,
+    ): Int = executeSaveAtomicGuarded(
+        regionCode = regionCode,
+        generation = generation,
+        dsid = dsid,
+        cookieHeader = cookieHeader,
+        clientId = clientId,
+    ) { regionWire, clientIdString ->
+        coordinator.saveActiveRefreshFromNativeBoundary(
+            regionWireCode = regionWire,
+            dsidUtf8 = dsid,
+            generation = generation,
+            cookieHeaderUtf8 = cookieHeader,
+            clientId = clientIdString,
+        )
+    }
+
     override fun saveAtomic(
         regionCode: Int,
         generation: Long,
         dsid: ByteArray,
         cookieHeader: ByteArray,
         clientId: ByteArray,
+    ): Int = executeSaveAtomicGuarded(
+        regionCode = regionCode,
+        generation = generation,
+        dsid = dsid,
+        cookieHeader = cookieHeader,
+        clientId = clientId,
+    ) { regionWire, clientIdString ->
+        coordinator.saveSessionFromNativeBoundary(
+            regionWireCode = regionWire,
+            dsidUtf8 = dsid,
+            generation = generation,
+            cookieHeaderUtf8 = cookieHeader,
+            clientId = clientIdString,
+        )
+    }
+
+    private inline fun executeSaveAtomicGuarded(
+        regionCode: Int,
+        generation: Long,
+        dsid: ByteArray,
+        cookieHeader: ByteArray,
+        clientId: ByteArray,
+        dispatch: (regionWire: Byte, clientIdString: String) -> NativeSaveOutcome,
     ): Int {
         var acquiredGuard = false
         try {
@@ -138,21 +221,12 @@ class KeystoreNativeCallbackAdapter(
             val clientIdString = decodeValidatedAsciiClientId(clientId)
                 ?: return NativeCallbackStatus.WRITE_FAILED
 
-            return when (
-                coordinator.saveSessionFromNativeBoundary(
-                    regionWireCode = regionWire,
-                    dsidUtf8 = dsid,
-                    generation = generation,
-                    cookieHeaderUtf8 = cookieHeader,
-                    clientId = clientIdString,
-                )
-            ) {
+            return when (dispatch(regionWire, clientIdString)) {
                 NativeSaveOutcome.COMMITTED -> NativeCallbackStatus.OK
                 NativeSaveOutcome.PROVEN_NO_COMMIT_UNCHANGED -> NativeCallbackStatus.WRITE_FAILED
                 NativeSaveOutcome.QUARANTINED_UNCERTAIN -> NativeCallbackStatus.COMMIT_UNCERTAIN
             }
         } catch (_: Throwable) {
-            // Draft JNI contract: any Throwable during saveAtomic -> CommitUncertain + CleanupPending.
             ensureCleanupPendingBestEffort()
             return NativeCallbackStatus.COMMIT_UNCERTAIN
         } finally {

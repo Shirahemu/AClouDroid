@@ -13,6 +13,7 @@ internal class FaultInjectingMediaCacheFileOps : PosixMediaCacheFileOps() {
     @Volatile var failAllDeletes: Boolean = false
     @Volatile var failNextAtomicPublish: Boolean = false
     @Volatile var failNextFsync: Boolean = false
+    @Volatile var failNextListEntries: Boolean = false
     @Volatile var onBeforeAtomicPublish: ((targetFile: File) -> Unit)? = null
     @Volatile var onBeforeDelete: ((entry: File) -> Unit)? = null
 
@@ -48,5 +49,13 @@ internal class FaultInjectingMediaCacheFileOps : PosixMediaCacheFileOps() {
             throw IOException("Injected directory fsync failure")
         }
         super.fsyncDirectoryNoFollow(dir)
+    }
+
+    override fun listEntriesNoFollow(dir: File): List<java.nio.file.Path> {
+        if (failNextListEntries) {
+            failNextListEntries = false
+            throw IOException("Injected directory enumeration failure")
+        }
+        return super.listEntriesNoFollow(dir)
     }
 }

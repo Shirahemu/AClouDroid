@@ -233,6 +233,13 @@ interface PrivateCacheNamespaceCleaner {
     ): Boolean = true
 
     /**
+     * Cancels active native writers and waits up to [timeoutMillis] for all in-flight native
+     * writers (`activeNativeWriterCount == 0`) to drain BEFORE `logout()` / `retryCleanup()`
+     * may delete namespaces and declare `READY_FOR_SIGN_IN`.
+     */
+    fun cancelAndAwaitNativeWritersDrained(timeoutMillis: Long = 2_000L): Boolean = true
+
+    /**
      * Legacy combined revoke+drain hook for simple test cleaners.
      */
     fun revokeAuthorityAndDrain() {}
@@ -318,6 +325,7 @@ enum class MediaVariantKind(internal val wireTag: String) {
 class TrustedMediaAssetKey private constructor(
     val assetToken: String,
     val variant: MediaVariantKind,
+    internal val safeStoragePrefix: String,
     internal val safeStorageFileName: String,
 ) {
     override fun equals(other: Any?): Boolean {
@@ -343,10 +351,12 @@ class TrustedMediaAssetKey private constructor(
             val digest = MessageDigest.getInstance("SHA-256")
                 .digest("${variant.wireTag}:$assetToken".toByteArray(Charsets.UTF_8))
             val hex = toLowerHex(digest)
+            val prefix = "$hex.${variant.wireTag}"
             return TrustedMediaAssetKey(
                 assetToken = assetToken,
                 variant = variant,
-                safeStorageFileName = "$hex.${variant.wireTag}$COMMITTED_SUFFIX",
+                safeStoragePrefix = prefix,
+                safeStorageFileName = "$prefix$COMMITTED_SUFFIX",
             )
         }
 
@@ -476,13 +486,16 @@ class TrustedStagedPaths internal constructor(
 }
 
 /**
- * Opaque proof returned by [TrustedMediaStagingLease.prepareForRustPublish] after validating
- * `NOFOLLOW_LINKS`, actual staged size, 64-byte magic/type header, and quotas under lock,
- * then releasing all Kotlin locks before Rust executes atomic rename under its own `PublishPermit`.
+ * Non-reusable, lease-bound proof returned by [TrustedMediaStagingLease.prepareForRustPublish]
+ * after validating `NOFOLLOW_LINKS`, actual staged size, 64-byte magic/type header, streaming
+ * SHA-256 content identity, and physical quotas under lock, then releasing all Kotlin locks
+ * before Rust executes atomic rename under its own `PublishPermit`.
  */
 class PreparedRustPublishToken internal constructor(
+    internal val leaseId: Long,
     internal val expectedActualSize: Long,
     internal val detectedMagic: MediaMagicKind,
+    internal val expectedSha256: ByteArray,
 )
 
 /**
@@ -527,8 +540,8 @@ interface TrustedMediaStagingLease : AutoCloseable {
  * Opaque handle for an atomically published private media cache entry.
  *
  * Intentionally does NOT expose raw filesystem paths, `File` handles, SAF URIs, or native FDs.
- * Bound to [ownerIncarnation], [epoch], and [generation] so a handle from an older owner or
- * session can never be presented under a newer owner or session.
+ * Bound to [ownerIncarnation], [epoch], [generation], and internal unique [storageFileName]
+ * so a handle from an older owner, session, or publication can never be confused with another.
  */
 data class PublishedMediaEntry(
     val epoch: LifecycleEpoch,
@@ -538,6 +551,7 @@ data class PublishedMediaEntry(
     val detectedMagic: MediaMagicKind,
     val declaredContentType: MediaContentType?,
     val ownerIncarnation: OwnerIncarnation = OwnerIncarnation(1L),
+    internal val storageFileName: String = assetKey.safeStorageFileName,
 )
 
 /**
