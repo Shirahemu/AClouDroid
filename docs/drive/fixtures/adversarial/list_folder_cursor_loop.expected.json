@@ -1,0 +1,8 @@
+{
+  "schema_version": "1.0.0",
+  "case_id": "list_folder_cursor_loop",
+  "status": "error",
+  "http_status": 200,
+  "error_code": "LIMIT_EXCEEDED",
+  "notes": "Cursor loop detected (nextCursor repeats previously seen cursor)."
+}

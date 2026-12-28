@@ -1,0 +1,8 @@
+{
+  "schema_version": "1.0.0",
+  "case_id": "policy_cookie_leak_on_cdn",
+  "status": "policy_violation",
+  "http_status": 0,
+  "error_code": "POLICY_VIOLATION",
+  "policy_violation": "CookieLeakOnCdn"
+}

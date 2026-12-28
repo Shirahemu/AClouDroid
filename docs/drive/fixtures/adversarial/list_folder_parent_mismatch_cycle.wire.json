@@ -1,0 +1,48 @@
+{
+  "schema_version": "1.0.0",
+  "case_id": "list_folder_parent_mismatch_cycle",
+  "operation": "list_folder",
+  "region": "Global",
+  "credential_scope": "Session(Global)",
+  "request": {
+    "method": "POST",
+    "url": "https://p101-drivews.icloud.com/retrieveItemDetailsInFolders",
+    "headers": {
+      "User-Agent": "AClouDroid-Synthetic-Test/1.0",
+      "Accept": "*/*",
+      "Content-Type": "application/json",
+      "Origin": "https://www.icloud.com",
+      "Referer": "https://www.icloud.com/",
+      "Cookie": "SYNTH_SESSION_COOKIE=synthetic-redacted-placeholder"
+    },
+    "body": [
+      {
+        "drivewsid": "FOLDER::com.apple.CloudDocs::SYNTH-CYCLE-0001",
+        "partialData": false,
+        "includeHierarchy": false
+      }
+    ]
+  },
+  "response": {
+    "http_status": 200,
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "body": [
+      {
+        "drivewsid": "FOLDER::com.apple.CloudDocs::SYNTH-CYCLE-0001",
+        "type": "FOLDER",
+        "items": [
+          {
+            "drivewsid": "FOLDER::com.apple.CloudDocs::SYNTH-CYCLE-0001",
+            "docwsid": "SYNTH-CYCLE-0001",
+            "zone": "com.apple.CloudDocs",
+            "parentId": "FOLDER::com.apple.CloudDocs::SYNTH-CYCLE-0001",
+            "name": "SelfLoop",
+            "type": "FOLDER"
+          }
+        ]
+      }
+    ]
+  }
+}

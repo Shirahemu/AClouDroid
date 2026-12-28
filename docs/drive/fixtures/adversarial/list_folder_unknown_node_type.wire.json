@@ -1,0 +1,49 @@
+{
+  "schema_version": "1.0.0",
+  "case_id": "list_folder_unknown_node_type",
+  "operation": "list_folder",
+  "region": "Global",
+  "credential_scope": "Session(Global)",
+  "request": {
+    "method": "POST",
+    "url": "https://p101-drivews.icloud.com/retrieveItemDetailsInFolders",
+    "headers": {
+      "User-Agent": "AClouDroid-Synthetic-Test/1.0",
+      "Accept": "*/*",
+      "Content-Type": "application/json",
+      "Origin": "https://www.icloud.com",
+      "Referer": "https://www.icloud.com/",
+      "Cookie": "SYNTH_SESSION_COOKIE=synthetic-redacted-placeholder"
+    },
+    "body": [
+      {
+        "drivewsid": "FOLDER::com.apple.CloudDocs::SYNTH-UNKNOWN-TYPE",
+        "partialData": false,
+        "includeHierarchy": false
+      }
+    ]
+  },
+  "response": {
+    "http_status": 200,
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "body": [
+      {
+        "drivewsid": "FOLDER::com.apple.CloudDocs::SYNTH-UNKNOWN-TYPE",
+        "type": "FOLDER",
+        "items": [
+          {
+            "drivewsid": "PACKAGE::com.apple.CloudDocs::SYNTH-PKG-0001",
+            "docwsid": "SYNTH-PKG-0001",
+            "zone": "com.apple.CloudDocs",
+            "parentId": "FOLDER::com.apple.CloudDocs::SYNTH-UNKNOWN-TYPE",
+            "name": "Mystery.bundle",
+            "type": "PACKAGE_BUNDLE",
+            "etag": "u1"
+          }
+        ]
+      }
+    ]
+  }
+}

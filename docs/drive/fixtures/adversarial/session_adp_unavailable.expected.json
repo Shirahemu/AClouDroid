@@ -1,0 +1,8 @@
+{
+  "schema_version": "1.0.0",
+  "case_id": "session_adp_unavailable",
+  "status": "error",
+  "http_status": 200,
+  "error_code": "ADP_UNAVAILABLE",
+  "notes": "Live ADP Drive response shape is UNKNOWN; fail closed and never bypass PCS/ADP."
+}

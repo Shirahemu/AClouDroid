@@ -1,0 +1,29 @@
+{
+  "schema_version": "1.0.0",
+  "case_id": "session_expired_421_revoked",
+  "operation": "session_validate",
+  "region": "Global",
+  "credential_scope": "Session(Global)",
+  "request": {
+    "method": "POST",
+    "url": "https://setup.icloud.com/setup/ws/1/validate?clientBuildNumber=2422Hotfix23&clientMasteringNumber=2422Hotfix23&clientId=SYNTH-CLIENT-0003&clientVersion=2.1",
+    "headers": {
+      "User-Agent": "AClouDroid-Synthetic-Test/1.0",
+      "Accept": "*/*",
+      "Content-Type": "application/json",
+      "Origin": "https://www.icloud.com",
+      "Referer": "https://www.icloud.com/",
+      "Cookie": "SYNTH_SESSION_COOKIE=synthetic-redacted-placeholder"
+    },
+    "body": {}
+  },
+  "response": {
+    "http_status": 421,
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "body": {
+      "error": "Misdirected Request"
+    }
+  }
+}

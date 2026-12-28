@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0.0",
+  "case_id": "list_folder_unicode_special_names",
+  "status": "ok",
+  "http_status": 200,
+  "page": {
+    "folder_id": "FOLDER::com.apple.CloudDocs::SYNTH-SPECIAL-0001",
+    "scope": {
+      "service": "drive",
+      "region": "Global"
+    },
+    "folder_version": null,
+    "next_cursor": null,
+    "items": [
+      {
+        "id": "FILE::com.apple.CloudDocs::SYNTH-TRAV-0001",
+        "parent_id": "FOLDER::com.apple.CloudDocs::SYNTH-SPECIAL-0001",
+        "kind": "file",
+        "is_app_library": false,
+        "display_name": "../../etc/passwd.txt",
+        "display_name_is_filesystem_path": false,
+        "size_bytes": 64,
+        "mime_type": "text/plain",
+        "mtime_iso8601": null,
+        "version": null,
+        "direct_children_count": null
+      },
+      {
+        "id": "FILE::com.apple.CloudDocs::SYNTH-UNI-0002",
+        "parent_id": "FOLDER::com.apple.CloudDocs::SYNTH-SPECIAL-0001",
+        "kind": "file",
+        "is_app_library": false,
+        "display_name": "文档_résumé_🚀.pdf",
+        "display_name_is_filesystem_path": false,
+        "size_bytes": 128,
+        "mime_type": "application/pdf",
+        "mtime_iso8601": null,
+        "version": null,
+        "direct_children_count": null
+      }
+    ]
+  },
+  "notes": "display_name_is_filesystem_path=false guarantees display names are never used as disk paths."
+}

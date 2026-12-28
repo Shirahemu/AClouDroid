@@ -1,0 +1,24 @@
+{
+  "schema_version": "1.0.0",
+  "case_id": "cdn_download_200_ok",
+  "operation": "cdn_download",
+  "region": "Global",
+  "credential_scope": "CookieFree",
+  "request": {
+    "method": "GET",
+    "url": "https://cvws.icloud-content.com/B/SYNTHETIC_DATA_0001/payload.bin?o=SYNTH_FAKE_SIG",
+    "headers": {
+      "User-Agent": "AClouDroid-Synthetic-Test/1.0",
+      "Accept": "*/*"
+    }
+  },
+  "response": {
+    "http_status": 200,
+    "headers": {
+      "Content-Type": "application/pdf",
+      "Content-Length": "2048",
+      "ETag": "\"synth-etag-200\""
+    },
+    "body_bytes_len": 2048
+  }
+}

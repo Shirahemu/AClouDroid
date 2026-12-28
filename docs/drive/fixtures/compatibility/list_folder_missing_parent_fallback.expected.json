@@ -1,0 +1,30 @@
+{
+  "schema_version": "1.0.0",
+  "case_id": "list_folder_missing_parent_fallback",
+  "status": "ok",
+  "http_status": 200,
+  "page": {
+    "folder_id": "FOLDER::com.apple.Keynote::documents",
+    "scope": {
+      "service": "drive",
+      "region": "Global"
+    },
+    "folder_version": "b6",
+    "next_cursor": null,
+    "items": [
+      {
+        "id": "FILE::com.apple.Keynote::SYNTH-DECK-0001",
+        "parent_id": "FOLDER::com.apple.Keynote::documents",
+        "kind": "file",
+        "is_app_library": false,
+        "display_name": "Slides.pdf",
+        "display_name_is_filesystem_path": false,
+        "size_bytes": 4096,
+        "mime_type": "application/pdf",
+        "mtime_iso8601": null,
+        "version": null,
+        "direct_children_count": null
+      }
+    ]
+  }
+}

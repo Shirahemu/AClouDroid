@@ -1,0 +1,30 @@
+{
+  "schema_version": "1.0.0",
+  "case_id": "retrieve_download_url_missing_data_token",
+  "operation": "retrieve_download_url",
+  "region": "Global",
+  "credential_scope": "Session(Global)",
+  "request": {
+    "method": "GET",
+    "url": "https://p101-docws.icloud.com/ws/com.apple.CloudDocs/download/by_id?document_id=SYNTH-IWORK-0001",
+    "headers": {
+      "User-Agent": "AClouDroid-Synthetic-Test/1.0",
+      "Accept": "*/*",
+      "Origin": "https://www.icloud.com",
+      "Referer": "https://www.icloud.com/",
+      "Cookie": "SYNTH_SESSION_COOKIE=synthetic-redacted-placeholder"
+    }
+  },
+  "response": {
+    "http_status": 200,
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "body": {
+      "document_id": "SYNTH-IWORK-0001",
+      "thumbnail_token": {
+        "url": "https://cvws.icloud-content.com/B/SYNTHETIC_THUMB_0002/thumb.jpg?o=SYNTH_FAKE_SIG"
+      }
+    }
+  }
+}

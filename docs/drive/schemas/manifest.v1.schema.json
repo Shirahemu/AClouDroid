@@ -1,0 +1,103 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://acloudroid.invalid/schemas/drive/manifest.v1.schema.json",
+  "title": "iCloud Drive Protocol Contract Fixture Manifest v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "contract_version",
+    "source_commit_sha",
+    "synthetic_only",
+    "live_compatibility_verified",
+    "cases"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.0.0"
+    },
+    "contract_version": {
+      "const": "1.0.0"
+    },
+    "source_commit_sha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "synthetic_only": {
+      "const": true
+    },
+    "live_compatibility_verified": {
+      "const": false
+    },
+    "cases": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "case_id",
+          "operation",
+          "category",
+          "expected_status",
+          "request_response_file",
+          "expected_output_file",
+          "evidence_source",
+          "evidence_type",
+          "notes"
+        ],
+        "properties": {
+          "case_id": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{2,80}$"
+          },
+          "operation": {
+            "type": "string",
+            "enum": [
+              "session_validate",
+              "list_folder",
+              "retrieve_item_details",
+              "retrieve_download_url",
+              "cdn_download",
+              "fetch_app_icon",
+              "write_mutation"
+            ]
+          },
+          "category": {
+            "type": "string",
+            "enum": ["positive", "adversarial"]
+          },
+          "expected_status": {
+            "type": "string",
+            "enum": ["ok", "error", "policy_violation"]
+          },
+          "request_response_file": {
+            "type": "string",
+            "pattern": "^fixtures/(compatibility|adversarial)/[a-z0-9._-]+\\.json$"
+          },
+          "expected_output_file": {
+            "type": "string",
+            "pattern": "^fixtures/(compatibility|adversarial)/[a-z0-9._-]+\\.json$"
+          },
+          "evidence_source": {
+            "type": "string",
+            "minLength": 10
+          },
+          "evidence_type": {
+            "type": "string",
+            "enum": [
+              "compatibility_verified",
+              "prior_observation",
+              "proposal",
+              "unknown_disabled"
+            ]
+          },
+          "notes": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    }
+  }
+}

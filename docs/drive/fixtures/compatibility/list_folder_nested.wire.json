@@ -1,0 +1,67 @@
+{
+  "schema_version": "1.0.0",
+  "case_id": "list_folder_nested",
+  "operation": "list_folder",
+  "region": "Global",
+  "credential_scope": "Session(Global)",
+  "request": {
+    "method": "POST",
+    "url": "https://p101-drivews.icloud.com/retrieveItemDetailsInFolders",
+    "headers": {
+      "User-Agent": "AClouDroid-Synthetic-Test/1.0",
+      "Accept": "*/*",
+      "Content-Type": "application/json",
+      "Origin": "https://www.icloud.com",
+      "Referer": "https://www.icloud.com/",
+      "Cookie": "SYNTH_SESSION_COOKIE=synthetic-redacted-placeholder"
+    },
+    "body": [
+      {
+        "drivewsid": "FOLDER::com.apple.CloudDocs::SYNTH-FOLDER-0001",
+        "partialData": false,
+        "includeHierarchy": false
+      }
+    ]
+  },
+  "response": {
+    "http_status": 200,
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "body": [
+      {
+        "drivewsid": "FOLDER::com.apple.CloudDocs::SYNTH-FOLDER-0001",
+        "docwsid": "SYNTH-FOLDER-0001",
+        "zone": "com.apple.CloudDocs",
+        "name": "Documents",
+        "etag": "npq",
+        "type": "FOLDER",
+        "directChildrenCount": 2,
+        "items": [
+          {
+            "drivewsid": "FILE::com.apple.CloudDocs::SYNTH-FILE-0002",
+            "docwsid": "SYNTH-FILE-0002",
+            "zone": "com.apple.CloudDocs",
+            "name": "notes.txt",
+            "extension": "txt",
+            "parentId": "FOLDER::com.apple.CloudDocs::SYNTH-FOLDER-0001",
+            "dateModified": "2026-05-01T10:00:00Z",
+            "size": 512,
+            "etag": "e2",
+            "type": "FILE"
+          },
+          {
+            "drivewsid": "FOLDER::com.apple.CloudDocs::SYNTH-FOLDER-0002",
+            "docwsid": "SYNTH-FOLDER-0002",
+            "zone": "com.apple.CloudDocs",
+            "name": "Archive",
+            "parentId": "FOLDER::com.apple.CloudDocs::SYNTH-FOLDER-0001",
+            "etag": "e3",
+            "type": "FOLDER",
+            "directChildrenCount": 0
+          }
+        ]
+      }
+    ]
+  }
+}

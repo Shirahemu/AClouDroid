@@ -1,0 +1,23 @@
+{
+  "schema_version": "1.0.0",
+  "case_id": "policy_cookie_leak_on_cdn",
+  "operation": "cdn_download",
+  "region": "Global",
+  "credential_scope": "CookieFree",
+  "request": {
+    "method": "GET",
+    "url": "https://cvws.icloud-content.com/B/SYNTHETIC_DATA_0001/payload.bin?o=SYNTH_FAKE_SIG",
+    "headers": {
+      "User-Agent": "AClouDroid-Synthetic-Test/1.0",
+      "Accept": "*/*",
+      "Origin": "https://www.icloud.com",
+      "Referer": "https://www.icloud.com/",
+      "Cookie": "SYNTH_SESSION_COOKIE=must-never-be-sent"
+    }
+  },
+  "response": {
+    "http_status": 0,
+    "headers": {},
+    "transport_event": "none"
+  }
+}

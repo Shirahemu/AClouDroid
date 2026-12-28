@@ -1,0 +1,120 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://acloudroid.invalid/schemas/drive/domain-types.v1.schema.json",
+  "title": "iCloud Drive Minimum Common Domain Types v1",
+  "$defs": {
+    "DriveNodeId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "DriveFolderId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "DriveCursor": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024
+    },
+    "DriveItemKind": {
+      "type": "string",
+      "enum": ["file", "fldr", "unsupported"]
+    },
+    "DriveServiceScope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["service", "region"],
+      "properties": {
+        "service": { "const": "drive" },
+        "region": { "type": "string", "enum": ["Global", "MainlandChina"] }
+      }
+    },
+    "DriveItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "parent_id",
+        "kind",
+        "is_app_library",
+        "display_name",
+        "display_name_is_filesystem_path"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/DriveNodeId" },
+        "parent_id": { "$ref": "#/$defs/DriveFolderId" },
+        "kind": { "$ref": "#/$defs/DriveItemKind" },
+        "is_app_library": { "type": "boolean" },
+        "display_name": { "type": "string", "minLength": 1, "maxLength": 1024 },
+        "display_name_is_filesystem_path": { "const": false },
+        "size_bytes": { "type": ["integer", "null"], "minimum": 0 },
+        "mime_type": { "type": ["string", "null"] },
+        "mtime_iso8601": { "type": ["string", "null"] },
+        "version": { "type": ["string", "null"] },
+        "direct_children_count": { "type": ["integer", "null"], "minimum": 0 }
+      }
+    },
+    "DrivePage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["folder_id", "scope", "items", "next_cursor"],
+      "properties": {
+        "folder_id": { "$ref": "#/$defs/DriveFolderId" },
+        "scope": { "$ref": "#/$defs/DriveServiceScope" },
+        "items": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/DriveItem" }
+        },
+        "next_cursor": {
+          "oneOf": [
+            { "$ref": "#/$defs/DriveCursor" },
+            { "type": "null" }
+          ]
+        },
+        "folder_version": { "type": ["string", "null"] }
+      }
+    },
+    "DownloadDescriptor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "internal_only",
+        "node_id",
+        "credential_scope",
+        "signed_url"
+      ],
+      "properties": {
+        "internal_only": { "const": true },
+        "node_id": { "$ref": "#/$defs/DriveNodeId" },
+        "credential_scope": { "const": "CookieFree" },
+        "signed_url": { "type": "string", "minLength": 1 },
+        "thumbnail_url": { "type": ["string", "null"] },
+        "expected_size_bytes": { "type": ["integer", "null"], "minimum": 0 },
+        "expected_version": { "type": ["string", "null"] }
+      }
+    },
+    "DriveErrorCode": {
+      "type": "string",
+      "enum": [
+        "AUTH_EXPIRED",
+        "NOT_FOUND",
+        "RATE_LIMITED",
+        "TIMEOUT",
+        "NETWORK",
+        "PARSE",
+        "POLICY_VIOLATION",
+        "CANCELLED",
+        "CONFLICT",
+        "QUOTA_EXCEEDED",
+        "ADP_UNAVAILABLE",
+        "LIMIT_EXCEEDED",
+        "UNSUPPORTED_OPERATION",
+        "RANGE_NOT_SATISFIABLE",
+        "STALE_VALIDATOR",
+        "UNKNOWN"
+      ]
+    }
+  }
+}
