@@ -20,6 +20,9 @@ fun PhotosErrorCode.toStringRes(): Int = when (this) {
     PhotosErrorCode.LoadFailed -> R.string.photos_error_load_failed
     PhotosErrorCode.ExportFailed -> R.string.photos_error_export_failed
     PhotosErrorCode.Cancelled -> R.string.photos_error_cancelled
+    PhotosErrorCode.LogoutInProgress -> R.string.photos_error_logout_in_progress
+    PhotosErrorCode.CleanupFailed -> R.string.photos_error_cleanup_failed
+    PhotosErrorCode.StartupStorageUncertain -> R.string.photos_error_startup_storage_uncertain
 }
 
 @StringRes

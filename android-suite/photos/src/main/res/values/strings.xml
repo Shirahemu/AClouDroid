@@ -88,12 +88,12 @@
     <string name="photos_viewer_meta_media_type">Type</string>
     <string name="photos_viewer_meta_cache_state">Sandbox cache</string>
     <string name="photos_viewer_meta_dimensions_value">%1$d × %2$d</string>
-    <string name="photos_viewer_export_description">Save a copy to a location you choose with Android Storage Access Framework. No broad storage permission is requested.</string>
-    <string name="photos_export_in_progress">Exporting copy…</string>
-    <string name="photos_export_success">Exported copy safely via system picker.</string>
-    <string name="photos_export_cancelled">Export cancelled.</string>
+    <string name="photos_viewer_export_description">Save a cached local copy to a location you choose with Android Storage Access Framework (no live remote streaming or broad storage permission). Cancelling or interrupting mid-write may leave an empty or partial file at the chosen location.</string>
+    <string name="photos_export_in_progress">Exporting cached copy…</string>
+    <string name="photos_export_success">Exported cached copy via system picker.</string>
+    <string name="photos_export_cancelled">Export cancelled. If a partial file was created at the chosen location, you may remove it.</string>
     <string name="photos_export_not_cached">This item is not in the local read-only cache yet.</string>
-    <string name="photos_export_failed">Could not write the exported file to the selected location.</string>
+    <string name="photos_export_failed">Could not complete exporting the cached copy. A partial file may remain at the chosen location.</string>
     <string name="photos_tile_cached_label">Cached</string>
     <string name="photos_tile_remote_placeholder_label">Not cached</string>
 
@@ -139,6 +139,13 @@
     <string name="photos_2fa_loading_message">Submitting verification challenge.</string>
 
     <string name="photos_logout_action">Sign out</string>
+    <string name="photos_logout_loading_title">Signing out</string>
+    <string name="photos_logout_loading_message">Clearing session state and removing sandbox cache files. Sign-in is paused until teardown completes.</string>
+    <string name="photos_cleanup_pending_title">Cleanup required before sign-in</string>
+    <string name="photos_cleanup_pending_message">Session access is disabled, but some local sandbox cache files could not be removed. Retry cleanup before signing in again.</string>
+    <string name="photos_cleanup_startup_uncertain_message">Cold start does not auto-restore sessions, and previous session storage could not be verified. Sign-in and data access stay blocked until cleanup is confirmed.</string>
+    <string name="photos_cleanup_startup_failed_message">Cold start found previous session artifacts or cache files that could not be cleared. Retry cleanup before starting a new explicit sign-in.</string>
+    <string name="photos_cleanup_retry_action">Retry cleanup</string>
     <string name="photos_logout_dialog_title">Sign out of Photos?</string>
     <string name="photos_logout_dialog_message">Your in-memory session state will be cleared and any cached media thumbnails in this app sandbox will be removed.</string>
     <string name="photos_logout_dialog_impact">Files you explicitly exported to other folders will not be affected.</string>
@@ -187,4 +194,7 @@
     <string name="photos_error_load_failed">Could not load your media library. Please try again.</string>
     <string name="photos_error_export_failed">Could not export the selected item.</string>
     <string name="photos_error_cancelled">The operation was cancelled.</string>
+    <string name="photos_error_logout_in_progress">Sign-out is still finishing. Please wait before signing in again.</string>
+    <string name="photos_error_cleanup_failed">Could not finish clearing previous session artifacts or sandbox cache files. Retry cleanup to continue.</string>
+    <string name="photos_error_startup_storage_uncertain">Previous session storage state is uncertain. Retry cleanup to confirm a clean state before signing in.</string>
 </resources>

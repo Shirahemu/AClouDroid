@@ -1,23 +1,52 @@
 package app.acloudroid.suite.photos.storage
 
 import app.acloudroid.suite.photos.model.PhotosCacheStats
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.StandardCopyOption
 
 /**
  * Private, read-only sandbox cache for media thumbnails and local previews.
  *
- * Security invariants:
+ * Security & durability invariants:
  * - Strictly confined to [cacheRootDir] (canonical path check prevents directory traversal).
  * - Rejects cache keys with path separators, parent references, or control characters.
- * - Enforces single-entry and total byte budgets.
- * - Marks committed cache files read-only (`setWritable(false, false)`) after atomic rename.
+ * - Enforces single-entry and total byte budgets; aborts with [IOException] if eviction fails or
+ *   remaining space is insufficient (never silently exceeds [maxTotalBytes]).
+ * - Stages to a same-directory `.tmp_` file, marks it read-only, and publishes via atomic
+ *   same-directory replace (`ATOMIC_MOVE` + `REPLACE_EXISTING`) without pre-deleting the target
+ *   or falling back to non-atomic copy.
+ * - [clearAll] removes both committed cache entries and orphan `.tmp_` staging files and reports
+ *   `false` if any file remains.
+ * - [openReadOnlyBytes] bounds reads to [maxEntryBytes].
+ *
+ * Note: Future live backend integration will introduce generation-isolated cache directories and
+ * streaming export; this shell stores bounded local fixtures/thumbnails only.
  */
-class PhotosSandboxCache(
+class PhotosSandboxCache internal constructor(
     private val cacheRootDir: File,
     private val maxTotalBytes: Long = DEFAULT_MAX_TOTAL_BYTES,
     private val maxEntryBytes: Long = DEFAULT_MAX_ENTRY_BYTES,
+    private val atomicMove: (Path, Path) -> Unit = DEFAULT_ATOMIC_MOVE,
+    private val deleteFile: (File) -> Boolean = DEFAULT_DELETE_FILE,
 ) {
+    constructor(
+        cacheRootDir: File,
+        maxTotalBytes: Long = DEFAULT_MAX_TOTAL_BYTES,
+        maxEntryBytes: Long = DEFAULT_MAX_ENTRY_BYTES,
+    ) : this(
+        cacheRootDir = cacheRootDir,
+        maxTotalBytes = maxTotalBytes,
+        maxEntryBytes = maxEntryBytes,
+        atomicMove = DEFAULT_ATOMIC_MOVE,
+        deleteFile = DEFAULT_DELETE_FILE,
+    )
+
     init {
         require(maxTotalBytes > 0L) { "maxTotalBytes must be positive" }
         require(maxEntryBytes in 1L..maxTotalBytes) { "maxEntryBytes must be in 1..maxTotalBytes" }
@@ -31,28 +60,27 @@ class PhotosSandboxCache(
         ensureRootDirectory()
         val target = resolveSafeFile(cacheKey)
 
-        // Evict oldest files if adding this entry would exceed the total budget.
+        // Strictly enforce total budget before publishing; abort if eviction fails.
         evictIfNeeded(incomingBytes = bytes.size.toLong(), excluding = target)
 
-        val tempFile = File(cacheRootDir, ".tmp_${cacheKey}_${System.nanoTime()}")
+        val tempFile = File(cacheRootDir.canonicalFile, "${TEMP_PREFIX}${cacheKey}_${System.nanoTime()}")
+        var moved = false
         try {
-            tempFile.writeBytes(bytes)
-            if (target.exists()) {
-                target.setWritable(true, true)
-                if (!target.delete()) {
-                    throw IOException("Could not replace existing cache entry")
-                }
+            FileOutputStream(tempFile).use { fos ->
+                fos.write(bytes)
+                fos.flush()
+                runCatching { fos.fd.sync() }
             }
-            if (!tempFile.renameTo(target)) {
-                tempFile.copyTo(target, overwrite = true)
-                tempFile.delete()
-            }
-            target.setReadable(true, true)
-            target.setWritable(false, false)
+            tempFile.setReadable(true, true)
+            tempFile.setWritable(false, false)
+
+            // True atomic same-directory replace: never pre-delete target or fall back to copyTo.
+            atomicMove(tempFile.toPath(), target.toPath())
+            moved = true
             return target
         } finally {
-            if (tempFile.exists()) {
-                tempFile.delete()
+            if (!moved && tempFile.exists()) {
+                deleteFile(tempFile)
             }
         }
     }
@@ -67,7 +95,27 @@ class PhotosSandboxCache(
     @Synchronized
     fun openReadOnlyBytes(cacheKey: String): ByteArray? {
         val file = getReadOnlyFile(cacheKey) ?: return null
-        return runCatching { file.readBytes() }.getOrNull()
+        val reportedLength = file.length()
+        if (reportedLength < 0L || reportedLength > maxEntryBytes) {
+            return null
+        }
+        return runCatching {
+            val out = ByteArrayOutputStream(reportedLength.toInt().coerceAtMost(64 * 1024))
+            val buffer = ByteArray(8 * 1024)
+            var totalRead = 0L
+            FileInputStream(file).use { input ->
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read <= 0) break
+                    totalRead += read
+                    if (totalRead > maxEntryBytes) {
+                        return null
+                    }
+                    out.write(buffer, 0, read)
+                }
+            }
+            out.toByteArray()
+        }.getOrNull()
     }
 
     @Synchronized
@@ -76,7 +124,7 @@ class PhotosSandboxCache(
     @Synchronized
     fun stats(): PhotosCacheStats {
         if (!cacheRootDir.isDirectory) return PhotosCacheStats()
-        val files = listCacheFiles()
+        val files = listCommittedCacheFiles()
         return PhotosCacheStats(
             fileCount = files.size,
             totalBytes = files.sumOf { it.length() },
@@ -84,16 +132,21 @@ class PhotosSandboxCache(
     }
 
     @Synchronized
+    internal fun orphanTempFileCount(): Int {
+        if (!cacheRootDir.isDirectory) return 0
+        return listAllSandboxFiles().count { it.name.startsWith(TEMP_PREFIX) }
+    }
+
+    @Synchronized
     fun clearAll(): Boolean {
         if (!cacheRootDir.exists()) return true
         var allDeleted = true
-        listCacheFiles().forEach { file ->
-            file.setWritable(true, true)
-            if (!file.delete()) {
+        listAllSandboxFiles().forEach { file ->
+            if (!deleteFile(file)) {
                 allDeleted = false
             }
         }
-        return allDeleted
+        return allDeleted && listAllSandboxFiles().isEmpty()
     }
 
     private fun ensureRootDirectory() {
@@ -102,30 +155,36 @@ class PhotosSandboxCache(
         }
     }
 
-    private fun listCacheFiles(): List<File> {
+    private fun listAllSandboxFiles(): List<File> {
+        if (!cacheRootDir.isDirectory) return emptyList()
         val rootCanonical = cacheRootDir.canonicalFile
         return cacheRootDir.listFiles()
             ?.filter { file ->
-                file.isFile &&
-                    !file.name.startsWith(".tmp_") &&
-                    file.canonicalFile.parentFile == rootCanonical
+                file.isFile && file.canonicalFile.parentFile == rootCanonical
             }
             .orEmpty()
     }
 
+    private fun listCommittedCacheFiles(): List<File> {
+        return listAllSandboxFiles().filterNot { it.name.startsWith(TEMP_PREFIX) }
+    }
+
     private fun evictIfNeeded(incomingBytes: Long, excluding: File) {
-        val existing = listCacheFiles()
+        val existing = listCommittedCacheFiles()
             .filterNot { it.name == excluding.name }
             .sortedBy { it.lastModified() }
             .toMutableList()
         var currentTotal = existing.sumOf { it.length() }
-        while (currentTotal + incomingBytes > maxTotalBytes && existing.isNotEmpty()) {
+        while (currentTotal + incomingBytes > maxTotalBytes) {
+            if (existing.isEmpty()) {
+                throw IOException("Insufficient sandbox cache budget")
+            }
             val oldest = existing.removeAt(0)
             val oldestSize = oldest.length()
-            oldest.setWritable(true, true)
-            if (oldest.delete()) {
-                currentTotal -= oldestSize
+            if (!deleteFile(oldest)) {
+                throw IOException("Failed to evict sandbox cache entry")
             }
+            currentTotal -= oldestSize
         }
     }
 
@@ -141,10 +200,25 @@ class PhotosSandboxCache(
         const val CACHE_SUBDIR_NAME: String = "photos-readonly-cache"
         const val DEFAULT_MAX_TOTAL_BYTES: Long = 32L * 1024L * 1024L
         const val DEFAULT_MAX_ENTRY_BYTES: Long = 8L * 1024L * 1024L
+        internal const val TEMP_PREFIX: String = ".tmp_"
 
         private val SAFE_KEY_REGEX = Regex("^[A-Za-z0-9._-]{1,120}$")
         private val UNSAFE_EXPORT_CHARS = Regex("[^A-Za-z0-9._ -]")
         private val REPEATED_DOTS = Regex("\\.{2,}")
+
+        private val DEFAULT_ATOMIC_MOVE: (Path, Path) -> Unit = { source, target ->
+            Files.move(
+                source,
+                target,
+                StandardCopyOption.REPLACE_EXISTING,
+                StandardCopyOption.ATOMIC_MOVE,
+            )
+        }
+
+        private val DEFAULT_DELETE_FILE: (File) -> Boolean = { file ->
+            file.setWritable(true, true)
+            file.delete()
+        }
 
         fun isValidCacheKey(cacheKey: String): Boolean {
             if (cacheKey.isBlank()) return false

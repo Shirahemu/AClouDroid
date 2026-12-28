@@ -286,6 +286,7 @@ fun PhotosAppRoot(
                             onSubmitTwoFactor = controller::submitTwoFactorCode,
                             onCancelAuth = controller::cancelActiveAuth,
                             onRequestLogout = controller::requestLogout,
+                            onRetryLogoutCleanup = controller::retryLogoutCleanup,
                             onThemeModeChanged = controller::setThemeMode,
                             onDynamicColorChanged = controller::setDynamicColor,
                             onContrastModeChanged = controller::setContrastMode,

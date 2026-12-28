@@ -2,6 +2,7 @@ package app.acloudroid.suite.photos
 
 import app.acloudroid.suite.photos.storage.PhotosSandboxCache
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
@@ -78,15 +79,108 @@ class PhotosSandboxCacheTest {
     }
 
     @Test
-    fun clearAllDeletesOnlyCacheEntriesAndResetsStats() {
-        val cache = PhotosSandboxCache(tempDir)
-        cache.putReadOnly("item-a.png", ByteArray(4) { 3 })
-        cache.putReadOnly("item-b.png", ByteArray(8) { 4 })
-        assertEquals(2, cache.stats().fileCount)
+    fun abortsPutWhenEvictionFailsAndNeverExceedsBudget() {
+        var allowDelete = true
+        val cache = PhotosSandboxCache(
+            cacheRootDir = tempDir,
+            maxTotalBytes = 10L,
+            maxEntryBytes = 6L,
+            deleteFile = { file ->
+                if (!allowDelete) {
+                    false
+                } else {
+                    file.setWritable(true, true)
+                    file.delete()
+                }
+            },
+        )
 
-        assertTrue(cache.clearAll())
+        cache.putReadOnly("item-1.png", ByteArray(6) { 1 })
+        allowDelete = false
+
+        val error = runCatching { cache.putReadOnly("item-2.png", ByteArray(6) { 2 }) }.exceptionOrNull()
+        assertTrue("Expected IOException when eviction fails", error is IOException)
+        assertTrue(cache.contains("item-1.png"))
+        assertFalse(cache.contains("item-2.png"))
+        assertEquals(6L, cache.stats().totalBytes)
+        assertEquals(0, cache.orphanTempFileCount())
+    }
+
+    @Test
+    fun failedAtomicRenamePreservesExistingReadOnlyTargetAndRemovesStagedTempFile() {
+        val seedCache = PhotosSandboxCache(tempDir)
+        val originalBytes = byteArrayOf(1, 2, 3, 4)
+        val existing = seedCache.putReadOnly("item-1.png", originalBytes)
+        assertFalse(existing.canWrite())
+
+        val failingMoveCache = PhotosSandboxCache(
+            cacheRootDir = tempDir,
+            atomicMove = { _, _ -> throw IOException("Simulated atomic move failure") },
+        )
+
+        val error = runCatching {
+            failingMoveCache.putReadOnly("item-1.png", byteArrayOf(9, 8, 7, 6))
+        }.exceptionOrNull()
+        assertTrue("Expected IOException on failed atomic replace", error is IOException)
+        assertArrayEquals(
+            "Existing target must remain intact on failed atomic replace",
+            originalBytes,
+            failingMoveCache.openReadOnlyBytes("item-1.png"),
+        )
+        assertFalse(existing.canWrite())
+        assertEquals("Staged .tmp_ file must be cleaned up", 0, failingMoveCache.orphanTempFileCount())
+    }
+
+    @Test
+    fun clearAllRemovesCommittedAndOrphanTempFilesAndReportsFailureWhenDeleteFails() {
+        var allowDelete = true
+        val cache = PhotosSandboxCache(
+            cacheRootDir = tempDir,
+            deleteFile = { file ->
+                if (!allowDelete) {
+                    false
+                } else {
+                    file.setWritable(true, true)
+                    file.delete()
+                }
+            },
+        )
+
+        cache.putReadOnly("item-a.png", ByteArray(4) { 3 })
+        val orphanTmp = File(tempDir, "${PhotosSandboxCache.TEMP_PREFIX}interrupted_123")
+        orphanTmp.writeBytes(byteArrayOf(7, 7, 7))
+        orphanTmp.setWritable(false, false)
+
+        assertEquals(1, cache.stats().fileCount)
+        assertEquals(1, cache.orphanTempFileCount())
+
+        allowDelete = false
+        assertFalse("clearAll must return false when deletion fails", cache.clearAll())
+        assertEquals(1, cache.stats().fileCount)
+        assertEquals(1, cache.orphanTempFileCount())
+
+        allowDelete = true
+        assertTrue("clearAll must delete committed entries and orphan .tmp_ files", cache.clearAll())
         assertEquals(0, cache.stats().fileCount)
         assertEquals(0L, cache.stats().totalBytes)
+        assertEquals(0, cache.orphanTempFileCount())
+    }
+
+    @Test
+    fun openReadOnlyBytesEnforcesMaxEntryBytesBound() {
+        val cache = PhotosSandboxCache(
+            cacheRootDir = tempDir,
+            maxTotalBytes = 64L,
+            maxEntryBytes = 8L,
+        )
+        val oversized = File(tempDir, "oversized.png")
+        oversized.writeBytes(ByteArray(16) { 5 })
+        oversized.setWritable(false, false)
+
+        assertNull(
+            "openReadOnlyBytes must refuse files exceeding maxEntryBytes",
+            cache.openReadOnlyBytes("oversized.png"),
+        )
     }
 
     @Test

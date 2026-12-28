@@ -48,6 +48,9 @@ enum class PhotosErrorCode {
     LoadFailed,
     ExportFailed,
     Cancelled,
+    LogoutInProgress,
+    CleanupFailed,
+    StartupStorageUncertain,
 }
 
 @Immutable
@@ -84,6 +87,33 @@ data class PhotosLibrarySnapshot(
     val albums: List<PhotosAlbum>,
 )
 
+/**
+ * Startup probe result reported by the session-storage boundary (implemented outside the UI
+ * module in a later Keystore/JNI PR). Cold start never auto-restores an Apple session.
+ */
+enum class PhotosStartupStorageState {
+    /** Verified clean: no previous ciphertext, key material, or residual session state. */
+    Clean,
+
+    /** Previous session artifacts exist and must be confirmed cleared before explicit sign-in. */
+    RequiresCleanup,
+
+    /** Storage state could not be verified; fail-closed into CleanupPending until retry succeeds. */
+    Uncertain,
+}
+
+enum class PhotosCleanupOutcome {
+    ConfirmedClean,
+    Failed,
+    Uncertain,
+}
+
+enum class PhotosCleanupReason {
+    StartupStorageUncertain,
+    StartupCleanupFailed,
+    LogoutCleanupFailed,
+}
+
 @Immutable
 sealed interface PhotosSessionState {
     data object Disconnected : PhotosSessionState
@@ -105,6 +135,13 @@ sealed interface PhotosSessionState {
         val region: PhotosRegion,
         val displayLabel: String? = null,
         val isSyntheticFixture: Boolean = false,
+    ) : PhotosSessionState
+
+    data object LoggingOut : PhotosSessionState
+
+    @Immutable
+    data class CleanupPending(
+        val reason: PhotosCleanupReason,
     ) : PhotosSessionState
 }
 

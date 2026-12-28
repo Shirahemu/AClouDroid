@@ -61,6 +61,7 @@ import app.acloudroid.suite.design.theme.SuiteContrastMode
 import app.acloudroid.suite.design.theme.SuiteSpacing
 import app.acloudroid.suite.design.theme.SuiteThemeMode
 import app.acloudroid.suite.photos.R
+import app.acloudroid.suite.photos.model.PhotosCleanupReason
 import app.acloudroid.suite.photos.model.PhotosDebugScenario
 import app.acloudroid.suite.photos.model.PhotosRegion
 import app.acloudroid.suite.photos.model.PhotosSessionState
@@ -75,6 +76,7 @@ fun AccountScreen(
     onSubmitTwoFactor: (code: String) -> Unit,
     onCancelAuth: () -> Unit,
     onRequestLogout: () -> Unit,
+    onRetryLogoutCleanup: () -> Unit,
     onThemeModeChanged: (SuiteThemeMode) -> Unit,
     onDynamicColorChanged: (Boolean) -> Unit,
     onContrastModeChanged: (SuiteContrastMode) -> Unit,
@@ -94,7 +96,12 @@ fun AccountScreen(
     val accountCardState = when (val session = uiState.session) {
         is PhotosSessionState.Disconnected,
         is PhotosSessionState.Authenticating,
+        is PhotosSessionState.LoggingOut,
         -> SuiteAccountStatusState.SignedOut
+
+        is PhotosSessionState.CleanupPending -> SuiteAccountStatusState.AttentionRequired(
+            reasonLabel = stringResource(cleanupReasonMessageRes(session.reason)),
+        )
 
         is PhotosSessionState.TwoFactorRequired,
         is PhotosSessionState.VerifyingTwoFactor,
@@ -126,13 +133,18 @@ fun AccountScreen(
 
         SuiteAccountStatusCard(
             state = accountCardState,
-            action = if (uiState.session is PhotosSessionState.SignedIn) {
-                SuiteActionButton(
+            action = when (uiState.session) {
+                is PhotosSessionState.SignedIn -> SuiteActionButton(
                     labelRes = R.string.photos_logout_action,
                     onClick = onRequestLogout,
                 )
-            } else {
-                null
+
+                is PhotosSessionState.CleanupPending -> SuiteActionButton(
+                    labelRes = R.string.photos_cleanup_retry_action,
+                    onClick = onRetryLogoutCleanup,
+                )
+
+                else -> null
             },
             modifier = Modifier.padding(horizontal = SuiteSpacing.md),
         )
@@ -148,7 +160,9 @@ fun AccountScreen(
         )
 
         SuiteSectionHeader(title = stringResource(R.string.photos_account_section_region))
-        val regionEditable = uiState.session !is PhotosSessionState.SignedIn
+        val regionEditable = uiState.session !is PhotosSessionState.SignedIn &&
+            uiState.session !is PhotosSessionState.LoggingOut &&
+            uiState.session !is PhotosSessionState.CleanupPending
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -204,6 +218,7 @@ fun AccountScreen(
                     twoFactorInput = ""
                     onCancelAuth()
                 },
+                onRetryLogoutCleanup = onRetryLogoutCleanup,
             )
         }
 
@@ -297,6 +312,7 @@ private fun AuthSectionCard(
     onSubmitSignIn: () -> Unit,
     onSubmitTwoFactor: () -> Unit,
     onCancelAuth: () -> Unit,
+    onRetryLogoutCleanup: () -> Unit,
 ) {
     OutlinedCard(
         modifier = Modifier
@@ -310,6 +326,38 @@ private fun AuthSectionCard(
             verticalArrangement = Arrangement.spacedBy(SuiteSpacing.sm),
         ) {
             when (uiState.session) {
+                is PhotosSessionState.LoggingOut -> {
+                    SuiteLoadingState(
+                        title = stringResource(R.string.photos_logout_loading_title),
+                        message = stringResource(R.string.photos_logout_loading_message),
+                        onCancel = null,
+                    )
+                }
+
+                is PhotosSessionState.CleanupPending -> {
+                    val cleanupSession = uiState.session as PhotosSessionState.CleanupPending
+                    Text(
+                        text = stringResource(R.string.photos_cleanup_pending_title),
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                    Text(
+                        text = stringResource(cleanupReasonMessageRes(cleanupSession.reason)),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (uiState.authError != null) {
+                        AuthErrorNotice(errorMessage = stringResource(uiState.authError.toStringRes()))
+                    }
+                    Button(
+                        onClick = onRetryLogoutCleanup,
+                        modifier = Modifier
+                            .sizeIn(minHeight = SuiteSpacing.minTouchTarget)
+                            .testTag("photos_retry_cleanup_button"),
+                    ) {
+                        Text(text = stringResource(R.string.photos_cleanup_retry_action))
+                    }
+                }
+
                 is PhotosSessionState.Authenticating -> {
                     SuiteLoadingState(
                         title = stringResource(R.string.photos_auth_loading_title),
@@ -514,6 +562,12 @@ private fun DebugFixtureControls(
             }
         }
     }
+}
+
+private fun cleanupReasonMessageRes(reason: PhotosCleanupReason): Int = when (reason) {
+    PhotosCleanupReason.StartupStorageUncertain -> R.string.photos_cleanup_startup_uncertain_message
+    PhotosCleanupReason.StartupCleanupFailed -> R.string.photos_cleanup_startup_failed_message
+    PhotosCleanupReason.LogoutCleanupFailed -> R.string.photos_cleanup_pending_message
 }
 
 @Composable
