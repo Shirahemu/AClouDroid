@@ -21,10 +21,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
-use icloud_auth::{
-    AuthHeaderSnapshot, AuthHttpClient, AuthHttpFuture, AuthHttpResponse, AuthOutcome,
-    SecondFactorChallenge,
-};
+use icloud_auth::{AuthHeaderSnapshot, AuthHttpClient, AuthHttpFuture, AuthHttpResponse};
 use icloud_photos::{
     BoxFuture, ExpectedMediaKind, LibraryPageRequest, MediaChunkStream, MediaRequest,
     MediaSizeClass, MediaStreamResponse, PhotosError,
@@ -32,13 +29,13 @@ use icloud_photos::{
 use icloud_photos_facade::{
     AccountPhotosFacade, BoundedMediaDestination, CancellationToken, ErrorCode, FacadeError,
     FacadeLimits, FacadeMediaDownloadRequest, MediaHttpClient, MediaMagic, PhotosLimits,
-    PublishedMedia, RecoveryReason, SecretPassword, SessionStateKind, SignInOutcome,
-    VerificationMethod,
+    PublishedMedia, SecretPassword, SessionStateKind, SignInOutcome, VerificationMethod,
 };
 use icloud_policy::{RequestScope, validate};
 use icloud_session::{
     CookieSet, Dsid, InMemorySessionStore, ServiceEndpoints, SessionHandle, SessionHttpClient,
-    SessionHttpFuture, SessionHttpResponse, SessionSeed,
+    SessionHttpFuture, SessionHttpResponse, SessionSeed, SessionStore, SessionStoreError,
+    StoredSessionRecord,
 };
 use icloud_transport::{
     AuthEndpoint, AuthRequest, Request, SecretValue, Transport, TransportConfig, TransportError,
@@ -576,16 +573,22 @@ async fn end_to_end_2fa_connects_auth_session_and_photos_without_exporting_secre
             CancellationToken::new(),
         )
         .await?;
-    let challenge = match outcome {
-        SignInOutcome::SecondFactorRequired(c) => c,
+    let (attempt_id, challenge) = match outcome {
+        SignInOutcome::SecondFactorRequired {
+            attempt_id,
+            challenge,
+        } => (attempt_id, challenge),
         other => return Err(format!("expected SecondFactorRequired, got {other:?}").into()),
     };
     assert_eq!(challenge.trusted_phones.len(), 1);
     assert_eq!(challenge.trusted_phones[0].id, 7);
 
-    let _ = facade.request_sms_code(7, CancellationToken::new()).await?;
+    let _ = facade
+        .request_sms_code(attempt_id, 7, CancellationToken::new())
+        .await?;
     let authed = facade
         .verify_second_factor(
+            attempt_id,
             "123456",
             VerificationMethod::Sms { phone_id: 7 },
             CancellationToken::new(),
@@ -647,20 +650,6 @@ async fn end_to_end_2fa_connects_auth_session_and_photos_without_exporting_secre
         PublishedMedia::Bytes(Bytes::from_static(SYNTH_JPEG_BYTES))
     );
     assert_eq!(media_client.call_count(), 1);
-
-    let need_2fa =
-        facade.accept_auth_outcome(AuthOutcome::NeedSecondFactor(SecondFactorChallenge {
-            sms_only: true,
-            trusted_phones: Vec::new(),
-        }))?;
-    assert!(matches!(need_2fa, SignInOutcome::SecondFactorRequired(_)));
-    let recovery = facade.accept_auth_outcome(AuthOutcome::RecoveryRequired(
-        RecoveryReason::InteractiveChallengeGate,
-    ))?;
-    assert_eq!(
-        recovery,
-        SignInOutcome::RecoveryRequired(RecoveryReason::InteractiveChallengeGate)
-    );
 
     Ok(())
 }
@@ -732,13 +721,17 @@ async fn late_auth_and_2fa_cannot_resurrect_after_logout_cancel_or_new_login() -
             CancellationToken::new(),
         )
         .await?;
-    assert!(matches!(res, SignInOutcome::SecondFactorRequired(_)));
+    let attempt_id = match res {
+        SignInOutcome::SecondFactorRequired { attempt_id, .. } => attempt_id,
+        other => return Err(format!("expected SecondFactorRequired, got {other:?}").into()),
+    };
 
     // Launch verify_second_factor; while in-flight, run logout().
     let f_verify = Arc::clone(&facade);
     let verify_task = tokio::spawn(async move {
         f_verify
             .verify_second_factor(
+                attempt_id,
                 "123456",
                 VerificationMethod::TrustedDevice,
                 CancellationToken::new(),
@@ -811,6 +804,7 @@ async fn late_auth_and_2fa_cannot_resurrect_after_logout_cancel_or_new_login() -
     // Late verify_second_factor after cancel_sign_in MUST fail closed (no stale flow reuse).
     let stale_verify = facade2
         .verify_second_factor(
+            attempt_id,
             "123456",
             VerificationMethod::TrustedDevice,
             CancellationToken::new(),
@@ -826,7 +820,23 @@ async fn late_auth_and_2fa_cannot_resurrect_after_logout_cancel_or_new_login() -
             CancellationToken::new(),
         )
         .await?;
-    assert!(matches!(new_login, SignInOutcome::SecondFactorRequired(_)));
+    let new_attempt_id = match new_login {
+        SignInOutcome::SecondFactorRequired { attempt_id, .. } => attempt_id,
+        other => return Err(format!("expected SecondFactorRequired, got {other:?}").into()),
+    };
+    assert_ne!(new_attempt_id, attempt_id);
+    // Submitting stale `attempt_id` against the new pending 2FA flow MUST fail closed.
+    assert_eq!(
+        facade2
+            .verify_second_factor(
+                attempt_id,
+                "123456",
+                VerificationMethod::TrustedDevice,
+                CancellationToken::new(),
+            )
+            .await,
+        Err(FacadeError::Cancelled)
+    );
     assert!(facade2.status().auth_in_progress);
 
     Ok(())
@@ -2133,5 +2143,322 @@ async fn commit_uncertain_invalidates_active_and_cancels_cdn_while_write_failed_
     assert_eq!(fresh.summary.state, SessionStateKind::Active);
 
     let _ = fs::remove_dir(&dir);
+    Ok(())
+}
+
+// -----------------------------------------------------------------------------
+// 11. PR #7 Re-Review: Deterministic barrier SessionStore tests for
+//     old auth commit vs cancel_sign_in / newer begin_sign_in, and atomic local logout
+// -----------------------------------------------------------------------------
+
+struct SaveBarrier {
+    entered_tx: std::sync::mpsc::SyncSender<()>,
+    release_rx: std::sync::mpsc::Receiver<()>,
+    fail_uncertain: bool,
+}
+
+struct BarrierSessionStore {
+    inner: InMemorySessionStore,
+    save_barrier: Mutex<Option<SaveBarrier>>,
+}
+
+impl BarrierSessionStore {
+    fn new() -> Self {
+        Self {
+            inner: InMemorySessionStore::new(),
+            save_barrier: Mutex::new(None),
+        }
+    }
+
+    fn arm_save_barrier(
+        &self,
+        fail_uncertain: bool,
+    ) -> (
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::SyncSender<()>,
+    ) {
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        if let Ok(mut guard) = self.save_barrier.lock() {
+            *guard = Some(SaveBarrier {
+                entered_tx,
+                release_rx,
+                fail_uncertain,
+            });
+        }
+        (entered_rx, release_tx)
+    }
+}
+
+impl SessionStore for BarrierSessionStore {
+    fn save_atomic(&self, record: &StoredSessionRecord) -> Result<(), SessionStoreError> {
+        let barrier = self.save_barrier.lock().ok().and_then(|mut g| g.take());
+        if let Some(b) = barrier {
+            let _ = b.entered_tx.send(());
+            let _ = b.release_rx.recv_timeout(std::time::Duration::from_secs(2));
+            if b.fail_uncertain {
+                self.inner.fail_next_save_uncertain();
+            }
+        }
+        self.inner.save_atomic(record)
+    }
+
+    fn load(&self) -> Result<Option<StoredSessionRecord>, SessionStoreError> {
+        self.inner.load()
+    }
+
+    fn mark_cleanup_pending(&self) -> Result<(), SessionStoreError> {
+        self.inner.mark_cleanup_pending()
+    }
+
+    fn complete_cleanup(&self) -> Result<(), SessionStoreError> {
+        self.inner.complete_cleanup()
+    }
+
+    fn is_cleanup_pending(&self) -> Result<bool, SessionStoreError> {
+        self.inner.is_cleanup_pending()
+    }
+}
+
+fn make_2fa_full_responders(
+    dsid: &'static str,
+) -> (Vec<AuthAsyncResponder>, Vec<SessionAsyncResponder>) {
+    let mut auth = make_2fa_auth_responders_for_begin();
+    auth.push(Box::new(|_req| {
+        Box::pin(async move {
+            Ok(AuthHttpResponse {
+                status: 204,
+                final_scope: RequestScope::Auth,
+                auth_headers: AuthHeaderSnapshot::default(),
+                body: Bytes::new(),
+            })
+        })
+    }));
+    auth.push(Box::new(|_req| {
+        Box::pin(async move {
+            Ok(AuthHttpResponse {
+                status: 204,
+                final_scope: RequestScope::Auth,
+                auth_headers: AuthHeaderSnapshot {
+                    apple_session_token: Some(SecretValue::new("ds-sess-tok")?),
+                    apple_twosv_trust_token: Some(SecretValue::new("twosv-trust-tok")?),
+                    ..AuthHeaderSnapshot::default()
+                },
+                body: Bytes::new(),
+            })
+        })
+    }));
+    let sess: Vec<SessionAsyncResponder> = vec![Box::new(move |_req| {
+        Box::pin(async move { make_account_login_response(dsid) })
+    })];
+    (auth, sess)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn barrier_store_linearizes_auth_commit_against_cancel_and_new_begin() -> TestResult {
+    // Subcase A: verify_second_factor parked inside save_atomic() -> concurrent cancel_sign_in()
+    // MUST block until save_atomic() finishes (cannot complete before old commit publishes).
+    let (auth_r, sess_r) = make_2fa_full_responders("9990301");
+    let store = Arc::new(BarrierSessionStore::new());
+    let session = SessionHandle::new(
+        Region::Global,
+        Arc::new(ScriptedSessionClient::new(Vec::new())),
+        Arc::clone(&store),
+    )?;
+    let facade = Arc::new(AccountPhotosFacade::from_parts(
+        Region::Global,
+        Arc::new(ScriptedAuthClient::new(auth_r, sess_r)),
+        session,
+        Arc::new(ScriptedMediaClient::new(Vec::new())),
+        FacadeLimits::default(),
+    )?);
+
+    let attempt1 = match facade
+        .begin_sign_in(
+            "a@icloud.com",
+            SecretPassword::new("pw-a")?,
+            CancellationToken::new(),
+        )
+        .await?
+    {
+        SignInOutcome::SecondFactorRequired { attempt_id, .. } => attempt_id,
+        other => return Err(format!("expected 2FA, got {other:?}").into()),
+    };
+
+    let (entered_rx, release_tx) = store.arm_save_barrier(false);
+    let f_verify = Arc::clone(&facade);
+    let verify_task = tokio::spawn(async move {
+        f_verify
+            .verify_second_factor(
+                attempt1,
+                "123456",
+                VerificationMethod::TrustedDevice,
+                CancellationToken::new(),
+            )
+            .await
+    });
+
+    tokio::task::spawn_blocking(move || entered_rx.recv_timeout(std::time::Duration::from_secs(2)))
+        .await??;
+
+    // Concurrent cancel_sign_in() MUST wait for establish_seed_for_attempt's session_transition_lock.
+    let f_cancel = Arc::clone(&facade);
+    let mut cancel_task = tokio::task::spawn_blocking(move || f_cancel.cancel_sign_in());
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), &mut cancel_task)
+            .await
+            .is_err(),
+        "cancel_sign_in must linearize with in-progress save_atomic in establish_seed_for_attempt"
+    );
+
+    let _ = release_tx.send(());
+    let res = verify_task.await??;
+    assert!(matches!(res, SignInOutcome::Authenticated(_)));
+    cancel_task.await?;
+
+    // Subcase B: CommitUncertain during save_atomic() while a newer begin_sign_in() is waiting ->
+    // old commit enters CleanupPending, newer begin_sign_in() sees CleanupPending deterministically.
+    let (mut auth_r2, sess_r2) = make_2fa_full_responders("9990302");
+    auth_r2.extend(make_2fa_auth_responders_for_begin());
+    let store2 = Arc::new(BarrierSessionStore::new());
+    let session2 = SessionHandle::new(
+        Region::Global,
+        Arc::new(ScriptedSessionClient::new(Vec::new())),
+        Arc::clone(&store2),
+    )?;
+    let facade2 = Arc::new(AccountPhotosFacade::from_parts(
+        Region::Global,
+        Arc::new(ScriptedAuthClient::new(auth_r2, sess_r2)),
+        session2,
+        Arc::new(ScriptedMediaClient::new(Vec::new())),
+        FacadeLimits::default(),
+    )?);
+
+    let attempt2 = match facade2
+        .begin_sign_in(
+            "b@icloud.com",
+            SecretPassword::new("pw-b")?,
+            CancellationToken::new(),
+        )
+        .await?
+    {
+        SignInOutcome::SecondFactorRequired { attempt_id, .. } => attempt_id,
+        other => return Err(format!("expected 2FA, got {other:?}").into()),
+    };
+
+    let (entered_rx2, release_tx2) = store2.arm_save_barrier(true);
+    let f_verify2 = Arc::clone(&facade2);
+    let verify_task2 = tokio::spawn(async move {
+        f_verify2
+            .verify_second_factor(
+                attempt2,
+                "123456",
+                VerificationMethod::TrustedDevice,
+                CancellationToken::new(),
+            )
+            .await
+    });
+
+    tokio::task::spawn_blocking(move || {
+        entered_rx2.recv_timeout(std::time::Duration::from_secs(2))
+    })
+    .await??;
+
+    let f_new = Arc::clone(&facade2);
+    let mut new_begin_task = tokio::spawn(async move {
+        f_new
+            .begin_sign_in(
+                "c@icloud.com",
+                SecretPassword::new("pw-c")?,
+                CancellationToken::new(),
+            )
+            .await
+    });
+
+    // Newer begin_sign_in() MUST wait for old establish_seed_for_attempt's session_transition_lock.
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), &mut new_begin_task)
+            .await
+            .is_err(),
+        "new begin_sign_in must linearize with in-progress establish_seed_for_attempt"
+    );
+
+    let _ = release_tx2.send(());
+    assert_eq!(
+        verify_task2.await?,
+        Err(FacadeError::Session(icloud_session::SessionError::Storage(
+            SessionStoreError::CommitUncertain
+        )))
+    );
+    assert_eq!(new_begin_task.await?, Err(FacadeError::CleanupPending));
+    assert_eq!(
+        facade2.status().summary.state,
+        SessionStateKind::CleanupPending
+    );
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn logout_atomic_local_phase_eliminates_window_against_concurrent_establish() -> TestResult {
+    let remote_logout_started = Arc::new(Notify::new());
+    let remote_logout_started_c = Arc::clone(&remote_logout_started);
+    let (release_remote_tx, release_remote_rx) = oneshot::channel::<()>();
+
+    let session_client = Arc::new(ScriptedSessionClient::new(vec![Box::new(move |_req| {
+        Box::pin(async move {
+            remote_logout_started_c.notify_one();
+            let _ = release_remote_rx.await;
+            Ok(ok_session_resp(Region::Global, Vec::new(), Bytes::new()))
+        })
+    })]));
+    let store = Arc::new(InMemorySessionStore::new());
+    let session = SessionHandle::new(Region::Global, Arc::clone(&session_client), store)?;
+    let facade = Arc::new(AccountPhotosFacade::from_parts(
+        Region::Global,
+        Arc::new(ScriptedAuthClient::empty()),
+        session,
+        Arc::new(ScriptedMediaClient::new(Vec::new())),
+        FacadeLimits::default(),
+    )?);
+
+    facade.establish_seed(make_seed(
+        Region::Global,
+        "9990401",
+        Some("https://p42-ckdatabasews.icloud.com"),
+    )?)?;
+
+    // Start logout; before remote POST finishes, local phase has ALREADY atomically moved
+    // SessionHandle into CleanupPending under session_transition_lock.
+    let f_logout = Arc::clone(&facade);
+    let logout_task = tokio::spawn(async move { f_logout.logout(CancellationToken::new()).await });
+    remote_logout_started.notified().await;
+
+    // Concurrent establish_seed MUST fail closed with CleanupPending (zero window to sneak in
+    // a new session that would later be wiped by finish_logout).
+    assert_eq!(
+        facade.establish_seed(make_seed(
+            Region::Global,
+            "9990402",
+            Some("https://p55-ckdatabasews.icloud.com"),
+        )?),
+        Err(FacadeError::CleanupPending)
+    );
+    assert_eq!(
+        facade.status().summary.state,
+        SessionStateKind::CleanupPending
+    );
+
+    let _ = release_remote_tx.send(());
+    logout_task.await??;
+    assert_eq!(facade.status().summary.state, SessionStateKind::LoggedOut);
+
+    // After logout finishes cleanly, establishing the new session succeeds.
+    let established = facade.establish_seed(make_seed(
+        Region::Global,
+        "9990402",
+        Some("https://p55-ckdatabasews.icloud.com"),
+    )?)?;
+    assert_eq!(established.summary.state, SessionStateKind::Active);
     Ok(())
 }

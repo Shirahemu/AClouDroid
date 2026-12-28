@@ -29,12 +29,12 @@ mod registry;
 mod transport;
 
 pub use crate::contract::{
-    BoundedMediaDestination, DEFAULT_MAX_MEDIA_HANDLES, FacadeAlbum, FacadeAlbumAssetsPage,
-    FacadeAlbumRelation, FacadeLimits, FacadeMasterPayload, FacadeMediaDownloadRequest,
-    FacadeMediaDownloadResult, FacadePhotoChangesPage, FacadePhotoItem, FacadePhotoPage,
-    FacadeRefreshUrlsResult, FacadeRefreshedMediaHandles, FacadeSecondFactorChallenge,
-    FacadeSessionStatus, FacadeTrustedPhone, MAX_CONFIGURABLE_MEDIA_HANDLES, MediaHandle,
-    MediaVariant, PublishedMedia, SignInOutcome,
+    AuthAttemptId, BoundedMediaDestination, DEFAULT_MAX_MEDIA_HANDLES, FacadeAlbum,
+    FacadeAlbumAssetsPage, FacadeAlbumRelation, FacadeLimits, FacadeMasterPayload,
+    FacadeMediaDownloadRequest, FacadeMediaDownloadResult, FacadePhotoChangesPage, FacadePhotoItem,
+    FacadePhotoPage, FacadeRefreshUrlsResult, FacadeRefreshedMediaHandles,
+    FacadeSecondFactorChallenge, FacadeSessionStatus, FacadeTrustedPhone,
+    MAX_CONFIGURABLE_MEDIA_HANDLES, MediaHandle, MediaVariant, PublishedMedia, SignInOutcome,
 };
 pub use crate::error::FacadeError;
 pub use crate::facade::AccountPhotosFacade;

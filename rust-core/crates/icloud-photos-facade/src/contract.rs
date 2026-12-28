@@ -116,13 +116,33 @@ impl From<SecondFactorChallenge> for FacadeSecondFactorChallenge {
     }
 }
 
+/// Opaque identifier binding a pending 2FA/SMS sign-in attempt across async/UI/JNI callbacks.
+///
+/// Prevents a stale 2FA or SMS callback from an earlier attempt from driving or committing
+/// against a newer sign-in attempt, logout, or account switch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct AuthAttemptId(u64);
+
+impl AuthAttemptId {
+    pub(crate) const fn new(id: u64) -> Self {
+        Self(id)
+    }
+
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
 /// Typed authentication transition outcome returned across the facade boundary.
 ///
 /// Unlike [`icloud_auth::AuthOutcome`], this type never exposes [`icloud_session::SessionSeed`],
 /// cookies, DSIDs, or raw service endpoints.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SignInOutcome {
-    SecondFactorRequired(FacadeSecondFactorChallenge),
+    SecondFactorRequired {
+        attempt_id: AuthAttemptId,
+        challenge: FacadeSecondFactorChallenge,
+    },
     Authenticated(FacadeSessionStatus),
     RecoveryRequired(RecoveryReason),
 }

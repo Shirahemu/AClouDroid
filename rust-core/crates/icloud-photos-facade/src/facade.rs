@@ -25,11 +25,11 @@ use icloud_transport::{CancellationToken, Transport};
 use icloud_types::Region;
 
 use crate::contract::{
-    BoundedMediaDestination, FacadeAlbum, FacadeAlbumAssetsPage, FacadeAlbumRelation, FacadeLimits,
-    FacadeMasterPayload, FacadeMediaDownloadRequest, FacadeMediaDownloadResult,
-    FacadePhotoChangesPage, FacadePhotoItem, FacadePhotoPage, FacadeRefreshUrlsResult,
-    FacadeRefreshedMediaHandles, FacadeSecondFactorChallenge, FacadeSessionStatus, MediaVariant,
-    SignInOutcome,
+    AuthAttemptId, BoundedMediaDestination, FacadeAlbum, FacadeAlbumAssetsPage,
+    FacadeAlbumRelation, FacadeLimits, FacadeMasterPayload, FacadeMediaDownloadRequest,
+    FacadeMediaDownloadResult, FacadePhotoChangesPage, FacadePhotoItem, FacadePhotoPage,
+    FacadeRefreshUrlsResult, FacadeRefreshedMediaHandles, FacadeSecondFactorChallenge,
+    FacadeSessionStatus, MediaVariant, SignInOutcome,
 };
 use crate::error::FacadeError;
 use crate::registry::MediaHandleRegistry;
@@ -216,10 +216,17 @@ where
         }
     }
 
-    /// Cancels any pending authentication/2FA attempt immediately, even if `begin_sign_in` or
-    /// `verify_second_factor` is currently executing, so the stale attempt can never store a
-    /// pending 2FA flow or establish a session.
+    /// Cancels any pending authentication/2FA attempt immediately, synchronized under
+    /// `session_transition_lock` with `begin_sign_in`, `establish_seed_for_attempt`,
+    /// `establish_seed`, and `logout`, so a stale attempt can never store a pending 2FA flow
+    /// or commit a session.
     pub fn cancel_sign_in(&self) {
+        let _transition_guard = self.session_transition_lock.lock();
+        self.cancel_sign_in_locked();
+    }
+
+    /// Internal helper: caller MUST already hold `session_transition_lock`.
+    fn cancel_sign_in_locked(&self) {
         if let Ok(mut guard) = self.auth_state.lock() {
             guard.invalidate_all();
         }
@@ -232,7 +239,9 @@ where
 
     /// Begins direct IDMS Web SRP-6a sign-in for the facade's explicit [`Region`].
     ///
-    /// Bound to a unique monotonic `attempt_id` and per-attempt cancellation token:
+    /// Bound to a unique monotonic opaque [`AuthAttemptId`] and per-attempt cancellation token,
+    /// linearized with `cancel_sign_in`, `logout`, `establish_seed`, and
+    /// `establish_seed_for_attempt` under `session_transition_lock` (never held across `.await`):
     /// - Concurrent `logout()`, `cancel_sign_in()`, `switch_account_with_seed()`, or a newer
     ///   `begin_sign_in()` immediately invalidates this attempt so a late `SessionSeed` can
     ///   never resurrect a logged-out session or overwrite a newer login.
@@ -243,18 +252,22 @@ where
         password: SecretPassword,
         cancel: CancellationToken,
     ) -> Result<SignInOutcome, FacadeError> {
-        if cancel.is_cancelled() {
-            return Err(FacadeError::Cancelled);
-        }
-        if self.session.summary().state == SessionStateKind::CleanupPending {
-            return Err(FacadeError::CleanupPending);
-        }
-
-        let (attempt_id, attempt_cancel) = self
-            .auth_state
-            .lock()
-            .map_err(|_| FacadeError::Cancelled)?
-            .begin_new();
+        let (attempt_id, attempt_cancel) = {
+            let _transition_guard = self
+                .session_transition_lock
+                .lock()
+                .map_err(|_| FacadeError::Cancelled)?;
+            if cancel.is_cancelled() {
+                return Err(FacadeError::Cancelled);
+            }
+            if self.session.summary().state == SessionStateKind::CleanupPending {
+                return Err(FacadeError::CleanupPending);
+            }
+            self.auth_state
+                .lock()
+                .map_err(|_| FacadeError::Cancelled)?
+                .begin_new()
+        };
 
         let mut flow_guard = self.auth_flow.lock().await;
         if let Some(mut prev) = flow_guard.take() {
@@ -304,7 +317,10 @@ where
         match outcome {
             AuthOutcome::NeedSecondFactor(challenge) => {
                 *flow_guard = Some(PendingAuthFlow { attempt_id, flow });
-                Ok(SignInOutcome::SecondFactorRequired(challenge.into()))
+                Ok(SignInOutcome::SecondFactorRequired {
+                    attempt_id: AuthAttemptId::new(attempt_id),
+                    challenge: challenge.into(),
+                })
             }
             AuthOutcome::RecoveryRequired(reason) => {
                 self.clear_attempt_if_matching(attempt_id);
@@ -312,16 +328,18 @@ where
             }
             AuthOutcome::Authenticated(seed) => {
                 drop(flow_guard);
-                let status = self.establish_seed_for_attempt(*seed, attempt_id, &attempt_cancel)?;
+                let status =
+                    self.establish_seed_for_attempt(*seed, attempt_id, &attempt_cancel, &cancel)?;
                 Ok(SignInOutcome::Authenticated(status))
             }
         }
     }
 
     /// Explicitly requests an SMS 2FA code for a caller-chosen `phone_id` from the pending
-    /// [`FacadeSecondFactorChallenge`] bound to the active attempt. Never auto-selects a phone.
+    /// [`FacadeSecondFactorChallenge`] bound to `attempt_id`. Never auto-selects a phone.
     pub async fn request_sms_code(
         &self,
+        attempt_id: AuthAttemptId,
         phone_id: u32,
         cancel: CancellationToken,
     ) -> Result<FacadeSecondFactorChallenge, FacadeError> {
@@ -330,8 +348,9 @@ where
         }
 
         let mut flow_guard = self.auth_flow.lock().await;
-        let (attempt_id, attempt_cancel) = match self.validate_pending_flow(&mut flow_guard)? {
-            Some(pair) => pair,
+        let expected_id = attempt_id.as_u64();
+        let attempt_cancel = match self.validate_pending_flow(&mut flow_guard, expected_id)? {
+            Some(token) => token,
             None => return Err(FacadeError::Auth(icloud_auth::AuthError::InvalidState)),
         };
 
@@ -351,17 +370,17 @@ where
                 if let Some(mut stale) = flow_guard.take() {
                     stale.flow.cancel();
                 }
-                self.clear_attempt_if_matching(attempt_id);
+                self.clear_attempt_if_matching(expected_id);
                 return Err(FacadeError::Cancelled);
             }
             res = pending.flow.request_sms(phone_id, req_cancel.clone()) => res,
         };
 
-        if !self.is_attempt_current(attempt_id, &attempt_cancel) {
+        if !self.is_attempt_current(expected_id, &attempt_cancel) {
             if let Some(mut stale) = flow_guard.take() {
                 stale.flow.cancel();
             }
-            self.clear_attempt_if_matching(attempt_id);
+            self.clear_attempt_if_matching(expected_id);
             return Err(FacadeError::Cancelled);
         }
 
@@ -370,14 +389,16 @@ where
             .map_err(FacadeError::from)
     }
 
-    /// Submits a 2FA verification code bound to the pending attempt's `attempt_id` and
-    /// `attempt_cancel`.
+    /// Submits a 2FA verification code bound to the opaque [`AuthAttemptId`] returned by
+    /// [`Self::begin_sign_in`].
     ///
-    /// Atomically checks `attempt_id` before establishing the resulting [`SessionSeed`] so a
-    /// concurrent `logout()`, `cancel_sign_in()`, `switch_account_with_seed()`, or newer
-    /// `begin_sign_in()` can never be overwritten by a late 2FA completion.
+    /// Atomically checks `attempt_id`, `attempt_cancel`, and `cancel` under
+    /// `session_transition_lock` across `SessionHandle::establish`, preventing any late 2FA
+    /// completion from committing after `logout()`, `cancel_sign_in()`, `switch_account_with_seed()`,
+    /// or a newer `begin_sign_in()`.
     pub async fn verify_second_factor(
         &self,
+        attempt_id: AuthAttemptId,
         code: &str,
         method: VerificationMethod,
         cancel: CancellationToken,
@@ -387,8 +408,9 @@ where
         }
 
         let mut flow_guard = self.auth_flow.lock().await;
-        let (attempt_id, attempt_cancel) = match self.validate_pending_flow(&mut flow_guard)? {
-            Some(pair) => pair,
+        let expected_id = attempt_id.as_u64();
+        let attempt_cancel = match self.validate_pending_flow(&mut flow_guard, expected_id)? {
+            Some(token) => token,
             None => return Err(FacadeError::Auth(icloud_auth::AuthError::InvalidState)),
         };
 
@@ -408,17 +430,17 @@ where
                 if let Some(mut stale) = flow_guard.take() {
                     stale.flow.cancel();
                 }
-                self.clear_attempt_if_matching(attempt_id);
+                self.clear_attempt_if_matching(expected_id);
                 return Err(FacadeError::Cancelled);
             }
             res = pending.flow.verify_code(code, method, req_cancel.clone()) => res,
         };
 
-        if cancel.is_cancelled() || !self.is_attempt_current(attempt_id, &attempt_cancel) {
+        if cancel.is_cancelled() || !self.is_attempt_current(expected_id, &attempt_cancel) {
             if let Some(mut stale) = flow_guard.take() {
                 stale.flow.cancel();
             }
-            self.clear_attempt_if_matching(attempt_id);
+            self.clear_attempt_if_matching(expected_id);
             return Err(FacadeError::Cancelled);
         }
 
@@ -431,40 +453,27 @@ where
                     if let Some(mut failed) = flow_guard.take() {
                         failed.flow.cancel();
                     }
-                    self.clear_attempt_if_matching(attempt_id);
+                    self.clear_attempt_if_matching(expected_id);
                 }
                 return Err(FacadeError::from(err));
             }
         };
 
         match outcome {
-            AuthOutcome::NeedSecondFactor(challenge) => {
-                Ok(SignInOutcome::SecondFactorRequired(challenge.into()))
-            }
+            AuthOutcome::NeedSecondFactor(challenge) => Ok(SignInOutcome::SecondFactorRequired {
+                attempt_id,
+                challenge: challenge.into(),
+            }),
             AuthOutcome::RecoveryRequired(reason) => {
                 let _ = flow_guard.take();
-                self.clear_attempt_if_matching(attempt_id);
+                self.clear_attempt_if_matching(expected_id);
                 Ok(SignInOutcome::RecoveryRequired(reason))
             }
             AuthOutcome::Authenticated(seed) => {
                 let _ = flow_guard.take();
                 drop(flow_guard);
-                let status = self.establish_seed_for_attempt(*seed, attempt_id, &attempt_cancel)?;
-                Ok(SignInOutcome::Authenticated(status))
-            }
-        }
-    }
-
-    /// Connects an externally obtained [`AuthOutcome`] into [`SessionHandle`] without exposing
-    /// [`SessionSeed`] or raw credentials across the facade boundary.
-    pub fn accept_auth_outcome(&self, outcome: AuthOutcome) -> Result<SignInOutcome, FacadeError> {
-        match outcome {
-            AuthOutcome::NeedSecondFactor(challenge) => {
-                Ok(SignInOutcome::SecondFactorRequired(challenge.into()))
-            }
-            AuthOutcome::RecoveryRequired(reason) => Ok(SignInOutcome::RecoveryRequired(reason)),
-            AuthOutcome::Authenticated(seed) => {
-                let status = self.establish_seed(*seed)?;
+                let status =
+                    self.establish_seed_for_attempt(*seed, expected_id, &attempt_cancel, &cancel)?;
                 Ok(SignInOutcome::Authenticated(status))
             }
         }
@@ -497,8 +506,9 @@ where
                     err,
                     SessionError::Storage(SessionStoreError::CommitUncertain)
                         | SessionError::CleanupPending
-                ) {
-                    self.cancel_sign_in();
+                ) && self.session.summary().state == SessionStateKind::CleanupPending
+                {
+                    self.cancel_sign_in_locked();
                     if let Ok(mut guard) = self.lifecycle.lock() {
                         guard.invalidate_current();
                     }
@@ -507,7 +517,7 @@ where
             }
         };
 
-        self.cancel_sign_in();
+        self.cancel_sign_in_locked();
         let snapshot = self.session.active_snapshot()?;
         if let Ok(mut guard) = self.lifecycle.lock() {
             let _ = guard.install_binding(snapshot.binding);
@@ -545,14 +555,21 @@ where
         let summary = match self.session.restore_from_store(cancel).await {
             Ok(summary) => summary,
             Err(err) => {
+                // Only invalidate lifecycle/auth if `SessionHandle` is actually in CleanupPending
+                // (never let a stale restore error clobber a newer Active session or auth attempt).
                 if matches!(
                     err,
                     SessionError::Storage(SessionStoreError::CommitUncertain)
-                        | SessionError::CleanupPending
                 ) {
-                    self.cancel_sign_in();
-                    if let Ok(mut guard) = self.lifecycle.lock() {
-                        guard.invalidate_current();
+                    let _transition_guard = self
+                        .session_transition_lock
+                        .lock()
+                        .map_err(|_| FacadeError::SessionInvalidated)?;
+                    if self.session.summary().state == SessionStateKind::CleanupPending {
+                        self.cancel_sign_in_locked();
+                        if let Ok(mut guard) = self.lifecycle.lock() {
+                            guard.invalidate_current();
+                        }
                     }
                 }
                 return Err(FacadeError::from(err));
@@ -588,7 +605,7 @@ where
     ///
     /// Routine cookie or endpoint rotation preserves `generation`; confirmed expiration or
     /// invalidation cancels ONLY the binding that was active when `refresh_session` started
-    /// (`invalidate_if_matching`), never a newer session established concurrently.
+    /// (`invalidate_if_matching`), never a newer session or auth attempt established concurrently.
     pub async fn refresh_session(
         &self,
         cancel: CancellationToken,
@@ -616,37 +633,52 @@ where
                         | SessionError::NotAuthenticated
                         | SessionError::Storage(SessionStoreError::CommitUncertain)
                         | SessionError::Storage(SessionStoreError::CleanupFailed)
-                ) && let Some(ref binding) = captured_binding
-                    && let Ok(mut guard) = self.lifecycle.lock()
-                {
-                    guard.invalidate_if_matching(binding);
-                }
-                if matches!(
-                    err,
-                    SessionError::Storage(SessionStoreError::CommitUncertain)
                 ) {
-                    self.cancel_sign_in();
+                    let _transition_guard = self
+                        .session_transition_lock
+                        .lock()
+                        .map_err(|_| FacadeError::SessionInvalidated)?;
+                    if let Some(ref binding) = captured_binding
+                        && let Ok(mut guard) = self.lifecycle.lock()
+                    {
+                        guard.invalidate_if_matching(binding);
+                    }
+                    if matches!(
+                        err,
+                        SessionError::Storage(SessionStoreError::CommitUncertain)
+                    ) && self.session.summary().state == SessionStateKind::CleanupPending
+                    {
+                        self.cancel_sign_in_locked();
+                    }
                 }
                 Err(FacadeError::from(err))
             }
         }
     }
 
-    /// Signs out of the active session: atomically invalidates any in-flight auth attempt,
-    /// cancels all in-flight JSON and CDN operations, clears cached media handles, zeroizes
-    /// local secrets, and completes durable logout cleanup through [`SessionHandle::logout`].
+    /// Signs out of the active session atomically with respect to concurrent `establish_seed`
+    /// and `begin_sign_in`:
+    /// 1. Under `session_transition_lock` (never held across `.await`), cancels any in-flight
+    ///    auth attempt, clears facade lifecycle/media handles, and synchronously executes
+    ///    [`SessionHandle::begin_logout_local`] so `SessionHandle` is already in `CleanupPending`
+    ///    with local secrets cleared before `session_transition_lock` is released.
+    /// 2. Outside all `std::sync::Mutex` locks, awaits [`SessionHandle::finish_logout`].
     pub async fn logout(&self, cancel: CancellationToken) -> Result<(), FacadeError> {
-        {
+        let pending = {
             let _transition_guard = self
                 .session_transition_lock
                 .lock()
                 .map_err(|_| FacadeError::SessionInvalidated)?;
-            self.cancel_sign_in();
+            self.cancel_sign_in_locked();
             if let Ok(mut guard) = self.lifecycle.lock() {
                 guard.invalidate_current();
             }
-        }
-        self.session.logout(cancel).await.map_err(FacadeError::from)
+            self.session.begin_logout_local()?
+        };
+        self.session
+            .finish_logout(pending, cancel)
+            .await
+            .map_err(FacadeError::from)
     }
 
     /// Retries a pending durable logout cleanup when in `CleanupPending`.
@@ -655,7 +687,7 @@ where
             .session_transition_lock
             .lock()
             .map_err(|_| FacadeError::SessionInvalidated)?;
-        self.cancel_sign_in();
+        self.cancel_sign_in_locked();
         if let Ok(mut guard) = self.lifecycle.lock() {
             guard.invalidate_current();
         }
@@ -920,18 +952,21 @@ where
     fn validate_pending_flow(
         &self,
         flow_guard: &mut Option<PendingAuthFlow<A>>,
-    ) -> Result<Option<(u64, CancellationToken)>, FacadeError> {
+        expected_attempt_id: u64,
+    ) -> Result<Option<CancellationToken>, FacadeError> {
         let Some(pending) = flow_guard.as_ref() else {
             return Ok(None);
         };
-        let attempt_id = pending.attempt_id;
+        if pending.attempt_id != expected_attempt_id {
+            return Err(FacadeError::Cancelled);
+        }
         let active_cancel = self
             .auth_state
             .lock()
             .ok()
-            .and_then(|g| g.active_cancel_for(attempt_id));
+            .and_then(|g| g.active_cancel_for(expected_attempt_id));
         match active_cancel {
-            Some(cancel) => Ok(Some((attempt_id, cancel))),
+            Some(cancel) => Ok(Some(cancel)),
             None => {
                 if let Some(mut stale) = flow_guard.take() {
                     stale.flow.cancel();
@@ -941,14 +976,19 @@ where
         }
     }
 
-    /// Atomically verifies `attempt_id` under `session_transition_lock` before establishing
-    /// `seed`, preventing a late auth/2FA completion from resurrecting a logged-out session
-    /// or overwriting a newer login/account switch.
+    /// Linearizes `attempt_id`, `attempt_cancel`, external `caller_cancel`, and
+    /// `SessionHandle::establish` under `session_transition_lock` (held ONLY across the
+    /// synchronous commit, never across `.await`).
+    ///
+    /// Because `begin_sign_in`, `cancel_sign_in`, `establish_seed`, and `logout` all acquire
+    /// `session_transition_lock`, no newer login, cancel, or logout can complete while this
+    /// attempt is committing its seed, and a `CommitUncertain` clears ONLY `attempt_id`.
     fn establish_seed_for_attempt(
         &self,
         seed: SessionSeed,
         attempt_id: u64,
         attempt_cancel: &CancellationToken,
+        caller_cancel: &CancellationToken,
     ) -> Result<FacadeSessionStatus, FacadeError> {
         if let Err(err) = self.validate_seed_endpoints(&seed) {
             self.clear_attempt_if_matching(attempt_id);
@@ -960,32 +1000,40 @@ where
             .lock()
             .map_err(|_| FacadeError::SessionInvalidated)?;
 
-        // Atomic check: if logout, cancel_sign_in, switch_account_with_seed, or a newer
-        // begin_sign_in ran before we acquired `session_transition_lock`, fail closed!
+        // Linearizable pre-commit check under `session_transition_lock`:
+        // verifies external `caller_cancel`, per-attempt `attempt_cancel`, and `attempt_id`.
         {
-            let mut auth_guard = self.auth_state.lock().map_err(|_| FacadeError::Cancelled)?;
-            if attempt_cancel.is_cancelled() || auth_guard.active_cancel_for(attempt_id).is_none() {
+            let auth_guard = self.auth_state.lock().map_err(|_| FacadeError::Cancelled)?;
+            if caller_cancel.is_cancelled()
+                || attempt_cancel.is_cancelled()
+                || auth_guard.active_cancel_for(attempt_id).is_none()
+            {
+                drop(auth_guard);
+                self.clear_attempt_if_matching(attempt_id);
                 return Err(FacadeError::Cancelled);
             }
-            auth_guard.clear_if_matching(attempt_id);
         }
 
         let summary = match self.session.establish(seed) {
-            Ok(summary) => summary,
+            Ok(summary) => {
+                self.clear_attempt_if_matching(attempt_id);
+                summary
+            }
             Err(err) => {
+                self.clear_attempt_if_matching(attempt_id);
                 if matches!(
                     err,
                     SessionError::Storage(SessionStoreError::CommitUncertain)
                         | SessionError::CleanupPending
-                ) {
-                    self.cancel_sign_in();
-                    if let Ok(mut guard) = self.lifecycle.lock() {
-                        guard.invalidate_current();
-                    }
+                ) && self.session.summary().state == SessionStateKind::CleanupPending
+                    && let Ok(mut guard) = self.lifecycle.lock()
+                {
+                    guard.invalidate_current();
                 }
                 return Err(FacadeError::from(err));
             }
         };
+
         let snapshot = self.session.active_snapshot()?;
         if let Ok(mut guard) = self.lifecycle.lock() {
             let _ = guard.install_binding(snapshot.binding);
