@@ -21,7 +21,7 @@ pub use crate::endpoints::{
 };
 pub use crate::error::{SessionError, SessionStoreError};
 pub use crate::session::{
-    ActiveSessionSnapshot, PublishPermit, SessionBinding, SessionHandle, SessionSeed,
-    SessionStateKind, SessionSummary, generate_client_id,
+    ActiveSessionSnapshot, PendingLogout, PublishPermit, SessionBinding, SessionHandle,
+    SessionSeed, SessionStateKind, SessionSummary, generate_client_id,
 };
 pub use crate::store::{InMemorySessionStore, SessionStore, StoredSessionRecord};

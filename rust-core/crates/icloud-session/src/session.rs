@@ -179,6 +179,28 @@ impl fmt::Debug for PublishPermit<'_> {
     }
 }
 
+/// Opaque handle returned by [`SessionHandle::begin_logout_local`] representing a
+/// locally-committed logout (in `CleanupPending` with secrets cleared and operations
+/// cancelled) ready for asynchronous remote best-effort logout and cleanup completion via
+/// [`SessionHandle::finish_logout`].
+///
+/// Redacts all sensitive fields in `Debug`.
+pub struct PendingLogout {
+    cleanup_epoch: u64,
+    logout_snapshot: Option<(Region, String, SecretValue)>,
+    marker_result: Result<(), SessionStoreError>,
+}
+
+impl fmt::Debug for PendingLogout {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingLogout")
+            .field("cleanup_epoch", &self.cleanup_epoch)
+            .field("has_remote_snapshot", &self.logout_snapshot.is_some())
+            .field("marker_persisted", &self.marker_result.is_ok())
+            .finish()
+    }
+}
+
 /// Validated authenticated session seed produced by the web authentication flow.
 pub struct SessionSeed {
     pub region: Region,
@@ -1261,44 +1283,61 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
             .build()?)
     }
 
-    /// Signs out of the session:
-    /// 1. Under `state` lock (single lock order `state` -> `store`), immediately cancels all
-    ///    in-flight refresh/account operations, bumps `epoch`, clears/zeroizes local secrets,
-    ///    transitions to `CleanupPending`, and persists the durable cleanup marker.
-    ///    **Even if persisting the marker fails**, local state is already cleared and remains
-    ///    in `CleanupPending` (blocking new auth, requests, and restore).
-    /// 2. Performs a best-effort `POST /setup/ws/1/logout?trustBrowsers=false&allBrowsers=false`
-    ///    using the snapshotted cookies.
-    /// 3. Completes cleanup scoped to `cleanup_epoch` via [`Self::retry_cleanup_at_epoch`].
-    pub async fn logout(&self, cancel: CancellationToken) -> Result<(), SessionError> {
-        let (cleanup_epoch, logout_snapshot, marker_result) = {
-            let _publish_guard = self.acquire_transition_write_lock()?;
-            let mut guard = self
-                .inner
-                .state
-                .lock()
-                .map_err(|_| SessionError::Conflict)?;
+    /// Executes Phase 1 of logout synchronously under `publish_gate.write()` + `state.lock()`:
+    /// immediately cancels all in-flight refresh/account operations, bumps `epoch`,
+    /// clears/zeroizes local secrets, transitions to `CleanupPending`, and persists the durable
+    /// cleanup marker.
+    ///
+    /// Callers that synchronize outer facade locks with session transitions can invoke
+    /// `begin_logout_local` while holding their synchronous transition lock, drop that lock,
+    /// and then `.await` [`Self::finish_logout`] without any `std::sync::Mutex` held across
+    /// `.await` and with zero race window against concurrent `establish()`.
+    pub fn begin_logout_local(&self) -> Result<PendingLogout, SessionError> {
+        let _publish_guard = self.acquire_transition_write_lock()?;
+        let mut guard = self
+            .inner
+            .state
+            .lock()
+            .map_err(|_| SessionError::Conflict)?;
 
-            let snapshot = if guard.cookies.has_auth_token() {
-                guard
-                    .cookies
-                    .to_cookie_header()
-                    .ok()
-                    .flatten()
-                    .map(|cookie| (guard.region, guard.client_id.clone(), cookie))
-            } else {
-                None
-            };
-
-            guard.cancel_active_operations();
-            guard.epoch = guard.epoch.saturating_add(1);
-            let cleanup_epoch = guard.epoch;
-            guard.clear_secrets();
-            guard.kind = SessionStateKind::CleanupPending;
-
-            let marker_result = self.inner.store.mark_cleanup_pending();
-            (cleanup_epoch, snapshot, marker_result)
+        let logout_snapshot = if guard.cookies.has_auth_token() {
+            guard
+                .cookies
+                .to_cookie_header()
+                .ok()
+                .flatten()
+                .map(|cookie| (guard.region, guard.client_id.clone(), cookie))
+        } else {
+            None
         };
+
+        guard.cancel_active_operations();
+        guard.epoch = guard.epoch.saturating_add(1);
+        let cleanup_epoch = guard.epoch;
+        guard.clear_secrets();
+        guard.kind = SessionStateKind::CleanupPending;
+
+        let marker_result = self.inner.store.mark_cleanup_pending();
+        Ok(PendingLogout {
+            cleanup_epoch,
+            logout_snapshot,
+            marker_result,
+        })
+    }
+
+    /// Executes Phase 2 of logout asynchronously: performs the best-effort
+    /// `POST /setup/ws/1/logout?trustBrowsers=false&allBrowsers=false` using the snapshotted
+    /// cookies and completes cleanup scoped strictly to `pending.cleanup_epoch`.
+    pub async fn finish_logout(
+        &self,
+        pending: PendingLogout,
+        cancel: CancellationToken,
+    ) -> Result<(), SessionError> {
+        let PendingLogout {
+            cleanup_epoch,
+            logout_snapshot,
+            marker_result,
+        } = pending;
 
         if let Some((region, client_id, cookie_header)) = logout_snapshot
             && !cancel.is_cancelled()
@@ -1333,6 +1372,13 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
         }
 
         self.retry_cleanup_at_epoch(Some(cleanup_epoch))
+    }
+
+    /// Signs out of the session by running [`Self::begin_logout_local`] followed by
+    /// [`Self::finish_logout`].
+    pub async fn logout(&self, cancel: CancellationToken) -> Result<(), SessionError> {
+        let pending = self.begin_logout_local()?;
+        self.finish_logout(pending, cancel).await
     }
 
     /// Retries completing a pending logout cleanup marker when in `CleanupPending`.

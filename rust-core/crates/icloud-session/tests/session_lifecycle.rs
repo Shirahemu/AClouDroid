@@ -1585,3 +1585,41 @@ async fn write_failed_preserves_active_while_commit_uncertain_invalidates_and_re
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn begin_logout_local_blocks_establish_before_finish_logout_polled() -> TestResult {
+    let client = Arc::new(ScriptedTransport::new(vec![immediate_resp(
+        200,
+        RequestScope::Session(Region::Global),
+        vec![],
+        b"{}",
+    )]));
+    let store = Arc::new(InMemorySessionStore::new());
+    let handle = SessionHandle::new(Region::Global, client, Arc::clone(&store))?;
+    handle.establish(synthetic_seed(Region::Global, "111111", "tok-1")?)?;
+
+    // Synchronous Phase 1 immediately transitions to CleanupPending and clears secrets.
+    let pending = handle.begin_logout_local()?;
+    assert_eq!(handle.summary().state, SessionStateKind::CleanupPending);
+    assert!(handle.active_binding().is_none());
+    assert!(store.is_cleanup_pending()?);
+    assert!(!format!("{pending:?}").contains("tok-1"));
+
+    // Any establish() racing before finish_logout() is polled MUST fail closed with CleanupPending.
+    assert_eq!(
+        handle.establish(synthetic_seed(Region::Global, "222222", "tok-2")?),
+        Err(SessionError::CleanupPending)
+    );
+
+    // Phase 2 completes remote best-effort logout and scoped cleanup -> LoggedOut.
+    handle
+        .finish_logout(pending, CancellationToken::new())
+        .await?;
+    assert_eq!(handle.summary().state, SessionStateKind::LoggedOut);
+    assert!(!store.is_cleanup_pending()?);
+
+    // New establish succeeds cleanly after finish_logout completes.
+    handle.establish(synthetic_seed(Region::Global, "222222", "tok-2")?)?;
+    assert_eq!(handle.summary().state, SessionStateKind::Active);
+    Ok(())
+}
