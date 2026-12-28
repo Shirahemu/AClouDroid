@@ -68,12 +68,28 @@ def build_minimal_elf64(
     return ehdr + phdr + bytes(dynstr) + bytes(dynsym) + sh_null + sh_dynstr + sh_dynsym
 
 
+def write_page_aligned_stored_entry(zf: zipfile.ZipFile, filename: str, data: bytes, align: int = 16384) -> None:
+    """Writes a ZIP_STORED entry whose payload starts on an exact `align`-byte boundary."""
+    cur_pos = zf.fp.tell()
+    fname_len = len(filename.encode("utf-8"))
+    base_data_off = cur_pos + 30 + fname_len
+    pad = (align - (base_data_off % align)) % align
+    info = zipfile.ZipInfo(filename=filename)
+    info.compress_type = zipfile.ZIP_STORED
+    info.extra = b"\x00" * pad
+    zf.writestr(info, data)
+
+
 def make_merged_manifest(
     flavor: str = "offline",
     debug: bool = False,
     min_sdk: str = "29",
+    target_sdk: str = "37",
+    uses_sdk_extra_attrs: str = "",
+    uses_sdk_children: str = "",
     manifest_extra_attrs: str = "",
     extra_top_children: str = "",
+    include_permission_decl: bool = True,
     perm_name: str | None = None,
     perm_level: str = "signature",
     perm_extra_attrs: str = "",
@@ -110,8 +126,19 @@ def make_merged_manifest(
     if debuggable is None:
         debuggable = debug
     debug_attr = ' android:debuggable="true"' if debuggable else ""
+    perm_decl_xml = (
+        f'    <permission android:name="{dyn_perm}" android:protectionLevel="{perm_level}"{perm_extra_attrs} />'
+        if include_permission_decl
+        else ""
+    )
     uses_perm_xml = "\n".join(
         f'    <uses-permission android:name="{p}"{uses_perm_extra_attrs} />' for p in uses_perms
+    )
+    uses_sdk_xml = (
+        f'    <uses-sdk android:minSdkVersion="{min_sdk}" android:targetSdkVersion="{target_sdk}"{uses_sdk_extra_attrs}>'
+        f"{uses_sdk_children}</uses-sdk>"
+        if uses_sdk_children
+        else f'    <uses-sdk android:minSdkVersion="{min_sdk}" android:targetSdkVersion="{target_sdk}"{uses_sdk_extra_attrs} />'
     )
     app_xml = (
         f"""    <application
@@ -140,8 +167,8 @@ def make_merged_manifest(
     package="{pkg}"
     android:versionCode="1"
     android:versionName="0.1.0-readonly"{manifest_extra_attrs}>
-    <uses-sdk android:minSdkVersion="{min_sdk}" android:targetSdkVersion="37" />
-    <permission android:name="{dyn_perm}" android:protectionLevel="{perm_level}"{perm_extra_attrs} />
+{uses_sdk_xml}
+{perm_decl_xml}
 {uses_perm_xml}
 {extra_top_children}
 {app_xml}
@@ -251,6 +278,22 @@ class AuditPhotosReleaseTest(unittest.TestCase):
             "live-storage", "live", mode="merged-release",
         )
         self.assertTrue(any("READ_MEDIA_IMAGES" in e for e in errs))
+
+        # 6) Unpaired declaration without self-use, and self-use without declaration
+        errs = audit.audit_manifest_xml(
+            make_merged_manifest(include_permission_decl=True, uses_perms=[]),
+            "unpaired-decl", "offline", mode="merged-release",
+        )
+        self.assertTrue(any("unpaired DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION" in e for e in errs))
+
+        errs = audit.audit_manifest_xml(
+            make_merged_manifest(
+                include_permission_decl=False,
+                uses_perms=["app.acloudroid.suite.photos.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION"],
+            ),
+            "unpaired-use", "offline", mode="merged-release",
+        )
+        self.assertTrue(any("unpaired DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION" in e for e in errs))
 
     def test_negative_mutations_on_initialization_provider_and_metadata(self) -> None:
         # 1) exported="true"
@@ -456,22 +499,44 @@ class AuditPhotosReleaseTest(unittest.TestCase):
         )
         self.assertTrue(any("android:debuggable='true'" in e for e in errs))
 
-        # 10) minSdk mutation must be rejected
+        # 10) minSdk, targetSdk, and <uses-sdk> extra attributes/children mutations must be rejected
         errs = audit.audit_manifest_xml(
             make_merged_manifest(min_sdk="33"),
             "minsdk-33", "offline", mode="merged-release",
         )
         self.assertTrue(any("minSdkVersion='33'" in e for e in errs))
 
-    def test_apk_abi_elf64_16kb_alignment_and_jni_symbol_verification(self) -> None:
+        errs = audit.audit_manifest_xml(
+            make_merged_manifest(target_sdk="36"),
+            "targetsdk-36", "offline", mode="merged-release",
+        )
+        self.assertTrue(any("targetSdkVersion='36'" in e for e in errs))
+
+        errs = audit.audit_manifest_xml(
+            make_merged_manifest(uses_sdk_extra_attrs=' android:maxSdkVersion="37"'),
+            "usessdk-extra-attr", "offline", mode="merged-release",
+        )
+        self.assertTrue(any("<uses-sdk> has forbidden/unreviewed attributes" in e for e in errs))
+
+        errs = audit.audit_manifest_xml(
+            make_merged_manifest(uses_sdk_children='<meta-data android:name="x" android:value="y" />'),
+            "usessdk-child", "offline", mode="merged-release",
+        )
+        self.assertTrue(any("<uses-sdk> must not have child elements" in e for e in errs))
+
+    def test_apk_abi_elf64_16kb_alignment_zip_integrity_and_jni_symbol_verification(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
+            # Valid 16 KB ZIP-aligned APK with single AndroidManifest.xml + arm64-v8a & x86_64 ELF64
             apk = Path(tmp) / "photos-offline-release.apk"
             with zipfile.ZipFile(apk, "w", compression=zipfile.ZIP_STORED) as zf:
-                zf.writestr(
+                zf.writestr("AndroidManifest.xml", make_merged_manifest(flavor="offline", debug=False))
+                write_page_aligned_stored_entry(
+                    zf,
                     "lib/arm64-v8a/libacloudroid_photos.so",
                     build_minimal_elf64(183, 16384, exported_symbols=("JNI_OnLoad",)),
                 )
-                zf.writestr(
+                write_page_aligned_stored_entry(
+                    zf,
                     "lib/x86_64/libacloudroid_photos.so",
                     build_minimal_elf64(62, 16384, exported_symbols=("Java_app_acloudroid_suite_photos_JniBridge_init",)),
                 )
@@ -481,14 +546,50 @@ class AuditPhotosReleaseTest(unittest.TestCase):
                     apk,
                     require_native_libs=True,
                     require_jni_symbols=True,
-                    audit_packaged_manifest=False,
+                    audit_packaged_manifest=True,
                 ),
             )
 
+            # Unaligned .so inside ZIP must fail real 16 KB ZIP offset check
+            unaligned_apk = Path(tmp) / "unaligned.apk"
+            with zipfile.ZipFile(unaligned_apk, "w", compression=zipfile.ZIP_STORED) as zf:
+                zf.writestr("AndroidManifest.xml", make_merged_manifest(flavor="offline", debug=False))
+                zf.writestr(
+                    "lib/arm64-v8a/libacloudroid_photos.so",
+                    build_minimal_elf64(183, 16384, exported_symbols=("JNI_OnLoad",)),
+                )
+                zf.writestr(
+                    "lib/x86_64/libacloudroid_photos.so",
+                    build_minimal_elf64(62, 16384, exported_symbols=("JNI_OnLoad",)),
+                )
+            errs = audit.audit_apk_abi_and_elf(unaligned_apk, require_native_libs=True, audit_packaged_manifest=True)
+            self.assertTrue(any("16384-byte (16 KB) page-aligned" in e for e in errs))
+
+            # Missing AndroidManifest.xml in APK ZIP must fail
+            no_manifest_apk = Path(tmp) / "no_manifest.apk"
+            with zipfile.ZipFile(no_manifest_apk, "w", compression=zipfile.ZIP_STORED) as zf:
+                zf.writestr("classes.dex", b"dex\n035\x00")
+            errs = audit.audit_apk_abi_and_elf(no_manifest_apk, audit_packaged_manifest=True)
+            self.assertTrue(any("expected exactly 1 AndroidManifest.xml in APK ZIP, found 0" in e for e in errs))
+
+            # Duplicate AndroidManifest.xml entries in APK ZIP must fail
+            dup_manifest_apk = Path(tmp) / "dup_manifest.apk"
+            with zipfile.ZipFile(dup_manifest_apk, "w", compression=zipfile.ZIP_STORED) as zf:
+                zf.writestr("AndroidManifest.xml", make_merged_manifest(flavor="offline", debug=False))
+                zf.writestr("AndroidManifest.xml", make_merged_manifest(flavor="offline", debug=False))
+            errs = audit.audit_apk_abi_and_elf(dup_manifest_apk, audit_packaged_manifest=True)
+            self.assertTrue(any("expected exactly 1 AndroidManifest.xml in APK ZIP, found 2" in e for e in errs))
+
+            # Malformed / non-ZIP file must fail cleanly as an audit error
+            malformed_apk = Path(tmp) / "malformed.apk"
+            malformed_apk.write_bytes(b"NOT_A_VALID_ZIP_FILE_HEADER")
+            errs = audit.audit_apk_abi_and_elf(malformed_apk, audit_packaged_manifest=True)
+            self.assertTrue(any("malformed or unreadable APK ZIP" in e for e in errs))
+
             no_jni_apk = Path(tmp) / "no_jni.apk"
             with zipfile.ZipFile(no_jni_apk, "w", compression=zipfile.ZIP_STORED) as zf:
-                zf.writestr("lib/arm64-v8a/libacloudroid_photos.so", build_minimal_elf64(183, 16384))
-                zf.writestr("lib/x86_64/libacloudroid_photos.so", build_minimal_elf64(62, 16384))
+                write_page_aligned_stored_entry(zf, "lib/arm64-v8a/libacloudroid_photos.so", build_minimal_elf64(183, 16384))
+                write_page_aligned_stored_entry(zf, "lib/x86_64/libacloudroid_photos.so", build_minimal_elf64(62, 16384))
             errs = audit.audit_apk_abi_and_elf(
                 no_jni_apk,
                 require_native_libs=True,
@@ -499,21 +600,21 @@ class AuditPhotosReleaseTest(unittest.TestCase):
 
             bad_abi_apk = Path(tmp) / "bad_abi.apk"
             with zipfile.ZipFile(bad_abi_apk, "w", compression=zipfile.ZIP_STORED) as zf:
-                zf.writestr("lib/armeabi-v7a/libacloudroid_photos.so", build_minimal_elf64(183, 16384))
+                write_page_aligned_stored_entry(zf, "lib/armeabi-v7a/libacloudroid_photos.so", build_minimal_elf64(183, 16384))
             errs = audit.audit_apk_abi_and_elf(bad_abi_apk, audit_packaged_manifest=False)
             self.assertTrue(any("forbidden ABI 'armeabi-v7a'" in e for e in errs))
 
             bad_align_apk = Path(tmp) / "bad_align.apk"
             with zipfile.ZipFile(bad_align_apk, "w", compression=zipfile.ZIP_STORED) as zf:
-                zf.writestr("lib/arm64-v8a/libacloudroid_photos.so", build_minimal_elf64(183, 4096))
-                zf.writestr("lib/x86_64/libacloudroid_photos.so", build_minimal_elf64(62, 16384))
+                write_page_aligned_stored_entry(zf, "lib/arm64-v8a/libacloudroid_photos.so", build_minimal_elf64(183, 4096))
+                write_page_aligned_stored_entry(zf, "lib/x86_64/libacloudroid_photos.so", build_minimal_elf64(62, 16384))
             errs = audit.audit_apk_abi_and_elf(bad_align_apk, require_native_libs=True, audit_packaged_manifest=False)
             self.assertTrue(any("16 KB page alignment" in e for e in errs))
 
             wrong_arch_apk = Path(tmp) / "wrong_arch.apk"
             with zipfile.ZipFile(wrong_arch_apk, "w", compression=zipfile.ZIP_STORED) as zf:
-                zf.writestr("lib/arm64-v8a/libacloudroid_photos.so", build_minimal_elf64(62, 16384))
-                zf.writestr("lib/x86_64/libacloudroid_photos.so", build_minimal_elf64(62, 16384))
+                write_page_aligned_stored_entry(zf, "lib/arm64-v8a/libacloudroid_photos.so", build_minimal_elf64(62, 16384))
+                write_page_aligned_stored_entry(zf, "lib/x86_64/libacloudroid_photos.so", build_minimal_elf64(62, 16384))
             errs = audit.audit_apk_abi_and_elf(wrong_arch_apk, require_native_libs=True, audit_packaged_manifest=False)
             self.assertTrue(any("expects e_machine=183" in e for e in errs))
 
@@ -523,6 +624,154 @@ class AuditPhotosReleaseTest(unittest.TestCase):
                 zf.writestr("lib/x86_64/libacloudroid_photos.so", build_minimal_elf64(62, 16384))
             errs = audit.audit_apk_abi_and_elf(compressed_apk, require_native_libs=True, audit_packaged_manifest=False)
             self.assertTrue(any("ZIP_STORED" in e for e in errs))
+
+    def test_backup_rules_and_resolved_dependency_report_gates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_root = Path(tmp)
+            xml_dir = fake_root / "android-suite/photos/src/main/res/xml"
+            xml_dir.mkdir(parents=True)
+            (xml_dir / "photos_backup_rules.xml").write_text(
+                '<full-backup-content><include domain="file" path="." /></full-backup-content>',
+                encoding="utf-8",
+            )
+            (xml_dir / "photos_data_extraction_rules.xml").write_text(
+                '<data-extraction-rules><cloud-backup><exclude domain="root" path="." /></cloud-backup></data-extraction-rules>',
+                encoding="utf-8",
+            )
+            errs = audit.audit_backup_and_extraction_rules(fake_root)
+            self.assertTrue(any("forbidden <include>" in e for e in errs))
+            self.assertTrue(any("missing <device-transfer>" in e for e in errs))
+
+            valid_report = "\n".join(
+                [
+                    "+--- androidx.core:core:1.18.0",
+                    "+--- androidx.core:core-ktx:1.15.0 -> 1.18.0",
+                    "+--- androidx.window:window:1.5.0",
+                    "+--- androidx.startup:startup-runtime:1.1.1",
+                    "+--- androidx.emoji2:emoji2:1.4.0",
+                    "+--- androidx.lifecycle:lifecycle-process:2.4.1 -> 2.11.0",
+                ]
+            )
+            dep_ok = Path(tmp) / "deps_ok.txt"
+            dep_ok.write_text(valid_report + "\n", encoding="utf-8")
+            self.assertEqual([], audit.audit_resolved_dependency_report(dep_ok))
+
+            # 1) Version redirect away from pinned 1.18.0 MUST fail (requested 1.18.0 must not fool audit)
+            dep_redirect = Path(tmp) / "deps_redirect.txt"
+            dep_redirect.write_text(
+                valid_report.replace("androidx.core:core:1.18.0", "androidx.core:core:1.18.0 -> 1.19.0") + "\n",
+                encoding="utf-8",
+            )
+            errs = audit.audit_resolved_dependency_report(dep_redirect)
+            self.assertTrue(any("androidx.core:core" in e and "1.19.0" in e for e in errs))
+
+            # 2) Constraint-only `(c)` spoof without resolved node MUST fail
+            dep_constraint_only = Path(tmp) / "deps_constraint.txt"
+            dep_constraint_only.write_text(
+                valid_report.replace("androidx.core:core:1.18.0", "androidx.core:core:1.18.0 (c)") + "\n",
+                encoding="utf-8",
+            )
+            errs = audit.audit_resolved_dependency_report(dep_constraint_only)
+            self.assertTrue(any("androidx.core:core" in e for e in errs))
+
+            # 3) Prose/comment spoof outside Gradle tree MUST fail
+            dep_spoof = Path(tmp) / "deps_spoof.txt"
+            dep_spoof.write_text(
+                "Note: androidx.core:core:1.18.0\n"
+                + valid_report.replace("+--- androidx.core:core:1.18.0", "")
+                + "\n",
+                encoding="utf-8",
+            )
+            errs = audit.audit_resolved_dependency_report(dep_spoof)
+            self.assertTrue(any("androidx.core:core" in e for e in errs))
+
+            # 4) Conflicting dual resolved version spoof MUST fail
+            dep_dual = Path(tmp) / "deps_dual.txt"
+            dep_dual.write_text(valid_report + "\n+--- androidx.core:core:1.19.0\n", encoding="utf-8")
+            errs = audit.audit_resolved_dependency_report(dep_dual)
+            self.assertTrue(any("androidx.core:core" in e and "1.19.0" in e for e in errs))
+
+            # 5) Window version redirect MUST fail
+            dep_win_redirect = Path(tmp) / "deps_win.txt"
+            dep_win_redirect.write_text(
+                valid_report.replace("androidx.window:window:1.5.0", "androidx.window:window:1.5.0 -> 1.6.0") + "\n",
+                encoding="utf-8",
+            )
+            errs = audit.audit_resolved_dependency_report(dep_win_redirect)
+            self.assertTrue(any("androidx.window:window" in e and "1.6.0" in e for e in errs))
+
+            # 6) Missing declared 1.15.0 -> 1.18.0 redirect (e.g. unreviewed direct 1.18.0 or wrong requested 1.14.0 -> 1.18.0) MUST fail
+            dep_missing_redirect = Path(tmp) / "deps_no_redirect.txt"
+            dep_missing_redirect.write_text(
+                valid_report.replace("androidx.core:core-ktx:1.15.0 -> 1.18.0", "androidx.core:core-ktx:1.18.0") + "\n",
+                encoding="utf-8",
+            )
+            errs = audit.audit_resolved_dependency_report(dep_missing_redirect)
+            self.assertTrue(any("missing expected catalog->resolved redirect" in e for e in errs))
+
+            dep_wrong_req = Path(tmp) / "deps_wrong_req.txt"
+            dep_wrong_req.write_text(
+                valid_report.replace("androidx.core:core-ktx:1.15.0 -> 1.18.0", "androidx.core:core-ktx:1.14.0 -> 1.18.0") + "\n",
+                encoding="utf-8",
+            )
+            errs = audit.audit_resolved_dependency_report(dep_wrong_req)
+            self.assertTrue(any("missing expected catalog->resolved redirect" in e for e in errs))
+
+            # 7) Forbidden resolved dependency (profileinstaller / okhttp) MUST fail
+            dep_bad = Path(tmp) / "deps_bad.txt"
+            dep_bad.write_text(
+                valid_report + "\n+--- androidx.profileinstaller:profileinstaller:1.4.0\n",
+                encoding="utf-8",
+            )
+            errs = audit.audit_resolved_dependency_report(dep_bad)
+            self.assertTrue(any("profileinstaller" in e for e in errs))
+
+    def test_build_photos_pipeline_bash32_empty_array_compat(self) -> None:
+        import subprocess
+
+        repo_root = Path(__file__).resolve().parents[1]
+        script = repo_root / "scripts/build_photos_pipeline.sh"
+        bash_bin = "/bin/bash" if Path("/bin/bash").is_file() else "bash"
+
+        # Syntax check under system bash (Bash 3.2 on macOS)
+        syn = subprocess.run([bash_bin, "-n", str(script)], capture_output=True, text=True, check=False)
+        self.assertEqual(0, syn.returncode, syn.stderr)
+
+        # Extract and execute the locking + run_gradle helper under `set -euo pipefail`
+        # for both ENABLE_DEPENDENCY_LOCKING unset (empty array) and true.
+        harness = """
+set -euo pipefail
+GRADLE_EXTRA_ARGS=()
+if [[ "${ENABLE_DEPENDENCY_LOCKING:-false}" == "true" ]]; then
+  GRADLE_EXTRA_ARGS+=("-PenableDependencyLocking=true")
+fi
+run_gradle() {
+  if [[ ${#GRADLE_EXTRA_ARGS[@]} -gt 0 ]]; then
+    printf '%s\\n' "${GRADLE_EXTRA_ARGS[@]}" "$@"
+  else
+    printf '%s\\n' "$@"
+  fi
+}
+run_gradle :photos:testOfflineDebugUnitTest
+"""
+        for env_val, expected in (
+            (None, ":photos:testOfflineDebugUnitTest\n"),
+            ("true", "-PenableDependencyLocking=true\n:photos:testOfflineDebugUnitTest\n"),
+        ):
+            env = {} if env_val is None else {"ENABLE_DEPENDENCY_LOCKING": env_val}
+            proc = subprocess.run(
+                [bash_bin, "-c", harness],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(0, proc.returncode, f"Failed for env={env}: {proc.stderr}")
+            self.assertEqual(expected, proc.stdout)
+
+        # Ensure script guards GRADLE_EXTRA_ARGS with length check rather than bare expansion
+        content = script.read_text(encoding="utf-8")
+        self.assertIn("if [[ ${#GRADLE_EXTRA_ARGS[@]} -gt 0 ]]", content)
 
 
 if __name__ == "__main__":

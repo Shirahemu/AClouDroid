@@ -33,7 +33,44 @@ SHT_DYNSYM = 11
 MIN_PAGE_ALIGNMENT = 16384  # 16 KB Android 15+ requirement
 
 EXPECTED_MIN_SDK = "29"
+EXPECTED_TARGET_SDK = "37"
 LAUNCHER_ACTIVITY_FQCN = "app.acloudroid.suite.photos.MainActivity"
+REQUIRED_BACKUP_EXCLUDED_DOMAINS = frozenset({"root", "file", "database", "sharedpref", "external"})
+PINNED_CATALOG_VERSIONS = {
+    "agp": "9.4.1",
+    "kotlin": "2.4.20",
+    "coreKtx": "1.15.0",
+    "activityCompose": "1.13.0",
+    "lifecycleRuntimeKtx": "2.11.0",
+    "composeBom": "2026.09.00",
+}
+# Exact resolved coordinates backing every allowlisted merged-manifest AndroidX element.
+# Note: catalog declares coreKtx=1.15.0 (untouched outside P6); androidx.activity:activity:1.13.0
+# deterministically upgrades core-ktx 1.15.0 -> 1.18.0 and resolves androidx.core:core:1.18.0.
+EXPECTED_RESOLVED_PROVENANCE = {
+    ("androidx.core", "core"): "1.18.0",
+    ("androidx.core", "core-ktx"): "1.18.0",
+    ("androidx.window", "window"): "1.5.0",
+    ("androidx.startup", "startup-runtime"): "1.1.1",
+    ("androidx.emoji2", "emoji2"): "1.4.0",
+    ("androidx.lifecycle", "lifecycle-process"): "2.11.0",
+}
+EXPECTED_DECLARED_REDIRECTS = {
+    ("androidx.core", "core-ktx"): ("1.15.0", "1.18.0"),
+}
+GRADLE_DEP_LINE_RE = re.compile(
+    r"^[|+\\ ]*[+\\]---\s+([A-Za-z0-9_.-]+):([A-Za-z0-9_.-]+)(?::([^\s]+))?(?:\s+->\s+([^\s]+))?(?:\s+(.*))?$"
+)
+FORBIDDEN_CLOUD_MUTATION_METHODS = (
+    "fun upload",
+    "fun deleteAsset",
+    "fun trashAsset",
+    "fun recoverAsset",
+    "fun expungeAsset",
+    "fun modifyAsset",
+    "fun restoreSession",
+    "fun saveReadySession",
+)
 EXPECTED_PACKAGE_BY_FLAVOR = {
     "offline": "app.acloudroid.suite.photos",
     "live": "app.acloudroid.suite.photos.live",
@@ -308,10 +345,11 @@ def audit_toolchains_and_lockfiles(root: Path) -> list[str]:
         text = catalog.read_text(encoding="utf-8")
         for match in DYNAMIC_VERSION_RE.finditer(text):
             errors.append(f"Dynamic version pin forbidden in libs.versions.toml: {match.group(1)}")
-        if f'coreKtx = "{PINNED_CORE_KTX_VERSION}"' not in text:
-            errors.append(
-                f"libs.versions.toml must pin coreKtx = \"{PINNED_CORE_KTX_VERSION}\" for verified CoreComponentFactory provenance"
-            )
+        for key, version in PINNED_CATALOG_VERSIONS.items():
+            if f'{key} = "{version}"' not in text:
+                errors.append(
+                    f'libs.versions.toml must pin {key} = "{version}" for verified dependency provenance'
+                )
 
     rust_toolchain = root / "rust-core/rust-toolchain.toml"
     cargo_lock = root / "rust-core/Cargo.lock"
@@ -420,9 +458,15 @@ def audit_sources_privacy_and_secrets(root: Path) -> list[str]:
             "STATUS_READ_FAILED: Byte = 0x02",
             "PhotosMediaStagingLease",
             "publishStagedMediaWithPermit",
+            "PhotosInitialPersistenceBinding",
         ):
             if required_policy not in ports_text:
                 errors.append(f"PhotosIntegrationPorts.kt missing lead-decision contract {required_policy!r}")
+        for forbidden_method in FORBIDDEN_CLOUD_MUTATION_METHODS:
+            if forbidden_method in ports_text:
+                errors.append(
+                    f"PhotosIntegrationPorts.kt must not expose cloud mutation/restore/legacy-READY API ({forbidden_method})"
+                )
 
     for no_fixture_dir in (photos_src / "offlineRelease/java", photos_src / "live/java"):
         if not no_fixture_dir.is_dir():
@@ -447,6 +491,139 @@ def audit_sources_privacy_and_secrets(root: Path) -> list[str]:
             if nonexistent_task in pipeline_text:
                 errors.append(
                     f"scripts/build_photos_pipeline.sh references nonexistent AGP 9 task {nonexistent_task}"
+                )
+
+    return errors
+
+
+def audit_backup_and_extraction_rules(root: Path) -> list[str]:
+    """Verifies full-backup and data-extraction XML rules exclude all domains and include nothing."""
+    errors: list[str] = []
+    backup_xml = root / "android-suite/photos/src/main/res/xml/photos_backup_rules.xml"
+    extract_xml = root / "android-suite/photos/src/main/res/xml/photos_data_extraction_rules.xml"
+
+    def _check_exclude_block(parent: ET.Element, label: str) -> None:
+        excluded: set[str] = set()
+        for child in parent:
+            tag = child.tag.split("}")[-1]
+            if tag == "include":
+                errors.append(f"{label}: forbidden <include> element in backup/extraction rules")
+            elif tag == "exclude":
+                dom = child.attrib.get("domain", "")
+                path = child.attrib.get("path", "")
+                if path != ".":
+                    errors.append(f"{label}: <exclude domain={dom!r}> must use path='.', got {path!r}")
+                excluded.add(dom)
+            else:
+                errors.append(f"{label}: unexpected element <{tag}> in backup/extraction rules")
+        missing = sorted(REQUIRED_BACKUP_EXCLUDED_DOMAINS - excluded)
+        if missing:
+            errors.append(f"{label}: missing excluded backup domains {missing}")
+
+    if not backup_xml.is_file():
+        errors.append(f"Missing {backup_xml}")
+    else:
+        try:
+            b_root = ET.fromstring(backup_xml.read_bytes())
+            if b_root.tag.split("}")[-1] != "full-backup-content":
+                errors.append(f"{backup_xml}: expected <full-backup-content> root")
+            else:
+                _check_exclude_block(b_root, str(backup_xml))
+        except ET.ParseError as exc:
+            errors.append(f"{backup_xml}: XML parse error: {exc}")
+
+    if not extract_xml.is_file():
+        errors.append(f"Missing {extract_xml}")
+    else:
+        try:
+            e_root = ET.fromstring(extract_xml.read_bytes())
+            if e_root.tag.split("}")[-1] != "data-extraction-rules":
+                errors.append(f"{extract_xml}: expected <data-extraction-rules> root")
+            else:
+                sections = {child.tag.split("}")[-1]: child for child in e_root}
+                for req_sec in ("cloud-backup", "device-transfer"):
+                    if req_sec not in sections:
+                        errors.append(f"{extract_xml}: missing <{req_sec}> section")
+                    else:
+                        _check_exclude_block(sections[req_sec], f"{extract_xml}#{req_sec}")
+                extra_secs = sorted(set(sections.keys()) - {"cloud-backup", "device-transfer"})
+                if extra_secs:
+                    errors.append(f"{extract_xml}: unexpected sections {extra_secs}")
+        except ET.ParseError as exc:
+            errors.append(f"{extract_xml}: XML parse error: {exc}")
+
+    return errors
+
+
+def parse_gradle_resolved_dependencies(
+    report_text: str,
+) -> tuple[dict[tuple[str, str], set[str]], dict[tuple[str, str], set[tuple[str, str]]]]:
+    """Parses actual selected (resolved) coordinates and observed `(requested, selected)` redirects
+    from a Gradle `dependencies` tree report.
+
+    - Ignores prose/non-tree lines, constraint-only `(c)` lines, and unresolved `(n)` lines.
+    - For version redirects (`group:art:req -> selected` or `group:art -> selected`), records ONLY
+      the `selected` version in `resolved`, never the overridden `req` version.
+    """
+    resolved: dict[tuple[str, str], set[str]] = {}
+    redirects: dict[tuple[str, str], set[tuple[str, str]]] = {}
+    for line in report_text.splitlines():
+        m = GRADLE_DEP_LINE_RE.match(line)
+        if not m:
+            continue
+        group, artifact, requested_ver, redirected_ver, trailing = m.groups()
+        trailing = (trailing or "").strip()
+        # Skip constraint-only `(c)` or not-resolved `(n)` markers.
+        if "(c)" in trailing or "(n)" in trailing:
+            continue
+        selected = redirected_ver if redirected_ver else requested_ver
+        if not selected:
+            continue
+        resolved.setdefault((group, artifact), set()).add(selected)
+        if requested_ver and redirected_ver:
+            redirects.setdefault((group, artifact), set()).add((requested_ver, redirected_ver))
+    return resolved, redirects
+
+
+def audit_resolved_dependency_report(report_path: Path) -> list[str]:
+    """Strictly audits resolved Gradle dependency coordinates, declared->resolved redirects, and forbidden deps."""
+    errors: list[str] = []
+    if not report_path.is_file():
+        return [f"Dependency report not found: {report_path}"]
+    text = report_path.read_text(encoding="utf-8")
+    resolved, redirects = parse_gradle_resolved_dependencies(text)
+    if not resolved:
+        return [f"{report_path}: no resolved Gradle dependency tree entries found"]
+
+    for (group, artifact), expected_ver in EXPECTED_RESOLVED_PROVENANCE.items():
+        actual_vers = resolved.get((group, artifact), set())
+        if actual_vers != {expected_ver}:
+            errors.append(
+                f"{report_path}: provenance mismatch for {group}:{artifact}: "
+                f"resolved={sorted(actual_vers)}, expected=[{expected_ver!r}]"
+            )
+
+    for (group, artifact), expected_edge in EXPECTED_DECLARED_REDIRECTS.items():
+        observed_edges = redirects.get((group, artifact), set())
+        if expected_edge not in observed_edges:
+            errors.append(
+                f"{report_path}: missing expected catalog->resolved redirect for {group}:{artifact}: "
+                f"expected {expected_edge[0]} -> {expected_edge[1]}, observed={sorted(observed_edges)}"
+            )
+
+    forbidden_coords = {
+        ("androidx.profileinstaller", "profileinstaller"),
+        ("androidx.compose.ui", "ui-tooling"),
+        ("androidx.compose.ui", "ui-test-manifest"),
+    }
+    for (group, artifact), versions in sorted(resolved.items()):
+        if (group, artifact) in forbidden_coords:
+            errors.append(f"{report_path}: forbidden resolved dependency {group}:{artifact}:{sorted(versions)}")
+        coord_lower = f"{group}:{artifact}".lower()
+        for token in FORBIDDEN_DEPENDENCY_TOKENS:
+            if token in coord_lower:
+                errors.append(
+                    f"{report_path}: forbidden resolved dependency token {token!r} in {group}:{artifact}:{sorted(versions)}"
                 )
 
     return errors
@@ -622,10 +799,22 @@ def audit_manifest_xml(
         if len(uses_sdk_elems) != 1:
             errors.append(f"{label}: expected exactly one <uses-sdk>, found {len(uses_sdk_elems)}")
         else:
-            min_sdk = uses_sdk_elems[0].attrib.get(f"{ANDROID_NS}minSdkVersion", "")
+            sdk_elem = uses_sdk_elems[0]
+            allowed_sdk_attrs = {f"{ANDROID_NS}minSdkVersion", f"{ANDROID_NS}targetSdkVersion"}
+            extra_sdk_attrs = sorted(set(sdk_elem.attrib.keys()) - allowed_sdk_attrs)
+            if extra_sdk_attrs:
+                errors.append(f"{label}: <uses-sdk> has forbidden/unreviewed attributes {extra_sdk_attrs}")
+            if list(sdk_elem):
+                errors.append(f"{label}: <uses-sdk> must not have child elements")
+            min_sdk = sdk_elem.attrib.get(f"{ANDROID_NS}minSdkVersion", "")
+            target_sdk = sdk_elem.attrib.get(f"{ANDROID_NS}targetSdkVersion", "")
             if min_sdk != EXPECTED_MIN_SDK:
                 errors.append(
                     f"{label}: minSdkVersion={min_sdk!r}, expected pinned {EXPECTED_MIN_SDK!r}"
+                )
+            if target_sdk != EXPECTED_TARGET_SDK:
+                errors.append(
+                    f"{label}: targetSdkVersion={target_sdk!r}, expected pinned {EXPECTED_TARGET_SDK!r}"
                 )
 
     dynamic_perm_name = f"{expected_package}.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION"
@@ -680,6 +869,18 @@ def audit_manifest_xml(
 
     if flavor == "live" and "android.permission.INTERNET" not in seen_uses_perms:
         errors.append(f"{label}: live flavor manifest must declare android.permission.INTERNET")
+
+    # Enforce paired declaration <-> self-use for DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION.
+    if is_merged:
+        has_dyn_decl = any(
+            p.attrib.get(f"{ANDROID_NS}name", "") == dynamic_perm_name for p in declared_perms
+        )
+        has_dyn_use = dynamic_perm_name in seen_uses_perms
+        if has_dyn_decl != has_dyn_use:
+            errors.append(
+                f"{label}: unpaired DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION "
+                f"(declared={has_dyn_decl}, self-use={has_dyn_use})"
+            )
 
     # Enforce <application> presence/absence strictly.
     if not is_merged and flavor == "live":
@@ -892,6 +1093,16 @@ def infer_apk_flavor_and_mode(apk_path: Path) -> tuple[str, str]:
     return flavor, mode
 
 
+def _zip_entry_data_offset(apk_file_obj, info: zipfile.ZipInfo) -> int | None:
+    """Computes the exact byte offset of a ZIP entry's payload from its Local File Header."""
+    apk_file_obj.seek(info.header_offset)
+    lfh = apk_file_obj.read(30)
+    if len(lfh) < 30 or lfh[:4] != b"PK\x03\x04":
+        return None
+    fname_len, extra_len = struct.unpack_from("<HH", lfh, 26)
+    return info.header_offset + 30 + fname_len + extra_len
+
+
 def audit_apk_abi_and_elf(
     apk_path: Path,
     require_native_libs: bool = False,
@@ -905,25 +1116,39 @@ def audit_apk_abi_and_elf(
         return [f"APK not found: {apk_path}"]
 
     libs_by_abi: dict[str, set[str]] = {}
-    with zipfile.ZipFile(apk_path, "r") as zf:
-        names = set(zf.namelist())
-        if audit_packaged_manifest and "AndroidManifest.xml" in names:
-            inferred_flavor, inferred_mode = infer_apk_flavor_and_mode(apk_path)
-            flavor = flavor_override or inferred_flavor
-            mode = mode_override or inferred_mode
-            try:
-                errors.extend(
-                    audit_manifest_xml(
-                        zf.read("AndroidManifest.xml"),
-                        f"{apk_path.name}!AndroidManifest.xml",
-                        flavor=flavor,
-                        mode=mode,
-                    )
-                )
-            except Exception as exc:
-                errors.append(f"{apk_path.name}!AndroidManifest.xml: failed to parse packaged AXML: {exc}")
+    try:
+        zf_ctx = zipfile.ZipFile(apk_path, "r")
+    except (zipfile.BadZipFile, OSError, struct.error, ValueError) as exc:
+        return [f"{apk_path.name}: malformed or unreadable APK ZIP: {exc}"]
 
-        for info in zf.infolist():
+    with zf_ctx as zf, apk_path.open("rb") as raw_apk:
+        all_infos = zf.infolist()
+        if audit_packaged_manifest:
+            manifest_entries = [i for i in all_infos if i.filename == "AndroidManifest.xml"]
+            if len(manifest_entries) != 1:
+                errors.append(
+                    f"{apk_path.name}: expected exactly 1 AndroidManifest.xml in APK ZIP, "
+                    f"found {len(manifest_entries)}"
+                )
+            else:
+                inferred_flavor, inferred_mode = infer_apk_flavor_and_mode(apk_path)
+                flavor = flavor_override or inferred_flavor
+                mode = mode_override or inferred_mode
+                try:
+                    errors.extend(
+                        audit_manifest_xml(
+                            zf.read(manifest_entries[0]),
+                            f"{apk_path.name}!AndroidManifest.xml",
+                            flavor=flavor,
+                            mode=mode,
+                        )
+                    )
+                except Exception as exc:
+                    errors.append(
+                        f"{apk_path.name}!AndroidManifest.xml: failed to parse packaged AXML: {exc}"
+                    )
+
+        for info in all_infos:
             if not info.filename.startswith("lib/"):
                 continue
             parts = info.filename.split("/")
@@ -942,7 +1167,20 @@ def audit_apk_abi_and_elf(
                 errors.append(
                     f"{apk_path.name}: {info.filename} must be stored uncompressed (ZIP_STORED) for 16 KB alignment"
                 )
-            elf_bytes = zf.read(info.filename)
+            else:
+                data_offset = _zip_entry_data_offset(raw_apk, info)
+                if data_offset is None:
+                    errors.append(f"{apk_path.name}: {info.filename} has invalid ZIP Local File Header")
+                elif data_offset % MIN_PAGE_ALIGNMENT != 0:
+                    errors.append(
+                        f"{apk_path.name}: {info.filename} ZIP data offset {data_offset} is not "
+                        f"{MIN_PAGE_ALIGNMENT}-byte (16 KB) page-aligned"
+                    )
+            try:
+                elf_bytes = zf.read(info)
+            except (zipfile.BadZipFile, OSError, RuntimeError) as exc:
+                errors.append(f"{apk_path.name}!{info.filename}: corrupt ZIP entry: {exc}")
+                continue
             errors.extend(
                 verify_elf64_bytes(
                     elf_bytes,
@@ -1007,6 +1245,9 @@ def run_full_audit(args: argparse.Namespace) -> list[str]:
     errors.extend(audit_toolchains_and_lockfiles(root))
     errors.extend(audit_gradle_and_dependencies(root))
     errors.extend(audit_sources_privacy_and_secrets(root))
+    errors.extend(audit_backup_and_extraction_rules(root))
+    if args.dependency_report:
+        errors.extend(audit_resolved_dependency_report(Path(args.dependency_report)))
 
     main_manifest = root / "android-suite/photos/src/main/AndroidManifest.xml"
     if main_manifest.is_file():
@@ -1056,6 +1297,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--live-manifest", help="Path to merged liveRelease AndroidManifest.xml")
     parser.add_argument("--offline-debug-manifest", help="Path to merged offlineDebug AndroidManifest.xml")
     parser.add_argument("--live-debug-manifest", help="Path to merged liveDebug AndroidManifest.xml")
+    parser.add_argument("--dependency-report", help="Path to resolved Gradle dependency report or lockfile")
     parser.add_argument("--apk", action="append", help="Path to built APK to inspect (repeatable)")
     parser.add_argument(
         "--require-native-libs",

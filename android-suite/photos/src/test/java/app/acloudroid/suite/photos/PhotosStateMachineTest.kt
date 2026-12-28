@@ -6,6 +6,7 @@ import app.acloudroid.suite.photos.data.PhotosBridgeAuthPayload
 import app.acloudroid.suite.photos.data.PhotosBridgeClientIdPolicy
 import app.acloudroid.suite.photos.data.PhotosBridgeLibraryPayload
 import app.acloudroid.suite.photos.data.PhotosBridgeResult
+import app.acloudroid.suite.photos.data.PhotosInitialPersistenceBinding
 import app.acloudroid.suite.photos.data.PhotosIntegrationBridgeAdapter
 import app.acloudroid.suite.photos.data.PhotosJniLoadFramePolicy
 import app.acloudroid.suite.photos.data.PhotosLibraryLoadResult
@@ -781,6 +782,27 @@ class PhotosStateMachineTest {
         assertTrue(
             "Mismatched generation on staging lease must fail",
             runCatching { PhotosMediaStagingLease("lease-3", "owner-1", 4L, validHandle) }.isFailure,
+        )
+
+        // PR #9: initial persistence must be mandatory attempt-bound with valid clientId & matching owner.
+        val validAttempt = PhotosAuthAttemptHandle("owner-1", "attempt-1", 0L)
+        val validBinding = PhotosInitialPersistenceBinding(validAttempt, "Client_01-AZ")
+        assertEquals(0L, validBinding.attemptHandle.generation)
+        assertTrue(
+            "Invalid clientId in initial persistence binding must fail",
+            runCatching { PhotosInitialPersistenceBinding(validAttempt, "bad client!") }.isFailure,
+        )
+        assertTrue(
+            "Owner mismatch between Authenticated payload and initialPersistence binding must fail",
+            runCatching {
+                PhotosBridgeAuthPayload.Authenticated(
+                    region = PhotosRegion.Global,
+                    ownerId = "owner-other",
+                    generation = 1L,
+                    displayLabel = null,
+                    initialPersistence = validBinding,
+                )
+            }.isFailure,
         )
     }
 

@@ -83,6 +83,24 @@ sealed interface PhotosBridgeResult<out T> {
     ) : PhotosBridgeResult<Nothing>
 }
 
+/**
+ * Mandatory attempt-bound initial persistence binding (PR #9):
+ * - Initial session persistence is permitted ONLY when bound to an active [attemptHandle]
+ *   (`owner + attempt + generation`) and a strictly validated `clientId` (1..64 ASCII `[A-Za-z0-9_-]`).
+ * - Legacy unguarded `READY`-state save without an active attempt handle is strictly forbidden.
+ */
+data class PhotosInitialPersistenceBinding(
+    val attemptHandle: PhotosAuthAttemptHandle,
+    val clientId: String,
+) {
+    init {
+        PhotosBridgeClientIdPolicy.requireValid(clientId)
+    }
+
+    override fun toString(): String =
+        "PhotosInitialPersistenceBinding(generation=${attemptHandle.generation})"
+}
+
 sealed interface PhotosBridgeAuthPayload {
     data class TwoFactorChallenge(
         val region: PhotosRegion,
@@ -95,7 +113,16 @@ sealed interface PhotosBridgeAuthPayload {
         val generation: Long,
         val displayLabel: String?,
         val isSyntheticFixture: Boolean = false,
-    ) : PhotosBridgeAuthPayload
+        val initialPersistence: PhotosInitialPersistenceBinding? = null,
+    ) : PhotosBridgeAuthPayload {
+        init {
+            if (initialPersistence != null) {
+                require(initialPersistence.attemptHandle.ownerId == ownerId) {
+                    "Initial persistence attempt ownerId must match authenticated ownerId"
+                }
+            }
+        }
+    }
 }
 
 sealed interface PhotosBridgeLibraryPayload {

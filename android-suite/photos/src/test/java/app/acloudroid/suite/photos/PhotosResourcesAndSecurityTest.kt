@@ -192,6 +192,7 @@ class PhotosResourcesAndSecurityTest {
         assertTrue(content.contains("PhotosMediaStagingLease"))
         assertTrue(content.contains("publishStagedMediaWithPermit"))
         assertTrue(content.contains("PhotosAuthAttemptHandle"))
+        assertTrue(content.contains("PhotosInitialPersistenceBinding"))
         assertTrue(content.contains("PhotosBridgeClientIdPolicy"))
         assertTrue(content.contains("STATUS_READ_FAILED: Byte = 0x02"))
         assertFalse("Bridge port must not accept java.io.File from UI", content.contains("java.io.File"))
