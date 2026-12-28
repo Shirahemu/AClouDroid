@@ -1208,6 +1208,107 @@ class AndroidKeystoreSessionStoreJvmTest {
         assertFalse(fakeKeystore.hasKeyUnchecked())
     }
 
+    @Test
+    fun completeCleanupPreBlockLockFailureQuarantinesFailClosedWithoutUnlockedDestructiveOps() {
+        val dir = tempFolder.newFolder()
+        val fakeKeystore = JvmFakeKeystoreAeadProvider()
+        val ops = FaultInjectingFileStorageOps()
+        val store = newStore(dir = dir, fakeKeystore = fakeKeystore, fileOps = ops)
+
+        syntheticRecord(generation = 1L).use { rec ->
+            assertEquals(SessionStoreResult.Success(Unit), store.saveAtomic(rec))
+        }
+
+        // Exact review reproducer: OS lock open fails + failNextDelete armed ->
+        // completeCleanup must fail closed AND leave isCleanupPending() == true,
+        // without running destructive key deletion outside the OS lock.
+        val deleteCallsBefore = fakeKeystore.deleteKeyCallCount
+        ops.failNextPreBlockProcessLockOpen = true
+        fakeKeystore.failNextDelete = true
+        assertEquals(SessionStoreResult.Failure(SessionStoreError.CLEANUP_FAILED), store.completeCleanup())
+        assertEquals(
+            "Pre-lock cleanup failure must not run destructive key delete without OS lock",
+            deleteCallsBefore,
+            fakeKeystore.deleteKeyCallCount,
+        )
+        assertEquals(SessionStoreResult.Success(true), store.isCleanupPending())
+        assertEquals(SessionStoreResult.Success(null), store.load())
+        syntheticRecord(generation = 2L).use { rec ->
+            assertEquals(SessionStoreResult.Failure(SessionStoreError.WRITE_FAILED), store.saveAtomic(rec))
+        }
+
+        // Next retry acquires OS lock, hits failNextDelete inside OS lock -> stays quarantined.
+        assertEquals(SessionStoreResult.Failure(SessionStoreError.CLEANUP_FAILED), store.completeCleanup())
+        assertEquals(SessionStoreResult.Success(true), store.isCleanupPending())
+
+        // Final retry succeeds durably.
+        assertEquals(SessionStoreResult.Success(Unit), store.completeCleanup())
+        assertEquals(SessionStoreResult.Success(false), store.isCleanupPending())
+        assertFalse(fakeKeystore.hasKeyUnchecked())
+        assertFalse(File(dir, AndroidKeystoreSessionStore.SESSION_FILE_NAME).exists())
+    }
+
+    @Test
+    fun cleanupPreAndPostLockFailuresAndStaleEpochBoundaries() {
+        // 1. Inner catch before hasSession check (probe IO error inside OS lock) quarantines in-process.
+        val dir1 = tempFolder.newFolder()
+        val fake1 = JvmFakeKeystoreAeadProvider()
+        val ops1 = FaultInjectingFileStorageOps()
+        val store1 = newStore(dir = dir1, fakeKeystore = fake1, fileOps = ops1)
+        syntheticRecord(generation = 1L).use { rec ->
+            assertEquals(SessionStoreResult.Success(Unit), store1.saveAtomic(rec))
+        }
+        ops1.failProbeForFileName = AndroidKeystoreSessionStore.SESSION_FILE_NAME
+        assertEquals(SessionStoreResult.Failure(SessionStoreError.CLEANUP_FAILED), store1.completeCleanup())
+        ops1.failProbeForFileName = null
+        assertEquals(SessionStoreResult.Success(true), store1.isCleanupPending())
+        assertFalse("Inner failure under OS lock must still independently destroy key", fake1.hasKeyUnchecked())
+        assertEquals(SessionStoreResult.Success(Unit), store1.completeCleanup())
+        assertEquals(SessionStoreResult.Success(false), store1.isCleanupPending())
+
+        // 2. markCleanupPending pre-block OS lock open failure quarantines without unlocked destructive ops,
+        //    and post-block OS lock close failure after durable mark does not run extra destructive delete.
+        val dir2 = tempFolder.newFolder()
+        val fake2 = JvmFakeKeystoreAeadProvider()
+        val ops2 = FaultInjectingFileStorageOps()
+        val store2 = newStore(dir = dir2, fakeKeystore = fake2, fileOps = ops2)
+        syntheticRecord(generation = 1L).use { rec ->
+            assertEquals(SessionStoreResult.Success(Unit), store2.saveAtomic(rec))
+        }
+        ops2.failNextPreBlockProcessLockOpen = true
+        assertEquals(SessionStoreResult.Failure(SessionStoreError.CLEANUP_FAILED), store2.markCleanupPending())
+        assertEquals(0, fake2.deleteKeyCallCount)
+        assertEquals(SessionStoreResult.Success(true), store2.isCleanupPending())
+
+        ops2.failNextPostBlockProcessLockClose = true
+        assertEquals(SessionStoreResult.Success(Unit), store2.markCleanupPending())
+        assertEquals("Confirmed markCleanupPending must not trigger destructive delete on lock close", 0, fake2.deleteKeyCallCount)
+
+        // 3. completeCleanup post-block OS lock close failure after durable completion preserves Success,
+        //    does not re-quarantine, and does not run a second destructive deleteKey.
+        ops2.failNextPostBlockProcessLockClose = true
+        assertEquals(SessionStoreResult.Success(Unit), store2.completeCleanup())
+        assertEquals("Confirmed completeCleanup must not trigger a second deleteKey on lock close", 1, fake2.deleteKeyCallCount)
+        assertEquals(SessionStoreResult.Success(false), store2.isCleanupPending())
+        assertFalse(fake2.hasKeyUnchecked())
+
+        // 4. Stale expectedEpoch is a pure no-op even when OS lock open would fail.
+        val staleEpoch = store2.currentEpoch()
+        syntheticRecord(generation = 10L).use { rec ->
+            assertEquals(SessionStoreResult.Success(Unit), store2.saveAtomic(rec))
+        }
+        val activeDeletesBefore = fake2.deleteKeyCallCount
+        ops2.failNextPreBlockProcessLockOpen = true
+        assertEquals(SessionStoreResult.Success(false), store2.completeCleanupIfEpoch(staleEpoch))
+        ops2.failNextPreBlockProcessLockOpen = false
+        assertEquals(activeDeletesBefore, fake2.deleteKeyCallCount)
+        assertEquals(SessionStoreResult.Success(false), store2.isCleanupPending())
+        assertTrue(fake2.hasKeyUnchecked())
+        store2.load().getOrNull()!!.use { rec ->
+            assertEquals(10L, rec.generation)
+        }
+    }
+
     private fun awaitCanonicalLockContention(dir: File) {
         val deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
         while (CanonicalScopeRegistry.queueLengthFor(dir) == 0) {

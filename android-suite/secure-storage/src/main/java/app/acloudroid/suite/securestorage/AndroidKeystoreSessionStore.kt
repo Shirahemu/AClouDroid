@@ -114,116 +114,112 @@ class AndroidKeystoreSessionStore internal constructor(
         val plaintext = SessionPayloadCodec.encode(record)
             ?: return SessionStoreResult.Failure(SessionStoreError.WRITE_FAILED)
 
-        // Explicit commit-phase markers so post-block lock-close failures NEVER misclassify
-        // a durably confirmed commit or an uncertain commit as WRITE_FAILED.
-        var commitUncertainReached = false
-        var commitDurablyConfirmed = false
-        var quarantineExecuted = false
+        // Explicit commit-phase markers held under continuous canonical lock so post-block
+        // OS lock close failures NEVER misclassify a durably confirmed commit or an uncertain
+        // commit as WRITE_FAILED, and never perform un-locked destructive fallbacks.
+        scopeState.lock.lock()
+        try {
+            var commitUncertainReached = false
+            var commitDurablyConfirmed = false
 
-        return try {
-            withExclusiveLock {
-                if (isBlockedByPendingMarkerLocked()) {
-                    return@withExclusiveLock SessionStoreResult.Failure(SessionStoreError.WRITE_FAILED)
-                }
-
-                // Step 1: Encrypt and pack envelope before touching target files.
-                var builtHeader: ByteArray? = null
-                val encrypted = cipherProvider.encrypt(plaintext) { iv ->
-                    val header = SessionEnvelope.buildHeader(iv)
-                    builtHeader = header
-                    SessionEnvelope.buildAad(header, scopeContext)
-                }
-                val header = builtHeader
-                    ?: return@withExclusiveLock SessionStoreResult.Failure(SessionStoreError.WRITE_FAILED)
-                if (encrypted.iv.size != SessionEnvelope.GCM_IV_BYTES ||
-                    encrypted.ciphertextWithTag.size < SessionEnvelope.GCM_TAG_BYTES
-                ) {
-                    return@withExclusiveLock SessionStoreResult.Failure(SessionStoreError.WRITE_FAILED)
-                }
-                val envelope = SessionEnvelope.pack(header, encrypted.ciphertextWithTag)
-
-                // Step 2: Durably write and fsync the staging session file (prior record untouched).
-                val tempSessionFile = createTempFile()
-                fileOps.writeStagingFileDurable(storageDir, tempSessionFile, envelope)
-
-                // Step 3: Pre-arm durable intent marker BEFORE any irreversible replace.
-                // If pre-arming fails, NEVER execute the replace of session.v1.enc.
-                val tempIntentFile = createTempFile()
-                try {
-                    fileOps.writeAtomicDurable(
-                        dir = storageDir,
-                        targetFile = intentMarkerFile,
-                        tempFile = tempIntentFile,
-                        bytes = INTENT_MARKER_PAYLOAD,
-                    )
-                } catch (_: PostRenameSyncException) {
-                    fileOps.deleteBestEffort(storageDir, tempSessionFile)
-                    // Intent marker is on disk with uncertain dir fsync; try to cleanly disarm it.
-                    return@withExclusiveLock try {
-                        fileOps.deleteIfExistsDurable(storageDir, intentMarkerFile)
-                        SessionStoreResult.Failure(SessionStoreError.WRITE_FAILED)
-                    } catch (_: Exception) {
-                        commitUncertainReached = true
-                        quarantineExecuted = true
-                        enterUncertainCommitQuarantineLocked()
-                        SessionStoreResult.Failure(SessionStoreError.COMMIT_UNCERTAIN)
+            return try {
+                fileOps.withProcessLock(lockFile) {
+                    if (isBlockedByPendingMarkerLocked()) {
+                        return@withProcessLock SessionStoreResult.Failure(SessionStoreError.WRITE_FAILED)
                     }
-                } catch (_: Exception) {
-                    fileOps.deleteBestEffort(storageDir, tempSessionFile)
-                    return@withExclusiveLock SessionStoreResult.Failure(SessionStoreError.WRITE_FAILED)
-                }
 
-                // Step 4: Irreversible replace of session.v1.enc + dir fsync.
-                // From this point on, any failure leaves commit outcome uncertain -> COMMIT_UNCERTAIN.
-                commitUncertainReached = true
-                try {
-                    fileOps.replaceAtomicallyDurable(storageDir, tempSessionFile, sessionFile)
-                } catch (_: Exception) {
-                    quarantineExecuted = true
-                    enterUncertainCommitQuarantineLocked()
-                    return@withExclusiveLock SessionStoreResult.Failure(SessionStoreError.COMMIT_UNCERTAIN)
-                }
+                    // Step 1: Encrypt and pack envelope before touching target files.
+                    var builtHeader: ByteArray? = null
+                    val encrypted = cipherProvider.encrypt(plaintext) { iv ->
+                        val header = SessionEnvelope.buildHeader(iv)
+                        builtHeader = header
+                        SessionEnvelope.buildAad(header, scopeContext)
+                    }
+                    val header = builtHeader
+                        ?: return@withProcessLock SessionStoreResult.Failure(SessionStoreError.WRITE_FAILED)
+                    if (encrypted.iv.size != SessionEnvelope.GCM_IV_BYTES ||
+                        encrypted.ciphertextWithTag.size < SessionEnvelope.GCM_TAG_BYTES
+                    ) {
+                        return@withProcessLock SessionStoreResult.Failure(SessionStoreError.WRITE_FAILED)
+                    }
+                    val envelope = SessionEnvelope.pack(header, encrypted.ciphertextWithTag)
 
-                // Step 5: Remove durable intent marker ONLY after durable replace confirmation.
-                // Any failure or dir-fsync uncertainty removing intent -> quarantine + COMMIT_UNCERTAIN.
-                try {
-                    fileOps.deleteIfExistsDurable(storageDir, intentMarkerFile)
-                } catch (_: Exception) {
-                    quarantineExecuted = true
-                    enterUncertainCommitQuarantineLocked()
-                    return@withExclusiveLock SessionStoreResult.Failure(SessionStoreError.COMMIT_UNCERTAIN)
-                }
+                    // Step 2: Durably write and fsync the staging session file (prior record untouched).
+                    val tempSessionFile = createTempFile()
+                    fileOps.writeStagingFileDurable(storageDir, tempSessionFile, envelope)
 
-                // Both replace and intent disarm are durably confirmed on disk.
-                commitDurablyConfirmed = true
-                scopeState.epoch += 1L
-                sweepStaleTempFilesBestEffort()
-                SessionStoreResult.Success(Unit)
-            }
-        } catch (_: Exception) {
-            when {
-                commitDurablyConfirmed -> {
-                    // Replace + intent disarm were already durably confirmed on disk;
-                    // a post-block lock/channel release failure must NOT be turned into WRITE_FAILED.
+                    // Step 3: Pre-arm durable intent marker BEFORE any irreversible replace.
+                    // If pre-arming fails, NEVER execute the replace of session.v1.enc.
+                    val tempIntentFile = createTempFile()
+                    try {
+                        fileOps.writeAtomicDurable(
+                            dir = storageDir,
+                            targetFile = intentMarkerFile,
+                            tempFile = tempIntentFile,
+                            bytes = INTENT_MARKER_PAYLOAD,
+                        )
+                    } catch (_: PostRenameSyncException) {
+                        fileOps.deleteBestEffort(storageDir, tempSessionFile)
+                        // Intent marker is on disk with uncertain dir fsync; try to cleanly disarm it.
+                        return@withProcessLock try {
+                            fileOps.deleteIfExistsDurable(storageDir, intentMarkerFile)
+                            SessionStoreResult.Failure(SessionStoreError.WRITE_FAILED)
+                        } catch (_: Exception) {
+                            commitUncertainReached = true
+                            enterUncertainCommitQuarantineLocked()
+                            SessionStoreResult.Failure(SessionStoreError.COMMIT_UNCERTAIN)
+                        }
+                    } catch (_: Exception) {
+                        fileOps.deleteBestEffort(storageDir, tempSessionFile)
+                        return@withProcessLock SessionStoreResult.Failure(SessionStoreError.WRITE_FAILED)
+                    }
+
+                    // Step 4: Irreversible replace of session.v1.enc + dir fsync.
+                    // From this point on, any failure leaves commit outcome uncertain -> COMMIT_UNCERTAIN.
+                    commitUncertainReached = true
+                    try {
+                        fileOps.replaceAtomicallyDurable(storageDir, tempSessionFile, sessionFile)
+                    } catch (_: Exception) {
+                        enterUncertainCommitQuarantineLocked()
+                        return@withProcessLock SessionStoreResult.Failure(SessionStoreError.COMMIT_UNCERTAIN)
+                    }
+
+                    // Step 5: Remove durable intent marker ONLY after durable replace confirmation.
+                    // Any failure or dir-fsync uncertainty removing intent -> quarantine + COMMIT_UNCERTAIN.
+                    try {
+                        fileOps.deleteIfExistsDurable(storageDir, intentMarkerFile)
+                    } catch (_: Exception) {
+                        enterUncertainCommitQuarantineLocked()
+                        return@withProcessLock SessionStoreResult.Failure(SessionStoreError.COMMIT_UNCERTAIN)
+                    }
+
+                    // Both replace and intent disarm are durably confirmed on disk.
+                    commitDurablyConfirmed = true
+                    scopeState.epoch += 1L
+                    sweepStaleTempFilesBestEffort()
                     SessionStoreResult.Success(Unit)
                 }
-                commitUncertainReached -> {
-                    if (!quarantineExecuted) {
-                        scopeState.lock.lock()
-                        try {
-                            enterUncertainCommitQuarantineLocked()
-                        } finally {
-                            scopeState.lock.unlock()
-                        }
+            } catch (_: Exception) {
+                when {
+                    commitDurablyConfirmed -> {
+                        // Replace + intent disarm were already durably confirmed on disk;
+                        // a post-block lock/channel release failure must NOT be turned into WRITE_FAILED.
+                        SessionStoreResult.Success(Unit)
                     }
-                    SessionStoreResult.Failure(SessionStoreError.COMMIT_UNCERTAIN)
-                }
-                else -> {
-                    // Proven pre-replace failure: prior committed record is untouched.
-                    SessionStoreResult.Failure(SessionStoreError.WRITE_FAILED)
+                    commitUncertainReached -> {
+                        // Still holding canonical lock continuously: ensure in-process quarantine
+                        // without running new destructive ops outside the OS lock.
+                        scopeState.quarantined = true
+                        SessionStoreResult.Failure(SessionStoreError.COMMIT_UNCERTAIN)
+                    }
+                    else -> {
+                        // Proven pre-replace failure: prior committed record is untouched.
+                        SessionStoreResult.Failure(SessionStoreError.WRITE_FAILED)
+                    }
                 }
             }
         } finally {
+            scopeState.lock.unlock()
             plaintext.fill(0)
         }
     }
@@ -255,46 +251,55 @@ class AndroidKeystoreSessionStore internal constructor(
     }
 
     override fun markCleanupPending(): SessionStoreResult<Unit> {
-        return try {
-            withExclusiveLock {
-                // Fail-closed in-process immediately so even if persisting the marker fails,
-                // this process will not restore or accept new saves until completeCleanup succeeds.
-                scopeState.quarantined = true
-                scopeState.epoch += 1L
+        scopeState.lock.lock()
+        try {
+            var durablyMarked = false
+            return try {
+                fileOps.withProcessLock(lockFile) {
+                    // Fail-closed in-process immediately so even if persisting the marker fails,
+                    // this process will not restore or accept new saves until completeCleanup succeeds.
+                    scopeState.quarantined = true
+                    scopeState.epoch += 1L
 
-                try {
-                    // Persist the durable cleanup marker BEFORE removing session files so any crash
-                    // or interruption mid-logout fails closed across process restarts.
-                    val markerTemp = createTempFile()
-                    fileOps.writeAtomicDurable(
-                        dir = storageDir,
-                        targetFile = cleanupMarkerFile,
-                        tempFile = markerTemp,
-                        bytes = CLEANUP_MARKER_PAYLOAD,
-                    )
-                    fileOps.deleteIfExistsDurable(storageDir, sessionFile)
-                    fileOps.deleteIfExistsDurable(storageDir, intentMarkerFile)
-                    deleteAllTempFilesStrict()
+                    try {
+                        // Persist the durable cleanup marker BEFORE removing session files so any crash
+                        // or interruption mid-logout fails closed across process restarts.
+                        val markerTemp = createTempFile()
+                        fileOps.writeAtomicDurable(
+                            dir = storageDir,
+                            targetFile = cleanupMarkerFile,
+                            tempFile = markerTemp,
+                            bytes = CLEANUP_MARKER_PAYLOAD,
+                        )
+                        fileOps.deleteIfExistsDurable(storageDir, sessionFile)
+                        fileOps.deleteIfExistsDurable(storageDir, intentMarkerFile)
+                        deleteAllTempFilesStrict()
+                        durablyMarked = true
+                        SessionStoreResult.Success(Unit)
+                    } catch (_: Exception) {
+                        // Holding BOTH canonical lock and OS lock: safe to best-effort delete files
+                        // and independently destroy Keystore key with absence check.
+                        scopeState.quarantined = true
+                        fileOps.deleteBestEffort(storageDir, sessionFile)
+                        fileOps.deleteBestEffort(storageDir, intentMarkerFile)
+                        destroyKeyBestEffortLocked()
+                        SessionStoreResult.Failure(SessionStoreError.CLEANUP_FAILED)
+                    }
+                }
+            } catch (_: Exception) {
+                if (durablyMarked) {
+                    // Durable cleanup marker and deletions already confirmed; post-block OS lock
+                    // close failure must not trigger another destructive attempt.
                     SessionStoreResult.Success(Unit)
-                } catch (_: Exception) {
-                    // Marker write (ordinary or post-rename) or ciphertext/temp deletion failed:
-                    // still best-effort remove ciphertext/intent AND independently destroy Keystore key
-                    // with absence check, while returning CLEANUP_FAILED until durable cleanup confirms.
-                    fileOps.deleteBestEffort(storageDir, sessionFile)
-                    fileOps.deleteBestEffort(storageDir, intentMarkerFile)
-                    destroyKeyBestEffortLocked()
+                } else {
+                    // OS lock open/close failed before durable confirmation: fail closed in-process
+                    // under continuous canonical lock without running un-locked destructive ops.
+                    scopeState.quarantined = true
                     SessionStoreResult.Failure(SessionStoreError.CLEANUP_FAILED)
                 }
             }
-        } catch (_: Exception) {
-            scopeState.lock.lock()
-            try {
-                scopeState.quarantined = true
-                destroyKeyBestEffortLocked()
-            } finally {
-                scopeState.lock.unlock()
-            }
-            SessionStoreResult.Failure(SessionStoreError.CLEANUP_FAILED)
+        } finally {
+            scopeState.lock.unlock()
         }
     }
 
@@ -309,101 +314,118 @@ class AndroidKeystoreSessionStore internal constructor(
     /**
      * Completes cleanup ONLY if the store's current epoch still matches [expectedEpoch].
      *
-     * Returns `Success(false)` without touching disk or Keystore if a newer epoch is already
-     * active, ensuring a stale failure/retry from an older epoch can never corrupt a newer session.
+     * Returns `Success(false)` without touching disk, OS lock, or Keystore if a newer epoch is
+     * already active, ensuring a stale failure/retry from an older epoch can never corrupt a newer session.
      */
     fun completeCleanupIfEpoch(expectedEpoch: Long): SessionStoreResult<Boolean> =
         completeCleanupInternal(expectedEpoch = expectedEpoch)
 
     private fun completeCleanupInternal(expectedEpoch: Long?): SessionStoreResult<Boolean> {
-        return try {
-            withExclusiveLock {
-                if (expectedEpoch != null && scopeState.epoch != expectedEpoch) {
-                    return@withExclusiveLock SessionStoreResult.Success(false)
-                }
+        scopeState.lock.lock()
+        try {
+            // Check stale epoch under continuous canonical lock BEFORE acquiring OS lock:
+            // stale epoch is a pure no-op and must never quarantine or touch disk/key.
+            if (expectedEpoch != null && scopeState.epoch != expectedEpoch) {
+                return SessionStoreResult.Success(false)
+            }
 
-                try {
-                    val dirPresence = fileOps.probeDirectory(storageDir)
-                    if (dirPresence == DirPresence.NON_DIRECTORY) {
-                        throw IOException("Storage path is not a directory")
-                    }
-                    val hasSession = if (dirPresence == DirPresence.ABSENT) {
-                        false
-                    } else {
-                        when (fileOps.probe(sessionFile)) {
-                            FilePresence.ABSENT -> false
-                            FilePresence.REGULAR_FILE -> true
-                            FilePresence.NON_REGULAR_ENTRY -> throw IOException("Session path is not a regular file")
-                        }
-                    }
-                    val hasIntent = if (dirPresence == DirPresence.ABSENT) {
-                        false
-                    } else {
-                        when (fileOps.probe(intentMarkerFile)) {
-                            FilePresence.ABSENT -> false
-                            FilePresence.REGULAR_FILE -> true
-                            FilePresence.NON_REGULAR_ENTRY -> throw IOException("Intent path is not a regular file")
-                        }
-                    }
-                    val hasMarker = if (dirPresence == DirPresence.ABSENT) {
-                        false
-                    } else {
-                        when (fileOps.probe(cleanupMarkerFile)) {
-                            FilePresence.ABSENT -> false
-                            FilePresence.REGULAR_FILE -> true
-                            FilePresence.NON_REGULAR_ENTRY -> throw IOException("Marker path is not a regular file")
-                        }
+            var durablyCompleted = false
+            return try {
+                fileOps.withProcessLock(lockFile) {
+                    if (expectedEpoch != null && scopeState.epoch != expectedEpoch) {
+                        return@withProcessLock SessionStoreResult.Success(false)
                     }
 
-                    // If any session/intent artifact exists without cleanup.pending, durably persist
-                    // cleanup.pending before deleting anything so a mid-cleanup failure stays fail closed.
-                    if ((hasSession || hasIntent) && !hasMarker) {
+                    try {
+                        val dirPresence = fileOps.probeDirectory(storageDir)
+                        if (dirPresence == DirPresence.NON_DIRECTORY) {
+                            throw IOException("Storage path is not a directory")
+                        }
+                        val hasSession = if (dirPresence == DirPresence.ABSENT) {
+                            false
+                        } else {
+                            when (fileOps.probe(sessionFile)) {
+                                FilePresence.ABSENT -> false
+                                FilePresence.REGULAR_FILE -> true
+                                FilePresence.NON_REGULAR_ENTRY -> throw IOException("Session path is not a regular file")
+                            }
+                        }
+                        val hasIntent = if (dirPresence == DirPresence.ABSENT) {
+                            false
+                        } else {
+                            when (fileOps.probe(intentMarkerFile)) {
+                                FilePresence.ABSENT -> false
+                                FilePresence.REGULAR_FILE -> true
+                                FilePresence.NON_REGULAR_ENTRY -> throw IOException("Intent path is not a regular file")
+                            }
+                        }
+                        val hasMarker = if (dirPresence == DirPresence.ABSENT) {
+                            false
+                        } else {
+                            when (fileOps.probe(cleanupMarkerFile)) {
+                                FilePresence.ABSENT -> false
+                                FilePresence.REGULAR_FILE -> true
+                                FilePresence.NON_REGULAR_ENTRY -> throw IOException("Marker path is not a regular file")
+                            }
+                        }
+
+                        // If any session/intent artifact exists without cleanup.pending, durably persist
+                        // cleanup.pending before deleting anything so a mid-cleanup failure stays fail closed.
+                        if ((hasSession || hasIntent) && !hasMarker) {
+                            scopeState.quarantined = true
+                            val markerTemp = createTempFile()
+                            fileOps.writeAtomicDurable(
+                                dir = storageDir,
+                                targetFile = cleanupMarkerFile,
+                                tempFile = markerTemp,
+                                bytes = CLEANUP_MARKER_PAYLOAD,
+                            )
+                        }
+
+                        // Remove all ciphertext, intent, and staging files, destroy the Keystore alias,
+                        // and verify key absence BEFORE deleting cleanup.pending.
+                        fileOps.deleteIfExistsDurable(storageDir, sessionFile)
+                        fileOps.deleteIfExistsDurable(storageDir, intentMarkerFile)
+                        deleteAllTempFilesStrict()
+                        cipherProvider.deleteKey()
+                        if (cipherProvider.hasKey()) {
+                            throw AeadCryptoException()
+                        }
+                        if (fileOps.probeDirectory(storageDir) == DirPresence.DIRECTORY) {
+                            fileOps.fsyncDirectory(storageDir)
+                        }
+                        fileOps.deleteIfExistsDurable(storageDir, cleanupMarkerFile)
+
+                        scopeState.quarantined = false
+                        scopeState.epoch += 1L
+                        durablyCompleted = true
+                        SessionStoreResult.Success(true)
+                    } catch (_: Exception) {
+                        // Holding BOTH canonical lock and OS lock: quarantine in-process immediately,
+                        // best-effort remove ciphertext/intent, and independently destroy Keystore key
+                        // with absence check, while returning CLEANUP_FAILED until durable cleanup confirms.
                         scopeState.quarantined = true
-                        val markerTemp = createTempFile()
-                        fileOps.writeAtomicDurable(
-                            dir = storageDir,
-                            targetFile = cleanupMarkerFile,
-                            tempFile = markerTemp,
-                            bytes = CLEANUP_MARKER_PAYLOAD,
-                        )
+                        fileOps.deleteBestEffort(storageDir, sessionFile)
+                        fileOps.deleteBestEffort(storageDir, intentMarkerFile)
+                        destroyKeyBestEffortLocked()
+                        SessionStoreResult.Failure(SessionStoreError.CLEANUP_FAILED)
                     }
-
-                    // Remove all ciphertext, intent, and staging files, destroy the Keystore alias,
-                    // and verify key absence BEFORE deleting cleanup.pending.
-                    fileOps.deleteIfExistsDurable(storageDir, sessionFile)
-                    fileOps.deleteIfExistsDurable(storageDir, intentMarkerFile)
-                    deleteAllTempFilesStrict()
-                    cipherProvider.deleteKey()
-                    if (cipherProvider.hasKey()) {
-                        throw AeadCryptoException()
-                    }
-                    if (fileOps.probeDirectory(storageDir) == DirPresence.DIRECTORY) {
-                        fileOps.fsyncDirectory(storageDir)
-                    }
-                    fileOps.deleteIfExistsDurable(storageDir, cleanupMarkerFile)
-
-                    scopeState.quarantined = false
-                    scopeState.epoch += 1L
+                }
+            } catch (_: Exception) {
+                if (durablyCompleted) {
+                    // Cleanup was already durably confirmed; post-block OS lock close failure must
+                    // NOT trigger a new destructive attempt or re-quarantine the clean scope.
                     SessionStoreResult.Success(true)
-                } catch (_: Exception) {
-                    // Any marker-write or file-deletion failure MUST still independently attempt
-                    // Keystore key destruction + absence verification, and return CLEANUP_FAILED.
-                    fileOps.deleteBestEffort(storageDir, sessionFile)
-                    fileOps.deleteBestEffort(storageDir, intentMarkerFile)
-                    destroyKeyBestEffortLocked()
+                } else {
+                    // OS lock open/close failed before durable completion for a relevant cleanup:
+                    // fail closed with in-process quarantine under continuous canonical lock,
+                    // without running destructive fallback outside the OS lock.
+                    scopeState.quarantined = true
                     SessionStoreResult.Failure(SessionStoreError.CLEANUP_FAILED)
                 }
             }
-        } catch (_: Exception) {
-            scopeState.lock.lock()
-            try {
-                if (expectedEpoch == null || scopeState.epoch == expectedEpoch) {
-                    destroyKeyBestEffortLocked()
-                }
-            } finally {
-                scopeState.lock.unlock()
-            }
-            SessionStoreResult.Failure(SessionStoreError.CLEANUP_FAILED)
+        } finally {
+            scopeState.lock.unlock()
         }
     }
 
