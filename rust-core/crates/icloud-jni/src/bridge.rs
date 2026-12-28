@@ -7,9 +7,9 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use icloud_auth::AuthHttpClient;
 use icloud_photos_facade::{
@@ -43,7 +43,7 @@ use crate::protocol::{
     project_album_assets_page_dto, project_changes_page_dto, project_photo_page_dto,
     project_refresh_urls_dto,
 };
-use crate::store_worker::{StoreBackend, StoreWorkerHandle, StoreWorkerProxy};
+use crate::store_worker::{StoreBackend, StoreWorkerHandle, StoreWorkerProxy, StoreWriteMode};
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -298,10 +298,21 @@ where
     }
 }
 
+const STATE_OPEN: u8 = 0;
+const STATE_CLOSING: u8 = 1;
+const STATE_QUARANTINED: u8 = 2;
+const STATE_CLOSED: u8 = 3;
+
+/// Default unified bounded deadline for `close_bridge` (covering in-flight drain, store worker,
+/// and Tokio runtime shutdown).
+pub const DEFAULT_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Owned per-bridge runtime, facade, handle tables, and blocking store worker.
 pub struct BridgeInstance {
     owner_id: u64,
-    closing: AtomicBool,
+    lifecycle: AtomicU8,
+    active_calls_lock: Mutex<usize>,
+    active_calls_cvar: Condvar,
     facade: Arc<dyn FacadeOps>,
     runtime: Mutex<Option<Runtime>>,
     op_semaphore: Arc<Semaphore>,
@@ -309,11 +320,28 @@ pub struct BridgeInstance {
     auth_attempts: Mutex<AuthAttemptTable>,
     media_handles: Mutex<MediaHandleTable>,
     store_worker: StoreWorkerHandle,
+    store_proxy: StoreWorkerProxy,
+}
+
+struct ActiveCallGuard<'a> {
+    instance: &'a BridgeInstance,
+}
+
+impl Drop for ActiveCallGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut count) = self.instance.active_calls_lock.lock() {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.instance.active_calls_cvar.notify_all();
+            }
+        }
+    }
 }
 
 struct OpRegistrationGuard<'a> {
     instance: &'a BridgeInstance,
     op_id: u64,
+    _call_guard: ActiveCallGuard<'a>,
 }
 
 impl Drop for OpRegistrationGuard<'_> {
@@ -331,6 +359,7 @@ impl BridgeInstance {
         max_concurrent_ops: usize,
         max_media_handles: usize,
         store_worker: StoreWorkerHandle,
+        store_proxy: StoreWorkerProxy,
     ) -> Result<Self, BridgeErrorDto> {
         let runtime = RuntimeBuilder::new_multi_thread()
             .worker_threads(2)
@@ -342,7 +371,9 @@ impl BridgeInstance {
 
         Ok(Self {
             owner_id,
-            closing: AtomicBool::new(false),
+            lifecycle: AtomicU8::new(STATE_OPEN),
+            active_calls_lock: Mutex::new(0),
+            active_calls_cvar: Condvar::new(),
             facade,
             runtime: Mutex::new(Some(runtime)),
             op_semaphore: Arc::new(Semaphore::new(max_concurrent_ops)),
@@ -350,14 +381,27 @@ impl BridgeInstance {
             auth_attempts: Mutex::new(AuthAttemptTable::new(owner_id)),
             media_handles: Mutex::new(MediaHandleTable::new(owner_id, max_media_handles)),
             store_worker,
+            store_proxy,
         })
     }
 
     fn check_open(&self) -> Result<(), BridgeErrorDto> {
-        if self.closing.load(Ordering::Acquire) {
+        if self.lifecycle.load(Ordering::Acquire) != STATE_OPEN {
             return Err(BridgeErrorDto::simple(BridgeErrorCode::HandleClosed));
         }
         Ok(())
+    }
+
+    fn enter_call(&self) -> Result<ActiveCallGuard<'_>, BridgeErrorDto> {
+        let mut count = self
+            .active_calls_lock
+            .lock()
+            .map_err(|_| BridgeErrorDto::simple(BridgeErrorCode::HandleClosed))?;
+        if self.lifecycle.load(Ordering::Acquire) != STATE_OPEN {
+            return Err(BridgeErrorDto::simple(BridgeErrorCode::HandleClosed));
+        }
+        *count = count.saturating_add(1);
+        Ok(ActiveCallGuard { instance: self })
     }
 
     fn begin_op(
@@ -371,7 +415,7 @@ impl BridgeInstance {
         ),
         BridgeErrorDto,
     > {
-        self.check_open()?;
+        let call_guard = self.enter_call()?;
         let permit = self
             .op_semaphore
             .clone()
@@ -387,6 +431,7 @@ impl BridgeInstance {
         let guard = OpRegistrationGuard {
             instance: self,
             op_id,
+            _call_guard: call_guard,
         };
         Ok((permit, token, guard))
     }
@@ -409,13 +454,32 @@ impl BridgeInstance {
         Ok(handle.block_on(fut))
     }
 
-    /// Idempotent teardown: cancels all in-flight operations, clears auth/media handle tables,
-    /// shuts down the bounded Tokio runtime, and joins the blocking `SessionStore` worker.
-    pub fn close_idempotent(&self) {
-        if self.closing.swap(true, Ordering::AcqRel) {
-            return;
+    /// Non-blocking invalidation followed by a single unified bounded deadline covering:
+    /// in-flight call drain (avoiding deadlock on `session_transition_lock`), `StoreWorker`
+    /// drain/join, `facade.cancel_sign_in()`, and Tokio runtime shutdown.
+    ///
+    /// Returns `Ok(())` ONLY when fully drained and closed (`STATE_CLOSED`).
+    /// On timeout, transitions to `STATE_QUARANTINED` (retryable) and returns `Err(Timeout)`
+    /// without releasing the owner handle.
+    pub fn close_bounded(&self, timeout: Duration) -> Result<(), BridgeErrorDto> {
+        let deadline = Instant::now() + timeout;
+
+        {
+            let _lock = self
+                .active_calls_lock
+                .lock()
+                .map_err(|_| BridgeErrorDto::simple(BridgeErrorCode::Unknown))?;
+            match self.lifecycle.load(Ordering::Acquire) {
+                STATE_CLOSED => return Ok(()),
+                STATE_CLOSING => return Err(BridgeErrorDto::simple(BridgeErrorCode::Conflict)),
+                STATE_OPEN | STATE_QUARANTINED => {
+                    self.lifecycle.store(STATE_CLOSING, Ordering::Release);
+                }
+                _ => return Err(BridgeErrorDto::simple(BridgeErrorCode::Unknown)),
+            }
         }
-        self.facade.cancel_sign_in();
+
+        // Phase 1: Strictly non-blocking invalidation (NEVER acquires `session_transition_lock`).
         if let Ok(mut ops) = self.ops.lock() {
             ops.close_and_cancel_all();
         }
@@ -425,19 +489,68 @@ impl BridgeInstance {
         if let Ok(mut handles) = self.media_handles.lock() {
             handles.clear();
         }
+        self.store_worker.begin_shutdown();
+
+        // Phase 2: Wait for all in-flight calls to drain within the shared deadline.
+        let calls_drained = match self.active_calls_lock.lock() {
+            Ok(mut count) => {
+                let mut current = *count;
+                while current > 0 {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let remaining = deadline.saturating_duration_since(now);
+                    match self.active_calls_cvar.wait_timeout(count, remaining) {
+                        Ok((guard, _)) => {
+                            count = guard;
+                            current = *count;
+                        }
+                        Err(_) => {
+                            current = 1;
+                            break;
+                        }
+                    }
+                }
+                current == 0
+            }
+            Err(_) => false,
+        };
+
+        if !calls_drained {
+            self.store_worker.quarantine();
+            self.lifecycle.store(STATE_QUARANTINED, Ordering::Release);
+            return Err(BridgeErrorDto::simple(BridgeErrorCode::Timeout));
+        }
+
+        // Phase 3: Drain & join StoreWorker within the remaining shared deadline.
+        if !self.store_worker.wait_shutdown_until(deadline) {
+            self.lifecycle.store(STATE_QUARANTINED, Ordering::Release);
+            return Err(BridgeErrorDto::simple(BridgeErrorCode::Timeout));
+        }
+
+        // Phase 4: Safe now (zero in-flight calls hold `session_transition_lock`).
+        self.facade.cancel_sign_in();
+        let remaining = deadline.saturating_duration_since(Instant::now());
         if let Ok(mut rt_guard) = self.runtime.lock() {
             if let Some(rt) = rt_guard.take() {
-                rt.shutdown_timeout(Duration::from_secs(2));
+                rt.shutdown_timeout(remaining);
             }
         }
-        self.store_worker.shutdown();
+        self.lifecycle.store(STATE_CLOSED, Ordering::Release);
+        Ok(())
     }
 
-    fn cancel_op(&self, op_id: u64) -> bool {
-        self.ops
+    pub fn close_idempotent(&self) {
+        let _ = self.close_bounded(DEFAULT_CLOSE_TIMEOUT);
+    }
+
+    fn cancel_op(&self, op_id: u64) -> Result<bool, BridgeErrorDto> {
+        let mut ops = self
+            .ops
             .lock()
-            .map(|mut ops| ops.cancel(op_id))
-            .unwrap_or(false)
+            .map_err(|_| BridgeErrorDto::simple(BridgeErrorCode::HandleClosed))?;
+        ops.cancel(op_id)
     }
 
     fn status_dto(&self) -> SessionStatusDto {
@@ -546,7 +659,7 @@ impl BridgeRegistry {
         let facade = match AccountPhotosFacade::new_with_transport(
             region,
             transport,
-            Arc::new(store_proxy),
+            Arc::new(store_proxy.clone()),
             limits,
         ) {
             Ok(f) => Arc::new(f),
@@ -562,6 +675,7 @@ impl BridgeRegistry {
             limits.max_media_handles,
             facade,
             store_worker,
+            store_proxy,
         )
     }
 
@@ -602,7 +716,7 @@ impl BridgeRegistry {
                 return encode_error_envelope(BridgeErrorDto::simple(BridgeErrorCode::Unknown));
             }
         };
-        let facade = match build_facade(region, Arc::new(store_proxy), limits) {
+        let facade = match build_facade(region, Arc::new(store_proxy.clone()), limits) {
             Ok(f) => Arc::new(f),
             Err(err) => {
                 store_worker.shutdown();
@@ -616,6 +730,7 @@ impl BridgeRegistry {
             limits.max_media_handles,
             facade,
             store_worker,
+            store_proxy,
         )
     }
 
@@ -626,6 +741,7 @@ impl BridgeRegistry {
         max_media_handles: usize,
         facade: Arc<dyn FacadeOps>,
         store_worker: StoreWorkerHandle,
+        store_proxy: StoreWorkerProxy,
     ) -> Vec<u8> {
         let mut guard = match self.state.lock() {
             Ok(g) => g,
@@ -648,6 +764,7 @@ impl BridgeRegistry {
             max_concurrent_ops,
             max_media_handles,
             store_worker,
+            store_proxy,
         ) {
             Ok(inst) => Arc::new(inst),
             Err(err) => return encode_error_envelope(err),
@@ -683,26 +800,40 @@ impl BridgeRegistry {
         Ok(Arc::clone(instance))
     }
 
-    /// Idempotent close: closing an already-closed `owner_id` returns `ok = true`.
+    /// Bounded, truthful, retryable close: removes `owner_id` ONLY after in-flight calls,
+    /// `StoreWorker`, and Tokio runtime have fully drained. On timeout, keeps `owner_id`
+    /// quarantined in the registry and returns `TIMEOUT` (`isRetryable = true`).
     pub fn close_bridge(&self, owner_id: u64) -> Vec<u8> {
+        self.close_bridge_with_timeout(owner_id, DEFAULT_CLOSE_TIMEOUT)
+    }
+
+    pub fn close_bridge_with_timeout(&self, owner_id: u64, timeout: Duration) -> Vec<u8> {
         if let Err(err) = ensure_not_reentrant() {
             return encode_error_envelope(err);
         }
         if owner_id == 0 {
             return encode_error_envelope(BridgeErrorDto::simple(BridgeErrorCode::InvalidHandle));
         }
-        let removed = self
+        let instance = self
             .state
             .lock()
             .ok()
-            .and_then(|mut g| g.instances.remove(&owner_id));
-        if let Some(instance) = removed {
-            instance.close_idempotent();
+            .and_then(|g| g.instances.get(&owner_id).cloned());
+        let Some(instance) = instance else {
+            return encode_success_envelope(UnitResponseDto { done: true }, false, false);
+        };
+        match instance.close_bounded(timeout) {
+            Ok(()) => {
+                if let Ok(mut guard) = self.state.lock() {
+                    guard.instances.remove(&owner_id);
+                }
+                encode_success_envelope(UnitResponseDto { done: true }, false, false)
+            }
+            Err(err) => encode_error_envelope(err),
         }
-        encode_success_envelope(UnitResponseDto { done: true }, false, false)
     }
 
-    /// Signals cancellation for an in-flight operation bound to `(owner_id, op_id)`.
+    /// Signals cancellation for an in-flight or pending operation bound to `(owner_id, op_id)`.
     pub fn cancel_operation(&self, owner_id: u64, op_id: u64) -> Vec<u8> {
         if let Err(err) = ensure_not_reentrant() {
             return encode_error_envelope(err);
@@ -715,13 +846,24 @@ impl BridgeRegistry {
             .lock()
             .ok()
             .and_then(|g| g.instances.get(&owner_id).cloned());
-        let cancelled = instance.is_some_and(|inst| inst.cancel_op(op_id));
-        encode_success_envelope(UnitResponseDto { done: cancelled }, false, false)
+        let Some(instance) = instance else {
+            return encode_error_envelope(BridgeErrorDto::simple(BridgeErrorCode::HandleClosed));
+        };
+        match instance.cancel_op(op_id) {
+            Ok(cancelled) => {
+                encode_success_envelope(UnitResponseDto { done: cancelled }, false, false)
+            }
+            Err(err) => encode_error_envelope(err),
+        }
     }
 
     pub fn get_status(&self, owner_id: u64) -> Vec<u8> {
         let instance = match self.get_open(owner_id) {
             Ok(i) => i,
+            Err(err) => return encode_error_envelope(err),
+        };
+        let _call = match instance.enter_call() {
+            Ok(g) => g,
             Err(err) => return encode_error_envelope(err),
         };
         encode_success_envelope(instance.status_dto(), false, false)
@@ -732,7 +874,12 @@ impl BridgeRegistry {
             Ok(i) => i,
             Err(err) => return encode_error_envelope(err),
         };
+        let _call = match instance.enter_call() {
+            Ok(g) => g,
+            Err(err) => return encode_error_envelope(err),
+        };
         instance.facade.cancel_sign_in();
+        instance.store_proxy.clear_write_mode();
         if let Ok(mut attempts) = instance.auth_attempts.lock() {
             attempts.clear();
         }
@@ -744,6 +891,10 @@ impl BridgeRegistry {
             Ok(i) => i,
             Err(err) => return encode_error_envelope(err),
         };
+        let _call = match instance.enter_call() {
+            Ok(g) => g,
+            Err(err) => return encode_error_envelope(err),
+        };
         if let Ok(mut attempts) = instance.auth_attempts.lock() {
             attempts.clear();
         }
@@ -751,11 +902,17 @@ impl BridgeRegistry {
             handles.clear();
         }
         match instance.facade.retry_cleanup() {
-            Ok(status) => encode_success_envelope(
-                SessionStatusDto::from_facade(owner_id, status),
-                true,
-                false,
-            ),
+            Ok(status) => {
+                // Verify bridge was not closed/quarantined while retry_cleanup was blocked.
+                if let Err(err) = instance.check_open() {
+                    return encode_error_envelope(err);
+                }
+                encode_success_envelope(
+                    SessionStatusDto::from_facade(owner_id, status),
+                    true,
+                    false,
+                )
+            }
             Err(err) => encode_error_envelope(BridgeErrorDto::from_facade_error(err)),
         }
     }
@@ -774,10 +931,11 @@ impl BridgeRegistry {
             Ok(i) => i,
             Err(err) => return encode_error_envelope(err),
         };
-        let _req: BeginSignInRequestDto = match decode_request_json(req_json) {
+        let req: BeginSignInRequestDto = match decode_request_json(req_json) {
             Ok(r) => r,
             Err(err) => return encode_error_envelope(err),
         };
+        let store_attempt_id = req.store_attempt_id;
         let apple_id = match decode_bounded_secret_utf8(apple_id_bytes, MAX_APPLE_ID_BYTES) {
             Ok(s) => s,
             Err(err) => return encode_error_envelope(err),
@@ -799,6 +957,24 @@ impl BridgeRegistry {
             Err(err) => return encode_error_envelope(err),
         };
 
+        let current_gen = instance.facade.status().summary.generation;
+        {
+            let mut attempts = match instance.auth_attempts.lock() {
+                Ok(g) => g,
+                Err(_) => {
+                    return encode_error_envelope(BridgeErrorDto::simple(BridgeErrorCode::Unknown));
+                }
+            };
+            if let Err(err) = attempts.claim_store_attempt(store_attempt_id, current_gen) {
+                return encode_error_envelope(err);
+            }
+        }
+
+        let _write_mode = instance
+            .store_proxy
+            .enter_write_mode(StoreWriteMode::InitialAttempt {
+                attempt_id: store_attempt_id,
+            });
         let result = instance.block_on(instance.facade.begin_sign_in(
             apple_id.as_str(),
             password,
@@ -807,9 +983,21 @@ impl BridgeRegistry {
         drop(apple_id);
 
         match result {
-            Ok(Ok(outcome)) => encode_sign_in_outcome(&instance, outcome, cancel.is_cancelled()),
-            Ok(Err(err)) => encode_error_envelope(BridgeErrorDto::from_facade_error(err)),
-            Err(err) => encode_error_envelope(err),
+            Ok(Ok(outcome)) => {
+                encode_sign_in_outcome(&instance, store_attempt_id, outcome, cancel.is_cancelled())
+            }
+            Ok(Err(err)) => {
+                if let Ok(mut attempts) = instance.auth_attempts.lock() {
+                    attempts.clear_active_if_matching(store_attempt_id);
+                }
+                encode_error_envelope(BridgeErrorDto::from_facade_error(err))
+            }
+            Err(err) => {
+                if let Ok(mut attempts) = instance.auth_attempts.lock() {
+                    attempts.clear_active_if_matching(store_attempt_id);
+                }
+                encode_error_envelope(err)
+            }
         }
     }
 
@@ -823,7 +1011,7 @@ impl BridgeRegistry {
             Err(err) => return encode_error_envelope(err),
         };
         let current_gen = instance.facade.status().summary.generation;
-        let attempt_id = {
+        let (_store_attempt_id, facade_attempt_id) = {
             let guard = match instance.auth_attempts.lock() {
                 Ok(g) => g,
                 Err(_) => {
@@ -831,7 +1019,7 @@ impl BridgeRegistry {
                 }
             };
             match guard.resolve(req.attempt, current_gen) {
-                Ok(id) => id,
+                Ok(ids) => ids,
                 Err(err) => return encode_error_envelope(err),
             }
         };
@@ -841,11 +1029,11 @@ impl BridgeRegistry {
             Err(err) => return encode_error_envelope(err),
         };
 
-        match instance.block_on(
-            instance
-                .facade
-                .request_sms_code(attempt_id, req.phone_id, cancel),
-        ) {
+        match instance.block_on(instance.facade.request_sms_code(
+            facade_attempt_id,
+            req.phone_id,
+            cancel,
+        )) {
             Ok(Ok(challenge)) => {
                 encode_success_envelope(SecondFactorChallengeDto::from(challenge), false, false)
             }
@@ -880,7 +1068,7 @@ impl BridgeRegistry {
             Err(err) => return encode_error_envelope(err),
         };
         let current_gen = instance.facade.status().summary.generation;
-        let attempt_id = {
+        let (store_attempt_id, facade_attempt_id) = {
             let guard = match instance.auth_attempts.lock() {
                 Ok(g) => g,
                 Err(_) => {
@@ -888,7 +1076,7 @@ impl BridgeRegistry {
                 }
             };
             match guard.resolve(req.attempt, current_gen) {
-                Ok(id) => id,
+                Ok(ids) => ids,
                 Err(err) => return encode_error_envelope(err),
             }
         };
@@ -898,8 +1086,14 @@ impl BridgeRegistry {
             Err(err) => return encode_error_envelope(err),
         };
 
+        // Pass the EXACT SAME authoritative Secure `store_attempt_id` into `saveAtomicForAttempt`.
+        let _write_mode = instance
+            .store_proxy
+            .enter_write_mode(StoreWriteMode::InitialAttempt {
+                attempt_id: store_attempt_id,
+            });
         let result = instance.block_on(instance.facade.verify_second_factor(
-            attempt_id,
+            facade_attempt_id,
             code.as_str(),
             method,
             cancel.clone(),
@@ -910,15 +1104,15 @@ impl BridgeRegistry {
             Ok(Ok(outcome)) => {
                 if !matches!(outcome, SignInOutcome::SecondFactorRequired { .. }) {
                     if let Ok(mut attempts) = instance.auth_attempts.lock() {
-                        attempts.remove(attempt_id.as_u64());
+                        attempts.clear_active_if_matching(store_attempt_id);
                     }
                 }
-                encode_sign_in_outcome(&instance, outcome, cancel.is_cancelled())
+                encode_sign_in_outcome(&instance, store_attempt_id, outcome, cancel.is_cancelled())
             }
             Ok(Err(err)) => {
                 if !matches!(err, FacadeError::Auth(icloud_auth::AuthError::InvalidCode)) {
                     if let Ok(mut attempts) = instance.auth_attempts.lock() {
-                        attempts.remove(attempt_id.as_u64());
+                        attempts.clear_active_if_matching(store_attempt_id);
                     }
                 }
                 encode_error_envelope(BridgeErrorDto::from_facade_error(err))
@@ -936,6 +1130,12 @@ impl BridgeRegistry {
             Ok(v) => v,
             Err(err) => return encode_error_envelope(err),
         };
+        let current_gen = instance.facade.status().summary.generation;
+        let _write_mode = instance
+            .store_proxy
+            .enter_write_mode(StoreWriteMode::ActiveRefresh {
+                expected_generation: current_gen,
+            });
         match instance.block_on(instance.facade.refresh_session(cancel.clone())) {
             Ok(Ok(status)) => encode_success_envelope(
                 SessionStatusDto::from_facade(owner_id, status),
@@ -1313,6 +1513,7 @@ impl Default for BridgeRegistry {
 
 fn encode_sign_in_outcome(
     instance: &BridgeInstance,
+    store_attempt_id: u64,
     outcome: SignInOutcome,
     cancelled_after_commit: bool,
 ) -> Vec<u8> {
@@ -1323,7 +1524,12 @@ fn encode_sign_in_outcome(
         } => {
             let generation = instance.facade.status().summary.generation;
             let handle = match instance.auth_attempts.lock() {
-                Ok(mut table) => table.register(generation, attempt_id),
+                Ok(mut table) => {
+                    match table.bind_facade_attempt(store_attempt_id, generation, attempt_id) {
+                        Ok(h) => h,
+                        Err(err) => return encode_error_envelope(err),
+                    }
+                }
                 Err(_) => {
                     return encode_error_envelope(BridgeErrorDto::simple(BridgeErrorCode::Unknown));
                 }
@@ -1339,7 +1545,7 @@ fn encode_sign_in_outcome(
         }
         SignInOutcome::Authenticated(status) => {
             if let Ok(mut attempts) = instance.auth_attempts.lock() {
-                attempts.clear();
+                attempts.clear_active_if_matching(store_attempt_id);
             }
             encode_success_envelope(
                 SignInOutcomeDto::Authenticated {
@@ -1349,13 +1555,18 @@ fn encode_sign_in_outcome(
                 cancelled_after_commit,
             )
         }
-        SignInOutcome::RecoveryRequired(reason) => encode_success_envelope(
-            SignInOutcomeDto::RecoveryRequired {
-                reason: RecoveryReasonDto::from(reason),
-            },
-            false,
-            false,
-        ),
+        SignInOutcome::RecoveryRequired(reason) => {
+            if let Ok(mut attempts) = instance.auth_attempts.lock() {
+                attempts.clear_active_if_matching(store_attempt_id);
+            }
+            encode_success_envelope(
+                SignInOutcomeDto::RecoveryRequired {
+                    reason: RecoveryReasonDto::from(reason),
+                },
+                false,
+                false,
+            )
+        }
     }
 }
 

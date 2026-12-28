@@ -390,6 +390,7 @@ fn two_factor_attempt_bound_and_stale_attempt_rejection() -> Result<(), Box<dyn 
 
     let begin_req = serde_json::to_vec(&BeginSignInRequestDto {
         schema_version: DTO_SCHEMA_VERSION,
+        store_attempt_id: 1,
     })?;
     let begin_raw = registry.begin_sign_in(
         owner_id,
@@ -482,6 +483,7 @@ fn cancellation_before_commit_point_aborts_without_establishing_session()
     let handle = thread::spawn(move || {
         let begin_req = serde_json::to_vec(&BeginSignInRequestDto {
             schema_version: DTO_SCHEMA_VERSION,
+            store_attempt_id: 1,
         })
         .unwrap_or_default();
         reg_bg.begin_sign_in(
@@ -527,7 +529,14 @@ fn cancellation_after_commit_point_surfaces_committed_result()
     }
 
     impl StoreBackend for CancelAfterCommitStore {
-        fn save_atomic(&mut self, record: &StoredSessionRecord) -> Result<(), SessionStoreError> {
+        fn save_atomic_for_attempt(
+            &mut self,
+            attempt_id: u64,
+            record: &StoredSessionRecord,
+        ) -> Result<(), SessionStoreError> {
+            if attempt_id == 0 || record.generation == 0 {
+                return Err(SessionStoreError::WriteFailed);
+            }
             self.inner.save_atomic(record)?;
             // Simulate cancellation arriving strictly AFTER durable commit succeeded,
             // while still inside the operation before the response returns to Kotlin.
@@ -543,6 +552,17 @@ fn cancellation_after_commit_point_surfaces_committed_result()
             })
             .join();
             Ok(())
+        }
+
+        fn save_active_refresh(
+            &mut self,
+            expected_generation: u64,
+            record: &StoredSessionRecord,
+        ) -> Result<(), SessionStoreError> {
+            if expected_generation == 0 || record.generation != expected_generation {
+                return Err(SessionStoreError::WriteFailed);
+            }
+            self.inner.save_atomic(record)
         }
 
         fn load(&mut self) -> Result<Option<StoredSessionRecord>, SessionStoreError> {
@@ -587,6 +607,7 @@ fn cancellation_after_commit_point_surfaces_committed_result()
 
     let begin_req = serde_json::to_vec(&BeginSignInRequestDto {
         schema_version: DTO_SCHEMA_VERSION,
+        store_attempt_id: 1,
     })?;
     let begin_env: ResponseEnvelope<SignInOutcomeDto> = decode_env(&registry.begin_sign_in(
         owner_id,
@@ -640,6 +661,7 @@ fn bounded_queue_rejects_excess_concurrent_ops_with_queue_full()
     let t = thread::spawn(move || {
         let req = serde_json::to_vec(&BeginSignInRequestDto {
             schema_version: DTO_SCHEMA_VERSION,
+            store_attempt_id: 1,
         })
         .unwrap_or_default();
         b_bg.wait();
@@ -672,7 +694,11 @@ fn reentrant_call_inside_store_callback_is_denied_without_deadlock()
     }
 
     impl StoreBackend for ReentrantStore {
-        fn save_atomic(&mut self, _record: &StoredSessionRecord) -> Result<(), SessionStoreError> {
+        fn save_atomic_for_attempt(
+            &mut self,
+            _attempt_id: u64,
+            _record: &StoredSessionRecord,
+        ) -> Result<(), SessionStoreError> {
             let owner = self.owner_id.lock().ok().map(|g| *g).unwrap_or(0);
             let bytes = self.registry.get_status(owner);
             if let Ok(env) = serde_json::from_slice::<ResponseEnvelope<SessionStatusDto>>(&bytes) {
@@ -681,6 +707,14 @@ fn reentrant_call_inside_store_callback_is_denied_without_deadlock()
                         .store(true, Ordering::Release);
                 }
             }
+            Ok(())
+        }
+
+        fn save_active_refresh(
+            &mut self,
+            _expected_generation: u64,
+            _record: &StoredSessionRecord,
+        ) -> Result<(), SessionStoreError> {
             Ok(())
         }
 
@@ -722,6 +756,7 @@ fn reentrant_call_inside_store_callback_is_denied_without_deadlock()
 
     let begin_req = serde_json::to_vec(&BeginSignInRequestDto {
         schema_version: DTO_SCHEMA_VERSION,
+        store_attempt_id: 1,
     })?;
     let begin_env: ResponseEnvelope<SignInOutcomeDto> = decode_env(&registry.begin_sign_in(
         owner_id,
@@ -824,6 +859,7 @@ fn media_handle_invalidated_after_logout_and_no_raw_urls_exported()
     // Sign in
     let begin_req = serde_json::to_vec(&BeginSignInRequestDto {
         schema_version: DTO_SCHEMA_VERSION,
+        store_attempt_id: 1,
     })?;
     let begin_env: ResponseEnvelope<SignInOutcomeDto> = decode_env(&registry.begin_sign_in(
         owner_id,
@@ -1292,6 +1328,7 @@ fn pending_cancellation_before_op_registration_aborts_fail_closed()
 
     let begin_req = serde_json::to_vec(&BeginSignInRequestDto {
         schema_version: DTO_SCHEMA_VERSION,
+        store_attempt_id: 1,
     })?;
     let begin_env: ResponseEnvelope<SignInOutcomeDto> = decode_env(&registry.begin_sign_in(
         owner_id,
@@ -1322,7 +1359,18 @@ fn store_worker_bounded_shutdown_quarantines_on_timeout() -> Result<(), Box<dyn 
     }
 
     impl StoreBackend for BlockingStore {
-        fn save_atomic(&mut self, _record: &StoredSessionRecord) -> Result<(), SessionStoreError> {
+        fn save_atomic_for_attempt(
+            &mut self,
+            _attempt_id: u64,
+            _record: &StoredSessionRecord,
+        ) -> Result<(), SessionStoreError> {
+            Ok(())
+        }
+        fn save_active_refresh(
+            &mut self,
+            _expected_generation: u64,
+            _record: &StoredSessionRecord,
+        ) -> Result<(), SessionStoreError> {
             Ok(())
         }
         fn load(&mut self) -> Result<Option<StoredSessionRecord>, SessionStoreError> {
@@ -1364,5 +1412,920 @@ fn store_worker_bounded_shutdown_quarantines_on_timeout() -> Result<(), Box<dyn 
     // Unblock background thread so test process exits cleanly
     release.wait();
     let _ = caller.join();
+    Ok(())
+}
+
+#[test]
+fn operation_table_never_evicts_confirmed_cancel_and_rejects_replay()
+-> Result<(), Box<dyn std::error::Error>> {
+    use icloud_jni::handles::OperationTable;
+    use icloud_jni::protocol::MAX_CANCELLATION_HANDLES_PER_BRIDGE;
+
+    let mut table = OperationTable::new();
+
+    // Fill all 64 pending cancellation slots (1..=64)
+    assert_eq!(table.cancel(1), Ok(true));
+    for id in 2..=(MAX_CANCELLATION_HANDLES_PER_BRIDGE as u64) {
+        assert_eq!(table.cancel(id), Ok(true));
+    }
+
+    // Duplicate cancel of already-pending ID 1 is idempotent Ok(true)
+    assert_eq!(table.cancel(1), Ok(true));
+
+    // Saturation: 65th brand-new pending cancel fails closed with QueueFull (NEVER evicts 1!)
+    assert_eq!(
+        table
+            .cancel((MAX_CANCELLATION_HANDLES_PER_BRIDGE as u64) + 1)
+            .err()
+            .map(|e| e.code),
+        Some(BridgeErrorCode::QueueFull)
+    );
+
+    // Delayed start for op_id = 1 MUST still observe the acknowledged cancellation!
+    assert_eq!(
+        table.register(1).err().map(|e| e.code),
+        Some(BridgeErrorCode::Cancelled)
+    );
+
+    // Replay of already-consumed op_id = 1 fails closed with Conflict
+    assert_eq!(
+        table.register(1).err().map(|e| e.code),
+        Some(BridgeErrorCode::Conflict)
+    );
+
+    // Late cancel of already-completed op_id = 1 returns Ok(false) without consuming a slot
+    assert_eq!(table.cancel(1), Ok(false));
+
+    // Now 1 slot is free, so op_id = 65 can be cancelled
+    assert_eq!(
+        table.cancel((MAX_CANCELLATION_HANDLES_PER_BRIDGE as u64) + 1),
+        Ok(true)
+    );
+
+    // Out-of-order delayed registration works cleanly
+    let tok_100 = table.register(100)?;
+    assert!(!tok_100.is_cancelled());
+    table.remove(100);
+    let tok_99 = table.register(99)?;
+    assert!(!tok_99.is_cancelled());
+    table.remove(99);
+    // Replaying 99 or 100 now fails closed with Conflict
+    assert_eq!(
+        table.register(99).err().map(|e| e.code),
+        Some(BridgeErrorCode::Conflict)
+    );
+    assert_eq!(
+        table.register(100).err().map(|e| e.code),
+        Some(BridgeErrorCode::Conflict)
+    );
+
+    Ok(())
+}
+
+#[test]
+fn close_bounded_does_not_deadlock_on_blocked_retry_cleanup_and_retains_owner_until_drained()
+-> Result<(), Box<dyn std::error::Error>> {
+    struct BlockedCleanupStore {
+        entered: Arc<Barrier>,
+        release: Arc<Barrier>,
+        cleanup_pending: AtomicBool,
+    }
+
+    impl StoreBackend for BlockedCleanupStore {
+        fn save_atomic_for_attempt(
+            &mut self,
+            _attempt_id: u64,
+            _record: &StoredSessionRecord,
+        ) -> Result<(), SessionStoreError> {
+            Ok(())
+        }
+        fn save_active_refresh(
+            &mut self,
+            _expected_generation: u64,
+            _record: &StoredSessionRecord,
+        ) -> Result<(), SessionStoreError> {
+            Ok(())
+        }
+        fn load(&mut self) -> Result<Option<StoredSessionRecord>, SessionStoreError> {
+            Ok(None)
+        }
+        fn mark_cleanup_pending(&mut self) -> Result<(), SessionStoreError> {
+            self.cleanup_pending.store(true, Ordering::Release);
+            Ok(())
+        }
+        fn complete_cleanup(&mut self) -> Result<(), SessionStoreError> {
+            self.entered.wait();
+            self.release.wait();
+            self.cleanup_pending.store(false, Ordering::Release);
+            Ok(())
+        }
+        fn is_cleanup_pending(&mut self) -> Result<bool, SessionStoreError> {
+            Ok(self.cleanup_pending.load(Ordering::Acquire))
+        }
+    }
+
+    let registry = Arc::new(BridgeRegistry::new());
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let owner_id = create_synthetic_bridge(
+        &registry,
+        Arc::new(ScriptedAuth::new(vec![], vec![])),
+        Arc::new(ScriptedSession::empty()),
+        BlockedCleanupStore {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            cleanup_pending: AtomicBool::new(true),
+        },
+        None,
+    )?;
+
+    // T1 enters retry_cleanup (holds session_transition_lock) and blocks inside complete_cleanup
+    let reg_t1 = Arc::clone(&registry);
+    let t1 = thread::spawn(move || reg_t1.retry_cleanup(owner_id));
+    entered.wait();
+
+    // T2 calls close_bridge_with_timeout: MUST NOT deadlock on session_transition_lock!
+    // Must return TIMEOUT (retryable) and retain owner_id in registry until drained.
+    let close_timeout_env: ResponseEnvelope<UnitResponseDto> =
+        decode_env(&registry.close_bridge_with_timeout(owner_id, Duration::from_millis(40)))?;
+    assert!(!close_timeout_env.ok);
+    assert_eq!(
+        close_timeout_env.error.as_ref().map(|e| e.code),
+        Some(BridgeErrorCode::Timeout)
+    );
+    assert_eq!(
+        close_timeout_env.error.as_ref().map(|e| e.is_retryable),
+        Some(true)
+    );
+
+    // Concurrent normal calls while quarantined fail closed with HandleClosed
+    let status_env: ResponseEnvelope<SessionStatusDto> =
+        decode_env(&registry.get_status(owner_id))?;
+    assert!(!status_env.ok);
+    assert_eq!(
+        status_env.error.map(|e| e.code),
+        Some(BridgeErrorCode::HandleClosed)
+    );
+
+    // Unblock T1 -> late completion must NOT publish a post-close commit
+    release.wait();
+    let t1_bytes = t1.join().map_err(|_| "t1 panicked")?;
+    let t1_env: ResponseEnvelope<SessionStatusDto> = decode_env(&t1_bytes)?;
+    assert!(!t1_env.ok);
+    assert_eq!(
+        t1_env.error.map(|e| e.code),
+        Some(BridgeErrorCode::HandleClosed)
+    );
+
+    // Retry close now drains cleanly, removes owner_id, and returns ok = true
+    let close_ok: ResponseEnvelope<UnitResponseDto> =
+        decode_env(&registry.close_bridge_with_timeout(owner_id, Duration::from_secs(1)))?;
+    assert!(close_ok.ok);
+
+    // Second close is idempotent
+    let close_idem: ResponseEnvelope<UnitResponseDto> =
+        decode_env(&registry.close_bridge(owner_id))?;
+    assert!(close_idem.ok);
+
+    Ok(())
+}
+
+#[test]
+fn attempt_bound_store_abi_rejects_unscoped_save_and_separates_active_refresh()
+-> Result<(), Box<dyn std::error::Error>> {
+    use icloud_jni::{StoreWorkerHandle, StoreWriteMode};
+    use icloud_session::Dsid;
+
+    struct RecordingStore {
+        initial_attempts: Arc<Mutex<Vec<(u64, u64)>>>,
+        active_refreshes: Arc<Mutex<Vec<u64>>>,
+    }
+
+    impl StoreBackend for RecordingStore {
+        fn save_atomic_for_attempt(
+            &mut self,
+            attempt_id: u64,
+            record: &StoredSessionRecord,
+        ) -> Result<(), SessionStoreError> {
+            if let Ok(mut g) = self.initial_attempts.lock() {
+                g.push((attempt_id, record.generation));
+            }
+            Ok(())
+        }
+
+        fn save_active_refresh(
+            &mut self,
+            expected_generation: u64,
+            _record: &StoredSessionRecord,
+        ) -> Result<(), SessionStoreError> {
+            if let Ok(mut g) = self.active_refreshes.lock() {
+                g.push(expected_generation);
+            }
+            Ok(())
+        }
+
+        fn load(&mut self) -> Result<Option<StoredSessionRecord>, SessionStoreError> {
+            Ok(None)
+        }
+        fn mark_cleanup_pending(&mut self) -> Result<(), SessionStoreError> {
+            Ok(())
+        }
+        fn complete_cleanup(&mut self) -> Result<(), SessionStoreError> {
+            Ok(())
+        }
+        fn is_cleanup_pending(&mut self) -> Result<bool, SessionStoreError> {
+            Ok(false)
+        }
+    }
+
+    let initial_attempts = Arc::new(Mutex::new(Vec::new()));
+    let active_refreshes = Arc::new(Mutex::new(Vec::new()));
+    let (worker, proxy) = StoreWorkerHandle::spawn(RecordingStore {
+        initial_attempts: Arc::clone(&initial_attempts),
+        active_refreshes: Arc::clone(&active_refreshes),
+    })?;
+
+    let rec_gen1 = StoredSessionRecord {
+        region: Region::Global,
+        dsid: Dsid::parse("9990001")?,
+        generation: 1,
+        cookie_header: SecretValue::new("X-APPLE-WEBAUTH-TOKEN=tok")?,
+        client_id: "client-1".to_owned(),
+    };
+
+    // 1. Legacy un-scoped save_atomic without StoreWriteMode MUST fail closed (no bypass)
+    assert_eq!(
+        proxy.save_atomic(&rec_gen1),
+        Err(SessionStoreError::WriteFailed)
+    );
+
+    // 2. Attempt-bound initial save routes to save_atomic_for_attempt
+    {
+        let _guard = proxy.enter_write_mode(StoreWriteMode::InitialAttempt { attempt_id: 9 });
+        assert_eq!(proxy.save_atomic(&rec_gen1), Ok(()));
+    }
+    assert_eq!(
+        initial_attempts.lock().ok().map(|g| g.clone()),
+        Some(vec![(9, 1)])
+    );
+
+    // 3. Separate active refresh rejects mismatched generation and succeeds on matching generation
+    {
+        let _guard = proxy.enter_write_mode(StoreWriteMode::ActiveRefresh {
+            expected_generation: 2,
+        });
+        assert_eq!(
+            proxy.save_atomic(&rec_gen1),
+            Err(SessionStoreError::WriteFailed)
+        );
+    }
+    {
+        let _guard = proxy.enter_write_mode(StoreWriteMode::ActiveRefresh {
+            expected_generation: 1,
+        });
+        assert_eq!(proxy.save_atomic(&rec_gen1), Ok(()));
+    }
+    assert_eq!(
+        active_refreshes.lock().ok().map(|g| g.clone()),
+        Some(vec![1])
+    );
+
+    worker.shutdown();
+    Ok(())
+}
+
+#[test]
+fn shared_cross_language_fixtures_parse_strictly() -> Result<(), Box<dyn std::error::Error>> {
+    use icloud_jni::protocol::{
+        AlbumAssetsRequestDto, ChangesRequestDto, CountsRequestDto, FetchAlbumsRequestDto,
+        RefreshUrlsRequestDto, SmartAlbumPageRequestDto, decode_request_json,
+    };
+
+    let fixtures_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .join("docs/protocol/jni/fixtures");
+
+    let reqs_raw = std::fs::read_to_string(fixtures_dir.join("kotlin_to_rust_requests.json"))?;
+    let reqs: serde_json::Value = serde_json::from_str(&reqs_raw)?;
+
+    let to_bytes = |key: &str| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let v = reqs.get(key).ok_or("missing request fixture key")?;
+        Ok(serde_json::to_vec(v)?)
+    };
+
+    let _: AbiHandshakeRequestDto = decode_request_json(&to_bytes("handshake")?)?;
+    let _: CreateBridgeRequestDto = decode_request_json(&to_bytes("createBridge")?)?;
+    let _: BeginSignInRequestDto = decode_request_json(&to_bytes("beginSignIn")?)?;
+    let _: RequestSmsCodeRequestDto = decode_request_json(&to_bytes("requestSmsCode")?)?;
+    let _: VerifySecondFactorRequestDto = decode_request_json(&to_bytes("verifySecondFactor")?)?;
+    let _: LibraryPageRequestDto = decode_request_json(&to_bytes("fetchLibraryPage")?)?;
+    let _: ChangesRequestDto = decode_request_json(&to_bytes("fetchChanges")?)?;
+    let _: RefreshUrlsRequestDto = decode_request_json(&to_bytes("refreshAssetUrls")?)?;
+    let _: FetchAlbumsRequestDto = decode_request_json(&to_bytes("fetchAlbums")?)?;
+    let _: AlbumAssetsRequestDto = decode_request_json(&to_bytes("fetchAlbumAssets")?)?;
+    let _: SmartAlbumPageRequestDto = decode_request_json(&to_bytes("fetchSmartAlbumPage")?)?;
+    let _: CountsRequestDto = decode_request_json(&to_bytes("fetchCounts")?)?;
+    let _: DownloadMediaRequestDto = decode_request_json(&to_bytes("downloadMedia")?)?;
+
+    // Verify rust_to_kotlin_envelopes.json round-trips through Rust ResponseEnvelope types
+    let envs_raw = std::fs::read_to_string(fixtures_dir.join("rust_to_kotlin_envelopes.json"))?;
+    let envs: serde_json::Value = serde_json::from_str(&envs_raw)?;
+    let status_val = envs
+        .get("sessionStatusActive")
+        .ok_or("missing sessionStatusActive")?;
+    let status_bytes = serde_json::to_vec(status_val)?;
+    let status_env: ResponseEnvelope<SessionStatusDto> = decode_env(&status_bytes)?;
+    assert!(status_env.ok);
+    assert_eq!(
+        status_env.data.map(|d| d.summary.has_cloudkit_pcs),
+        Some(true)
+    );
+    let page_val = envs
+        .get("photoPageWithOpaqueHandle")
+        .ok_or("missing photoPageWithOpaqueHandle")?;
+    let page_env: ResponseEnvelope<PhotoPageDto> = decode_env(&serde_json::to_vec(page_val)?)?;
+    assert!(page_env.ok);
+
+    Ok(())
+}
+
+/// Synthetic model of the Secure Kotlin `SessionStorageCoordinator` authority:
+/// - `authorize_sign_in_attempt()` issues a monotonic positive ID bound to the current READY epoch.
+/// - Re-issuing supersedes any prior authorized attempt.
+/// - `save_atomic_for_attempt` only accepts the currently authorized attempt ID and consumes it on commit.
+/// - Rejected writes (stale attempt, wrong epoch, active refresh while not active) NEVER consume the
+///   currently authorized attempt B.
+#[derive(Default)]
+struct SyntheticSecureCoordinatorState {
+    next_attempt_id: u64,
+    active_attempt_id: Option<u64>,
+    committed_generation: Option<u64>,
+    committed_attempts: Vec<u64>,
+    rejected_attempts: Vec<u64>,
+    rejected_refreshes: Vec<u64>,
+    cleanup_pending: bool,
+    force_commit_uncertain: bool,
+}
+
+#[derive(Clone)]
+struct SyntheticSecureCoordinator {
+    state: Arc<Mutex<SyntheticSecureCoordinatorState>>,
+}
+
+impl SyntheticSecureCoordinator {
+    fn new(start_at: u64) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(SyntheticSecureCoordinatorState {
+                next_attempt_id: start_at,
+                ..SyntheticSecureCoordinatorState::default()
+            })),
+        }
+    }
+
+    fn authorize_sign_in_attempt(&self) -> Result<u64, Box<dyn std::error::Error>> {
+        let mut g = self
+            .state
+            .lock()
+            .map_err(|_| "coordinator mutex poisoned")?;
+        g.next_attempt_id = g.next_attempt_id.saturating_add(1);
+        let id = g.next_attempt_id;
+        g.active_attempt_id = Some(id);
+        Ok(id)
+    }
+
+    fn revoke_attempt(&self, attempt_id: u64) -> Result<(), Box<dyn std::error::Error>> {
+        let mut g = self
+            .state
+            .lock()
+            .map_err(|_| "coordinator mutex poisoned")?;
+        if g.active_attempt_id == Some(attempt_id) {
+            g.active_attempt_id = None;
+        }
+        Ok(())
+    }
+
+    fn set_force_commit_uncertain(&self, enable: bool) -> Result<(), Box<dyn std::error::Error>> {
+        let mut g = self
+            .state
+            .lock()
+            .map_err(|_| "coordinator mutex poisoned")?;
+        g.force_commit_uncertain = enable;
+        Ok(())
+    }
+}
+
+impl StoreBackend for SyntheticSecureCoordinator {
+    fn save_atomic_for_attempt(
+        &mut self,
+        attempt_id: u64,
+        record: &StoredSessionRecord,
+    ) -> Result<(), SessionStoreError> {
+        let Ok(mut g) = self.state.lock() else {
+            return Err(SessionStoreError::WriteFailed);
+        };
+        if attempt_id == 0 || record.generation == 0 || g.cleanup_pending {
+            g.rejected_attempts.push(attempt_id);
+            return Err(SessionStoreError::WriteFailed);
+        }
+        if g.active_attempt_id != Some(attempt_id) {
+            g.rejected_attempts.push(attempt_id);
+            return Err(SessionStoreError::WriteFailed);
+        }
+        if g.force_commit_uncertain {
+            g.active_attempt_id = None;
+            g.cleanup_pending = true;
+            return Err(SessionStoreError::CommitUncertain);
+        }
+        g.active_attempt_id = None;
+        g.committed_generation = Some(record.generation);
+        g.committed_attempts.push(attempt_id);
+        Ok(())
+    }
+
+    fn save_active_refresh(
+        &mut self,
+        expected_generation: u64,
+        record: &StoredSessionRecord,
+    ) -> Result<(), SessionStoreError> {
+        let Ok(mut g) = self.state.lock() else {
+            return Err(SessionStoreError::WriteFailed);
+        };
+        if expected_generation == 0
+            || record.generation != expected_generation
+            || g.cleanup_pending
+            || g.committed_generation != Some(expected_generation)
+        {
+            g.rejected_refreshes.push(expected_generation);
+            return Err(SessionStoreError::WriteFailed);
+        }
+        Ok(())
+    }
+
+    fn load(&mut self) -> Result<Option<StoredSessionRecord>, SessionStoreError> {
+        Ok(None)
+    }
+
+    fn mark_cleanup_pending(&mut self) -> Result<(), SessionStoreError> {
+        let Ok(mut g) = self.state.lock() else {
+            return Err(SessionStoreError::CleanupFailed);
+        };
+        g.cleanup_pending = true;
+        g.active_attempt_id = None;
+        g.committed_generation = None;
+        Ok(())
+    }
+
+    fn complete_cleanup(&mut self) -> Result<(), SessionStoreError> {
+        let Ok(mut g) = self.state.lock() else {
+            return Err(SessionStoreError::CleanupFailed);
+        };
+        g.cleanup_pending = false;
+        g.active_attempt_id = None;
+        g.committed_generation = None;
+        Ok(())
+    }
+
+    fn is_cleanup_pending(&mut self) -> Result<bool, SessionStoreError> {
+        let Ok(g) = self.state.lock() else {
+            return Err(SessionStoreError::ReadFailed);
+        };
+        Ok(g.cleanup_pending)
+    }
+}
+
+#[test]
+fn authoritative_attempt_id_flows_through_two_factor_and_commit()
+-> Result<(), Box<dyn std::error::Error>> {
+    let registry = BridgeRegistry::new();
+    let coordinator = SyntheticSecureCoordinator::new(41);
+    let (auth_resps, sess_resps) = two_factor_auth_responses()?;
+    let owner_id = create_synthetic_bridge(
+        &registry,
+        Arc::new(ScriptedAuth::new(auth_resps, sess_resps)),
+        Arc::new(ScriptedSession::empty()),
+        coordinator.clone(),
+        None,
+    )?;
+
+    // Zero storeAttemptId is rejected fail-closed
+    let zero_req = serde_json::to_vec(&BeginSignInRequestDto {
+        schema_version: DTO_SCHEMA_VERSION,
+        store_attempt_id: 0,
+    })?;
+    let zero_env: ResponseEnvelope<SignInOutcomeDto> = decode_env(&registry.begin_sign_in(
+        owner_id,
+        1,
+        &zero_req,
+        b"synthetic@example.invalid",
+        b"synthetic-pass",
+    ))?;
+    assert!(!zero_env.ok);
+    assert_eq!(
+        zero_env.error.map(|e| e.code),
+        Some(BridgeErrorCode::InvalidRequest)
+    );
+
+    // Authorize A -> challenge -> submit 2FA A -> commit A (exact ID 42 delivered to store)
+    let attempt_a_id = coordinator.authorize_sign_in_attempt()?;
+    assert_eq!(attempt_a_id, 42);
+    let begin_req = serde_json::to_vec(&BeginSignInRequestDto {
+        schema_version: DTO_SCHEMA_VERSION,
+        store_attempt_id: attempt_a_id,
+    })?;
+    let begin_env: ResponseEnvelope<SignInOutcomeDto> = decode_env(&registry.begin_sign_in(
+        owner_id,
+        2,
+        &begin_req,
+        b"synthetic@example.invalid",
+        b"synthetic-pass",
+    ))?;
+    assert!(begin_env.ok);
+    let attempt = match begin_env.data {
+        Some(SignInOutcomeDto::SecondFactorRequired { attempt, .. }) => attempt,
+        other => return Err(format!("expected 2FA challenge, got {other:?}").into()),
+    };
+    assert_eq!(attempt.attempt_id, attempt_a_id);
+
+    let verify_req = serde_json::to_vec(&VerifySecondFactorRequestDto {
+        schema_version: DTO_SCHEMA_VERSION,
+        attempt,
+        method: VerificationMethodKindDto::TrustedDevice,
+        phone_id: None,
+    })?;
+    let verify_env: ResponseEnvelope<SignInOutcomeDto> =
+        decode_env(&registry.verify_second_factor(owner_id, 3, &verify_req, b"123456"))?;
+    assert!(verify_env.ok);
+    assert!(verify_env.committed);
+
+    {
+        let g = coordinator
+            .state
+            .lock()
+            .map_err(|_| "coordinator mutex poisoned")?;
+        assert_eq!(g.committed_attempts, vec![42]);
+        assert!(g.rejected_attempts.is_empty());
+    }
+
+    // Reusing attempt_a_id (42) fails closed with Conflict
+    let reuse_env: ResponseEnvelope<SignInOutcomeDto> = decode_env(&registry.begin_sign_in(
+        owner_id,
+        4,
+        &begin_req,
+        b"synthetic@example.invalid",
+        b"synthetic-pass",
+    ))?;
+    assert!(!reuse_env.ok);
+    assert_eq!(
+        reuse_env.error.map(|e| e.code),
+        Some(BridgeErrorCode::Conflict)
+    );
+
+    let _ = registry.close_bridge(owner_id);
+    Ok(())
+}
+
+#[test]
+fn cancelled_attempt_a_then_attempt_b_rejects_delayed_a_legacy_and_active_refresh_without_consuming_b()
+-> Result<(), Box<dyn std::error::Error>> {
+    use icloud_jni::{StoreWorkerHandle, StoreWriteMode};
+    use icloud_session::Dsid;
+
+    let registry = BridgeRegistry::new();
+    let coordinator = SyntheticSecureCoordinator::new(100);
+    let (mut auth_a, mut sess_a) = two_factor_auth_responses()?;
+    let (auth_b, sess_b) = two_factor_auth_responses()?;
+    // Attempt A consumes only the first 4 auth calls (SignInInit, 409, AuthOptions, Push) before cancel
+    auth_a.truncate(4);
+    auth_a.extend(auth_b);
+    sess_a.clear();
+    sess_a.extend(sess_b);
+
+    let owner_id = create_synthetic_bridge(
+        &registry,
+        Arc::new(ScriptedAuth::new(auth_a, sess_a)),
+        Arc::new(ScriptedSession::empty()),
+        coordinator.clone(),
+        None,
+    )?;
+
+    // 1. Authorize A (101) -> challenge A
+    let id_a = coordinator.authorize_sign_in_attempt()?;
+    assert_eq!(id_a, 101);
+    let req_a = serde_json::to_vec(&BeginSignInRequestDto {
+        schema_version: DTO_SCHEMA_VERSION,
+        store_attempt_id: id_a,
+    })?;
+    let begin_a: ResponseEnvelope<SignInOutcomeDto> = decode_env(&registry.begin_sign_in(
+        owner_id,
+        1,
+        &req_a,
+        b"synthetic@example.invalid",
+        b"synthetic-pass",
+    ))?;
+    let attempt_a = match begin_a.data {
+        Some(SignInOutcomeDto::SecondFactorRequired { attempt, .. }) => attempt,
+        other => return Err(format!("expected 2FA A, got {other:?}").into()),
+    };
+    assert_eq!(attempt_a.attempt_id, id_a);
+
+    // 2. Cancel A
+    let cancel_a: ResponseEnvelope<UnitResponseDto> =
+        decode_env(&registry.cancel_sign_in(owner_id))?;
+    assert!(cancel_a.ok);
+    coordinator.revoke_attempt(id_a)?;
+
+    // 3. Authorize B (102) -> challenge B
+    let id_b = coordinator.authorize_sign_in_attempt()?;
+    assert_eq!(id_b, 102);
+    let req_b = serde_json::to_vec(&BeginSignInRequestDto {
+        schema_version: DTO_SCHEMA_VERSION,
+        store_attempt_id: id_b,
+    })?;
+    let begin_b: ResponseEnvelope<SignInOutcomeDto> = decode_env(&registry.begin_sign_in(
+        owner_id,
+        2,
+        &req_b,
+        b"synthetic@example.invalid",
+        b"synthetic-pass",
+    ))?;
+    let attempt_b = match begin_b.data {
+        Some(SignInOutcomeDto::SecondFactorRequired { attempt, .. }) => attempt,
+        other => return Err(format!("expected 2FA B, got {other:?}").into()),
+    };
+    assert_eq!(attempt_b.attempt_id, id_b);
+
+    // 4. Delayed A (verify_second_factor(A)) is rejected AND does NOT consume B
+    let verify_a_req = serde_json::to_vec(&VerifySecondFactorRequestDto {
+        schema_version: DTO_SCHEMA_VERSION,
+        attempt: attempt_a,
+        method: VerificationMethodKindDto::TrustedDevice,
+        phone_id: None,
+    })?;
+    let delayed_a: ResponseEnvelope<SignInOutcomeDto> =
+        decode_env(&registry.verify_second_factor(owner_id, 3, &verify_a_req, b"123456"))?;
+    assert!(!delayed_a.ok);
+    assert_eq!(
+        delayed_a.error.map(|e| e.code),
+        Some(BridgeErrorCode::StaleAttempt)
+    );
+
+    // 5. Direct delayed A save, legacy unscoped save_atomic, and save_active_refresh are all rejected
+    //    AND B remains unconsumed on the coordinator!
+    let (probe_worker, probe_proxy) = StoreWorkerHandle::spawn(coordinator.clone())?;
+    let probe_record = StoredSessionRecord {
+        region: Region::Global,
+        dsid: Dsid::parse("9990777")?,
+        generation: 1,
+        cookie_header: SecretValue::new("X-APPLE-WEBAUTH-TOKEN=tok")?,
+        client_id: "client-1".to_owned(),
+    };
+    // Legacy unscoped save_atomic fails closed
+    assert_eq!(
+        probe_proxy.save_atomic(&probe_record),
+        Err(SessionStoreError::WriteFailed)
+    );
+    // Delayed attempt A save fails closed
+    {
+        let _g = probe_proxy.enter_write_mode(StoreWriteMode::InitialAttempt { attempt_id: id_a });
+        assert_eq!(
+            probe_proxy.save_atomic(&probe_record),
+            Err(SessionStoreError::WriteFailed)
+        );
+    }
+    // Active refresh while no active session fails closed
+    {
+        let _g = probe_proxy.enter_write_mode(StoreWriteMode::ActiveRefresh {
+            expected_generation: 1,
+        });
+        assert_eq!(
+            probe_proxy.save_atomic(&probe_record),
+            Err(SessionStoreError::WriteFailed)
+        );
+    }
+    probe_worker.shutdown();
+
+    // Verify B is still authorized (not consumed by rejected calls)
+    {
+        let g = coordinator
+            .state
+            .lock()
+            .map_err(|_| "coordinator mutex poisoned")?;
+        assert_eq!(g.active_attempt_id, Some(id_b));
+        assert_eq!(g.rejected_attempts, vec![id_a]);
+        assert_eq!(g.rejected_refreshes, vec![1]);
+    }
+
+    // 6. Commit B succeeds with authoritative ID 102
+    let verify_b_req = serde_json::to_vec(&VerifySecondFactorRequestDto {
+        schema_version: DTO_SCHEMA_VERSION,
+        attempt: attempt_b,
+        method: VerificationMethodKindDto::TrustedDevice,
+        phone_id: None,
+    })?;
+    let commit_b: ResponseEnvelope<SignInOutcomeDto> =
+        decode_env(&registry.verify_second_factor(owner_id, 4, &verify_b_req, b"123456"))?;
+    assert!(commit_b.ok);
+    assert!(commit_b.committed);
+
+    {
+        let g = coordinator
+            .state
+            .lock()
+            .map_err(|_| "coordinator mutex poisoned")?;
+        assert_eq!(g.committed_attempts, vec![id_b]);
+        assert_eq!(g.active_attempt_id, None);
+    }
+
+    // 7. Retry A after B committed is rejected (Conflict on begin_sign_in, StaleAttempt on 2FA)
+    let retry_a_begin: ResponseEnvelope<SignInOutcomeDto> = decode_env(&registry.begin_sign_in(
+        owner_id,
+        5,
+        &req_a,
+        b"synthetic@example.invalid",
+        b"synthetic-pass",
+    ))?;
+    assert!(!retry_a_begin.ok);
+    assert_eq!(
+        retry_a_begin.error.map(|e| e.code),
+        Some(BridgeErrorCode::Conflict)
+    );
+    let retry_a_2fa: ResponseEnvelope<SignInOutcomeDto> =
+        decode_env(&registry.verify_second_factor(owner_id, 6, &verify_a_req, b"123456"))?;
+    assert!(!retry_a_2fa.ok);
+    assert_eq!(
+        retry_a_2fa.error.map(|e| e.code),
+        Some(BridgeErrorCode::StaleAttempt)
+    );
+
+    let _ = registry.close_bridge(owner_id);
+    Ok(())
+}
+
+#[test]
+fn superseded_two_factor_attempt_a_rejected_without_disturbing_attempt_b()
+-> Result<(), Box<dyn std::error::Error>> {
+    let registry = BridgeRegistry::new();
+    let coordinator = SyntheticSecureCoordinator::new(200);
+    let (mut auth_a, _) = two_factor_auth_responses()?;
+    let (auth_b, sess_b) = two_factor_auth_responses()?;
+    auth_a.truncate(4);
+    auth_a.extend(auth_b);
+
+    let owner_id = create_synthetic_bridge(
+        &registry,
+        Arc::new(ScriptedAuth::new(auth_a, sess_b)),
+        Arc::new(ScriptedSession::empty()),
+        coordinator.clone(),
+        None,
+    )?;
+
+    // Authorize A (201) -> challenge A
+    let id_a = coordinator.authorize_sign_in_attempt()?;
+    let req_a = serde_json::to_vec(&BeginSignInRequestDto {
+        schema_version: DTO_SCHEMA_VERSION,
+        store_attempt_id: id_a,
+    })?;
+    let begin_a: ResponseEnvelope<SignInOutcomeDto> = decode_env(&registry.begin_sign_in(
+        owner_id,
+        1,
+        &req_a,
+        b"synthetic@example.invalid",
+        b"synthetic-pass",
+    ))?;
+    let attempt_a = match begin_a.data {
+        Some(SignInOutcomeDto::SecondFactorRequired { attempt, .. }) => attempt,
+        other => return Err(format!("expected 2FA A, got {other:?}").into()),
+    };
+
+    // Authorize B (202, supersedes A directly without explicit cancel_sign_in) -> challenge B
+    let id_b = coordinator.authorize_sign_in_attempt()?;
+    let req_b = serde_json::to_vec(&BeginSignInRequestDto {
+        schema_version: DTO_SCHEMA_VERSION,
+        store_attempt_id: id_b,
+    })?;
+    let begin_b: ResponseEnvelope<SignInOutcomeDto> = decode_env(&registry.begin_sign_in(
+        owner_id,
+        2,
+        &req_b,
+        b"synthetic@example.invalid",
+        b"synthetic-pass",
+    ))?;
+    let attempt_b = match begin_b.data {
+        Some(SignInOutcomeDto::SecondFactorRequired { attempt, .. }) => attempt,
+        other => return Err(format!("expected 2FA B, got {other:?}").into()),
+    };
+    assert_eq!(attempt_b.attempt_id, id_b);
+
+    // Submitting superseded 2FA A fails closed with StaleAttempt and does NOT disturb B
+    let verify_a_req = serde_json::to_vec(&VerifySecondFactorRequestDto {
+        schema_version: DTO_SCHEMA_VERSION,
+        attempt: attempt_a,
+        method: VerificationMethodKindDto::TrustedDevice,
+        phone_id: None,
+    })?;
+    let res_a: ResponseEnvelope<SignInOutcomeDto> =
+        decode_env(&registry.verify_second_factor(owner_id, 3, &verify_a_req, b"123456"))?;
+    assert!(!res_a.ok);
+    assert_eq!(
+        res_a.error.map(|e| e.code),
+        Some(BridgeErrorCode::StaleAttempt)
+    );
+
+    // Submitting 2FA B still commits cleanly with authoritative ID 202
+    let verify_b_req = serde_json::to_vec(&VerifySecondFactorRequestDto {
+        schema_version: DTO_SCHEMA_VERSION,
+        attempt: attempt_b,
+        method: VerificationMethodKindDto::TrustedDevice,
+        phone_id: None,
+    })?;
+    let res_b: ResponseEnvelope<SignInOutcomeDto> =
+        decode_env(&registry.verify_second_factor(owner_id, 4, &verify_b_req, b"123456"))?;
+    assert!(res_b.ok);
+    assert!(res_b.committed);
+
+    {
+        let g = coordinator
+            .state
+            .lock()
+            .map_err(|_| "coordinator mutex poisoned")?;
+        assert_eq!(g.committed_attempts, vec![id_b]);
+    }
+
+    let _ = registry.close_bridge(owner_id);
+    Ok(())
+}
+
+#[test]
+fn commit_uncertain_closes_active_session_and_enters_cleanup_pending()
+-> Result<(), Box<dyn std::error::Error>> {
+    let registry = BridgeRegistry::new();
+    let coordinator = SyntheticSecureCoordinator::new(300);
+    coordinator.set_force_commit_uncertain(true)?;
+    let (auth_resps, sess_resps) = two_factor_auth_responses()?;
+    let owner_id = create_synthetic_bridge(
+        &registry,
+        Arc::new(ScriptedAuth::new(auth_resps, sess_resps)),
+        Arc::new(ScriptedSession::empty()),
+        coordinator.clone(),
+        None,
+    )?;
+
+    let id_a = coordinator.authorize_sign_in_attempt()?;
+    let req_a = serde_json::to_vec(&BeginSignInRequestDto {
+        schema_version: DTO_SCHEMA_VERSION,
+        store_attempt_id: id_a,
+    })?;
+    let begin_a: ResponseEnvelope<SignInOutcomeDto> = decode_env(&registry.begin_sign_in(
+        owner_id,
+        1,
+        &req_a,
+        b"synthetic@example.invalid",
+        b"synthetic-pass",
+    ))?;
+    let attempt_a = match begin_a.data {
+        Some(SignInOutcomeDto::SecondFactorRequired { attempt, .. }) => attempt,
+        other => return Err(format!("expected 2FA A, got {other:?}").into()),
+    };
+
+    // save_atomic_for_attempt returns CommitUncertain -> STORAGE_COMMIT_UNCERTAIN + CleanupPending
+    let verify_a_req = serde_json::to_vec(&VerifySecondFactorRequestDto {
+        schema_version: DTO_SCHEMA_VERSION,
+        attempt: attempt_a,
+        method: VerificationMethodKindDto::TrustedDevice,
+        phone_id: None,
+    })?;
+    let res_a: ResponseEnvelope<SignInOutcomeDto> =
+        decode_env(&registry.verify_second_factor(owner_id, 2, &verify_a_req, b"123456"))?;
+    assert!(!res_a.ok);
+    assert!(!res_a.committed);
+    assert_eq!(
+        res_a.error.as_ref().map(|e| e.code),
+        Some(BridgeErrorCode::StorageCommitUncertain)
+    );
+
+    // Active session is closed and bridge is in CleanupPending
+    let status: ResponseEnvelope<SessionStatusDto> = decode_env(&registry.get_status(owner_id))?;
+    assert!(status.ok);
+    let summary = status.data.ok_or("missing status")?.summary;
+    assert_eq!(summary.state, SessionStateKindDto::CleanupPending);
+    assert!(!summary.has_auth_token);
+
+    // Subsequent photos operation is blocked while CleanupPending
+    let blocked: ResponseEnvelope<()> = decode_env(&registry.check_primary_zone(owner_id, 3))?;
+    assert!(!blocked.ok);
+    assert_eq!(
+        blocked.error.map(|e| e.code),
+        Some(BridgeErrorCode::CleanupPending)
+    );
+
+    // retry_cleanup() clears cleanup_pending and leaves CleanupPending state
+    let cleaned: ResponseEnvelope<SessionStatusDto> =
+        decode_env(&registry.retry_cleanup(owner_id))?;
+    assert!(cleaned.ok);
+    let cleaned_summary = cleaned.data.ok_or("missing cleaned status")?.summary;
+    assert_ne!(cleaned_summary.state, SessionStateKindDto::CleanupPending);
+    assert!(!cleaned_summary.has_auth_token);
+
+    let _ = registry.close_bridge(owner_id);
     Ok(())
 }

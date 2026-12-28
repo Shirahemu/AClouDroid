@@ -34,8 +34,38 @@ internal object CallbackReentrancyState {
  */
 interface SessionStoreNativeCallback {
     /**
+     * Attempt-bound initial sign-in commit (Stage 2 / Review #9).
+     * JNI descriptor: `(JIJ[B[B[B)I`
+     * Requires `attemptId > 0`, `generation >= 1`.
+     * Returns: `0 = OK`, `2 = WRITE_FAILED`, `3 = COMMIT_UNCERTAIN`, `4 = CLEANUP_FAILED`.
+     */
+    fun saveAtomicForAttempt(
+        attemptId: Long,
+        regionCode: Int,
+        generation: Long,
+        dsidUtf8: ByteArray,
+        cookieHeaderUtf8: ByteArray,
+        clientIdUtf8: ByteArray,
+    ): Int
+
+    /**
+     * Active-session cookie/token rotation refresh (separate from initial attempt commit).
+     * JNI descriptor: `(JI[B[B[B)I`
+     * Requires `expectedGeneration >= 1` and active session at `expectedGeneration`.
+     * Returns: `0 = OK`, `2 = WRITE_FAILED`, `3 = COMMIT_UNCERTAIN`, `4 = CLEANUP_FAILED`.
+     */
+    fun saveActiveRefresh(
+        expectedGeneration: Long,
+        regionCode: Int,
+        dsidUtf8: ByteArray,
+        cookieHeaderUtf8: ByteArray,
+        clientIdUtf8: ByteArray,
+    ): Int
+
+    /**
+     * Legacy un-scoped initial save: ALWAYS fails closed (`WRITE_FAILED`) in production
+     * (Review #9 `issuecomment-8155215832` — zero production bypass).
      * JNI descriptor: `(IJ[B[B[B)I`
-     * Returns: `0 = OK`, `1 = READ_FAILED`, `2 = WRITE_FAILED`, `3 = COMMIT_UNCERTAIN`, `4 = CLEANUP_FAILED`.
      */
     fun saveAtomic(
         regionCode: Int,
@@ -47,10 +77,7 @@ interface SessionStoreNativeCallback {
 
     /**
      * JNI descriptor: `()[B`
-     * Returns binary frame:
-     * - `[0x00]` = empty
-     * - `[0x01][region:1B][gen:8B BE][dsidLen:2B BE][dsid][cidLen:2B BE][cid][cookieLen:4B BE][cookie]`
-     * - `[0x02]` = READ_FAILED
+     * First-APK no-restore policy: `[0x00]` = empty, `[0x02]` = READ_FAILED.
      */
     fun load(): ByteArray
 
@@ -97,11 +124,22 @@ class BridgeStoredSessionRecord(
 }
 
 /**
- * Typed Kotlin storage interface matching `icloud_session::SessionStore` and
- * `app.acloudroid.suite.securestorage.SessionStore` 1:1.
+ * Typed Kotlin storage interface aligned with the Stage 2 / Review #9 attempt-bound store ABI:
+ * - [saveAtomicForAttempt] binds initial session persistence to an explicit `attemptId > 0`.
+ * - [saveActiveRefresh] rotates cookies/tokens strictly on an already-active `expectedGeneration`.
+ * - Legacy un-scoped initial save in `READY` is forbidden (no production bypass).
  */
 interface BridgeSessionStore {
-    fun saveAtomic(record: BridgeStoredSessionRecord): BridgeStoreResult<Unit>
+    fun saveAtomicForAttempt(
+        attemptId: Long,
+        record: BridgeStoredSessionRecord,
+    ): BridgeStoreResult<Unit>
+
+    fun saveActiveRefresh(
+        expectedGeneration: Long,
+        record: BridgeStoredSessionRecord,
+    ): BridgeStoreResult<Unit>
+
     fun load(): BridgeStoreResult<BridgeStoredSessionRecord?>
     fun markCleanupPending(): BridgeStoreResult<Unit>
     fun completeCleanup(): BridgeStoreResult<Unit>
@@ -112,14 +150,52 @@ interface BridgeSessionStore {
  * Fail-closed adapter bridging [SessionStoreNativeCallback] (JNI) to [BridgeSessionStore].
  *
  * Guarantees:
+ * - Enforces attempt-bound [saveAtomicForAttempt] and separate [saveActiveRefresh]; legacy
+ *   [saveAtomic] ALWAYS fails closed with `WRITE_FAILED` (no production bypass).
  * - Wraps every callback in [CallbackReentrancyState.runInsideCallback].
  * - Catches all [Throwable] fail-closed without logging or propagating exception text.
- * - Zeroizes temporary incoming/outgoing secret `ByteArray` buffers in `finally` blocks.
+ * - Zeroizes `dsidUtf8`, `cookieHeaderUtf8`, and `clientIdUtf8` in outermost `finally` blocks
+ *   on ALL exit paths (success, invalid input, reentry, legacy reject, exception).
  */
 class SessionStoreCallbackAdapter(
     private val store: BridgeSessionStore,
     private val allowRestoreRecordFrame: Boolean = false,
 ) : SessionStoreNativeCallback {
+    override fun saveAtomicForAttempt(
+        attemptId: Long,
+        regionCode: Int,
+        generation: Long,
+        dsidUtf8: ByteArray,
+        cookieHeaderUtf8: ByteArray,
+        clientIdUtf8: ByteArray,
+    ): Int = executeSaveCallback(
+        regionCode = regionCode,
+        generation = generation,
+        dsidUtf8 = dsidUtf8,
+        cookieHeaderUtf8 = cookieHeaderUtf8,
+        clientIdUtf8 = clientIdUtf8,
+        extraValid = attemptId > 0L && generation >= 1L,
+    ) { record ->
+        store.saveAtomicForAttempt(attemptId, record)
+    }
+
+    override fun saveActiveRefresh(
+        expectedGeneration: Long,
+        regionCode: Int,
+        dsidUtf8: ByteArray,
+        cookieHeaderUtf8: ByteArray,
+        clientIdUtf8: ByteArray,
+    ): Int = executeSaveCallback(
+        regionCode = regionCode,
+        generation = expectedGeneration,
+        dsidUtf8 = dsidUtf8,
+        cookieHeaderUtf8 = cookieHeaderUtf8,
+        clientIdUtf8 = clientIdUtf8,
+        extraValid = expectedGeneration >= 1L,
+    ) { record ->
+        store.saveActiveRefresh(expectedGeneration, record)
+    }
+
     override fun saveAtomic(
         regionCode: Int,
         generation: Long,
@@ -127,8 +203,28 @@ class SessionStoreCallbackAdapter(
         cookieHeaderUtf8: ByteArray,
         clientIdUtf8: ByteArray,
     ): Int = try {
+        // Legacy un-scoped initial save in READY fails closed (zero production bypass).
+        BridgeStoreError.WRITE_FAILED.nativeStatusCode
+    } finally {
+        dsidUtf8.fill(0)
+        cookieHeaderUtf8.fill(0)
+        clientIdUtf8.fill(0)
+    }
+
+    private fun executeSaveCallback(
+        regionCode: Int,
+        generation: Long,
+        dsidUtf8: ByteArray,
+        cookieHeaderUtf8: ByteArray,
+        clientIdUtf8: ByteArray,
+        extraValid: Boolean,
+        invokeStore: (BridgeStoredSessionRecord) -> BridgeStoreResult<Unit>,
+    ): Int = try {
         CallbackReentrancyState.runInsideCallback {
             try {
+                if (!extraValid) {
+                    return@runInsideCallback BridgeStoreError.WRITE_FAILED.nativeStatusCode
+                }
                 val region = BridgeRegion.fromWireCode(regionCode)
                     ?: return@runInsideCallback BridgeStoreError.WRITE_FAILED.nativeStatusCode
                 if (generation < 0L ||
@@ -149,13 +245,13 @@ class SessionStoreCallbackAdapter(
                     clientId = clientId,
                 )
                 record.use { rec ->
-                    when (val res = store.saveAtomic(rec)) {
+                    when (val res = invokeStore(rec)) {
                         is BridgeStoreResult.Success -> STATUS_OK
                         is BridgeStoreResult.Failure -> res.error.nativeStatusCode
                     }
                 }
             } catch (_: Throwable) {
-                // Unhandled throwable during saveAtomic leaves durability uncertain -> fail closed.
+                // Unhandled throwable during save leaves durability uncertain -> fail closed.
                 BridgeStoreError.COMMIT_UNCERTAIN.nativeStatusCode
             }
         }

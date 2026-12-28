@@ -1,7 +1,11 @@
-# AClouDroid JNI/Kotlin Bridge — Interface Matrix (Draft for Cross-Agent Alignment)
+# AClouDroid JNI/Kotlin Bridge — Unified Wire Matrix for Photos & Future Drive (Stage 2 P2 Draft)
 
-Status: **DRAFT (not yet approved/agreed)** — prepared for cross-agent review & alignment (branch `agent/jni-bridge-01`, base `aabb7bd`).
-Scope: Rust `cdylib` (`rust-core/crates/icloud-jni`) <-> Typed Kotlin wrapper (`android-suite/jni-bridge`), bridging `icloud-photos-facade` (`AccountPhotosFacade`) and `android-suite/secure-storage` (`SessionStore`) / `android-suite/photos` (`PhotosBackendGateway`).
+Status: **DRAFT (not yet approved/agreed)** — prepared for cross-agent review & alignment (branch `agent/jni-bridge-01`, Stage 2 P2).
+Scope: Rust `cdylib` (`rust-core/crates/icloud-jni`) <-> Typed Kotlin wrapper (`android-suite/jni-bridge`), unified wire contract covering **Photos** (current read-only facade) and **future Drive** (reserved wire surface), aligned with `android-suite/secure-storage` (`SessionStore`) and `android-suite/photos` (`PhotosBackendGateway`).
+
+Cross-language golden JSON fixtures:
+- `docs/protocol/jni/fixtures/rust_to_kotlin_envelopes.json`
+- `docs/protocol/jni/fixtures/kotlin_to_rust_requests.json`
 
 > [!IMPORTANT]
 > **Explicit Limitations & Spec Gaps (No Unverified Claims)**
@@ -49,7 +53,7 @@ Scope: Rust `cdylib` (`rust-core/crates/icloud-jni`) <-> Typed Kotlin wrapper (`
 | --- | --- | --- |
 | `BridgeOwnerHandle` | `ownerId: Long` (`> 0`, monotonic `u64`, never reused) | Created by `createBridge`; invalidated immediately and idempotently by `close()`. Use after close returns `HANDLE_CLOSED`; `<= 0` or unknown owner returns `INVALID_HANDLE` / `HANDLE_CLOSED`. |
 | `OperationHandle` | `ownerId: Long`, `opId: Long` (`> 0`, monotonic per client) | Registered before invoking any async JNI call; unregistered via RAII guard on return/unwind. `cancelOperation(ownerId, opId)` is idempotent. |
-| `AuthAttemptHandle` | `ownerId: Long`, `attemptId: Long`, `sessionGeneration: Long` | Issued ONLY by `SignInOutcome.SecondFactorRequired`. Required by `requestSmsCode` and `verifySecondFactor`. Cross-owner -> `INVALID_HANDLE`; stale, superseded by newer `beginSignIn`, post-`cancelSignIn`, post-`logout`, or generation mismatch -> `STALE_ATTEMPT` / `CANCELLED`. |
+| `AuthAttemptHandle` | `ownerId: Long`, `attemptId: Long`, `sessionGeneration: Long` | `attemptId` is the **sole authoritative positive ID** issued by Kotlin Secure `coordinator.authorizeSignInAttempt()` (bound to owner & `READY` epoch), passed into `beginSignIn(storeAttemptId, ...)` and echoed back verbatim by `SignInOutcome.SecondFactorRequired`, `requestSmsCode`, `verifySecondFactor`, and `saveAtomicForAttempt`. Re-issuing supersedes the previous attempt; reusing any prior `storeAttemptId` fails closed (`CONFLICT`). Cross-owner -> `INVALID_HANDLE`; stale, superseded, cancelled, or generation mismatch -> `STALE_ATTEMPT` / `CANCELLED`. |
 | `OpaqueMediaHandle` | `ownerId: Long`, `generation: Long`, `tokenId: Long`, `variant: MediaVariant` (`THUMBNAIL`, `MEDIUM`, `ORIGINAL`, `VIDEO_COMPLEMENT`) | Issued by library/changes/refresh/album/smart-album/recently-deleted queries. Mapped in Rust per-owner bounded `MediaHandleTable` to `icloud_photos_facade::MediaHandle`. Cleared immediately on generation change, `logout`, `retryCleanup`, or `close`. Cross-owner -> `INVALID_HANDLE`; generation mismatch -> `SESSION_INVALIDATED`; evicted/unknown -> `STALE_MEDIA_HANDLE`. |
 
 ---
@@ -135,9 +139,17 @@ Open alignment items with the Secure agent before removing this blocker:
 - Exact quota defaults (`maxEntries`, `maxTotalBytes`, `maxThumbnailBytes`, `maxFullMediaBytes`) aligned with `PhotosSandboxCache` and `MediaDownloadLimits`.
 - Ownership of `purgeStaleGenerations` during `CleanupPending` and `ColdStartCleanupGate`.
 
+### 3.2 Future Drive Reserved Wire Surface (Stage 2 Alignment — Not Yet Implemented)
+
+Future Drive (`icloud-drive` / `:drive`) MUST reuse this exact JNI 1.6 ABI (`JNI_ABI_MAJOR = 1`, `DTO_SCHEMA_VERSION = 1`), `ResponseEnvelope<T>`, `BridgeErrorDto`, attempt-bound `SessionStoreNativeCallback`, `OperationTable` pending-cancellation handshake, and the Review #9/#10 staging lease + Rust `PublishPermit` gate:
+- **App & Service Isolation**: `:photos` and `:drive` are separate Android applications with distinct `applicationId`, separate `AndroidKeystoreSessionStore` scopes, separate `BridgeOwnerHandle` instances, zero `sharedUserId`, and zero cross-service Rust crate imports.
+- **Reserved Opaque Handle**: `OpaqueDriveItemHandle(ownerId, generation, tokenId, transferKind)` stored in a bounded per-owner table (cleared on generation change, logout, or close; never exports raw `drivews` URLs, signed download/upload URLs, cookies, or headers).
+- **Reserved Transfer Staging**: Drive downloads and uploads MUST stream exclusively via the unified owner/epoch/generation staging lease + Rust `PublishPermit` (never buffering full files in JNI `ByteArray`, no raw paths from UI, FD/SAF excluded from Rust).
+- **Reserved Drive Error Vocabulary**: `DRIVE_ENDPOINT_UNAVAILABLE`, `QUOTA_EXCEEDED`, `CONFLICT`, `REGION_UPLOAD_LIMIT`, `NOT_FOUND`, `AUTH_EXPIRED`, `CANCELLED` mapped onto the shared `BridgeErrorDto`.
+
 ---
 
-## 4. Exact Reverse JNI Callback Signatures (`SessionStoreNativeCallback`)
+## 4. Exact Reverse JNI Callback Signatures (`SessionStoreNativeCallback` — Attempt-Bound ABI)
 
 Invoked **exclusively** on Rust's dedicated single-threaded blocking worker (`"icloud-jni-store"`), never on Tokio async reactor threads and never on the Android UI thread.
 Held by Rust via a single `GlobalRef` deleted deterministically on `close()` / `Drop`.
@@ -146,9 +158,36 @@ Held by Rust via a single `GlobalRef` deleted deterministically on `close()` / `
 package app.acloudroid.suite.jnibridge
 
 interface SessionStoreNativeCallback {
+    // Attempt-bound initial sign-in commit (Stage 2 / Review #9 comment 8155215832 & Secure alignment).
+    // JNI descriptor: (JIJ[B[B[B)I
+    // `attemptId` MUST be the exact positive ID issued by Kotlin `coordinator.authorizeSignInAttempt()`
+    // and passed into `beginSignIn(storeAttemptId, ...)`.
+    // Requires attemptId > 0 and generation >= 1.
+    // Returns: 0 = OK, 2 = WRITE_FAILED, 3 = COMMIT_UNCERTAIN, 4 = CLEANUP_FAILED
+    fun saveAtomicForAttempt(
+        attemptId: Long,
+        regionCode: Int,
+        generation: Long,
+        dsidUtf8: ByteArray,
+        cookieHeaderUtf8: ByteArray,
+        clientIdUtf8: ByteArray,
+    ): Int
+
+    // Separate active-session cookie/token rotation refresh (NOT allowed in READY / SIGNED_OUT).
+    // JNI descriptor: (JI[B[B[B)I
+    // Requires expectedGeneration >= 1 matching the active stored generation.
+    // Returns: 0 = OK, 2 = WRITE_FAILED, 3 = COMMIT_UNCERTAIN, 4 = CLEANUP_FAILED
+    fun saveActiveRefresh(
+        expectedGeneration: Long,
+        regionCode: Int,
+        dsidUtf8: ByteArray,
+        cookieHeaderUtf8: ByteArray,
+        clientIdUtf8: ByteArray,
+    ): Int
+
+    // LEGACY un-scoped initial save: ALWAYS fails closed (WRITE_FAILED = 2) in production
+    // and wipes dsidUtf8/cookieHeaderUtf8/clientIdUtf8 in finally. ZERO production bypass.
     // JNI descriptor: (IJ[B[B[B)I
-    // regionCode: 0x01 = GLOBAL, 0x02 = MAINLAND_CHINA
-    // Returns: 0 = OK, 1 = READ_FAILED, 2 = WRITE_FAILED, 3 = COMMIT_UNCERTAIN, 4 = CLEANUP_FAILED
     fun saveAtomic(
         regionCode: Int,
         generation: Long,
@@ -180,17 +219,22 @@ interface SessionStoreNativeCallback {
 ### Callback Safety & Exception / Reentrancy Rules
 
 1. **Exception Boundary**: Rust calls `ExceptionCheck` after every callback. Any Java/Kotlin `Throwable` is cleared with `ExceptionClear` (never propagated or logged) and mapped fail-closed:
-   - `saveAtomic` throwable or unknown status -> `SessionStoreError::CommitUncertain`
+   - `saveAtomicForAttempt` / `saveActiveRefresh` throwable or unknown status -> `SessionStoreError::CommitUncertain` (closes active session and transitions to `CLEANUP_PENDING`)
    - `load` / `isCleanupPending` throwable -> `SessionStoreError::ReadFailed`
    - `markCleanupPending` / `completeCleanup` throwable -> `SessionStoreError::CleanupFailed`
 2. **Reentrancy Prohibition**:
    - Rust sets thread-local `IN_BRIDGE_CALLBACK = true` on `"icloud-jni-store"` around every callback; any reentrant `native*` call returns `REENTRANCY_DENIED` without acquiring locks.
-   - Kotlin `SessionStoreCallbackAdapter` sets `ThreadLocal<Boolean> inStoreCallback = true` around every callback; any reentrant `JniBridgeClient` call returns `BridgeErrorCode.REENTRANCY_DENIED` before crossing JNI.
-3. **Secret Handoff with `:secure-storage` (`AndroidKeystoreSessionStore`)**:
-   - The integrating agent adapts `SessionStoreCallbackAdapter` directly onto `app.acloudroid.suite.securestorage.SessionStore` (`AndroidKeystoreSessionStore.create(appContext, scope)`):
-     - `saveAtomic` constructs `StoredSessionRecord.create(...)`, runs `record.use { store.saveAtomic(it) }`, and zeroes `dsidUtf8` and `cookieHeaderUtf8` in `finally`.
-     - `load` calls `store.load()`, encodes `StoredSessionRecord` directly into the binary frame inside `record.use { ... }` without intermediate `String` copies of `dsid`/`cookieHeader`.
-   - Must keep a single canonical `AndroidKeystoreSessionStore` instance per scope (never construct competing instances).
+   - Kotlin `SessionStoreCallbackAdapter` sets `ThreadLocal<Boolean> inStoreCallback = true` around every callback; any reentrant `JniBridgeClient` call (sync or `*Async`) returns `BridgeErrorCode.REENTRANCY_DENIED` before copying secrets or crossing JNI.
+3. **Single-Authority Attempt Wiring with Secure (`SessionStorageCoordinator` + `AndroidKeystoreSessionStore`)**:
+   - **Sole authority**: Kotlin `coordinator.authorizeSignInAttempt()` issues a positive `storeAttemptId: Long` bound to `(owner, READY epoch)`; re-issuing supersedes any prior attempt.
+   - **End-to-end propagation**: The exact same `storeAttemptId` MUST flow from `coordinator.authorizeSignInAttempt()` -> `JniBridgeClient.beginSignInAsync/Blocking(storeAttemptId, ...)` -> `SignInOutcome.SecondFactorRequired.attempt.attemptId` -> `requestSmsCode` / `verifySecondFactor` -> `BridgeSessionStore.saveAtomicForAttempt(attemptId, record)`.
+   - **Rejection invariants**:
+     - Delayed attempt A, legacy unscoped `saveAtomic`, and `saveActiveRefresh` (when not active) MUST be rejected WITHOUT consuming a newly authorized attempt B.
+     - Superseded 2FA for attempt A MUST fail closed (`STALE_ATTEMPT`) without disturbing attempt B.
+     - `COMMIT_UNCERTAIN` from `saveAtomicForAttempt` closes any active session, sets `CLEANUP_PENDING`, and blocks sign-in/photos until `retryCleanup()` succeeds.
+     - All 3 callback byte arrays (`dsidUtf8`, `cookieHeaderUtf8`, `clientIdUtf8`) are zeroized in `finally` on every path (success, invalid input, exception, reentry).
+     - `clientId` is strictly 1..=64 ASCII `[A-Za-z0-9_-]` without trimming or normalization.
+   - Must keep a single canonical `SessionStorageCoordinator` / `AndroidKeystoreSessionStore` instance per scope (never construct competing instances).
 
 ---
 
@@ -335,14 +379,17 @@ Error envelope:
 ## 9. Guidance for Parallel Agents
 
 1. **Secure-Storage / Keystore Integration Agent**:
-   - Wire `AndroidKeystoreSessionStore.create(appContext, scope)` to `SessionStoreNativeCallback` via `SessionStoreCallbackAdapter` (in `:jni-bridge`).
-   - Do not modify `SessionStoreContract.kt` or `AndroidKeystoreSessionStore.kt`; all 5 methods map 1:1.
+   - Wire the single canonical `SessionStorageCoordinator` / `AndroidKeystoreSessionStore` to `BridgeSessionStore` (`saveAtomicForAttempt`, `saveActiveRefresh`, `load`, `markCleanupPending`, `completeCleanup`, `isCleanupPending`) via `SessionStoreCallbackAdapter` (in `:jni-bridge`).
+   - Always call `coordinator.authorizeSignInAttempt()` BEFORE `JniBridgeClient.beginSignInAsync/Blocking(storeAttemptId, ...)` and pass that exact positive ID; revoke/supersede on `cancelSignIn()` or a newer sign-in attempt.
+   - Do not allow legacy unscoped `saveAtomic` in `READY` (always fail closed) and never consume an authorized attempt B when rejecting delayed attempt A, legacy `saveAtomic`, or invalid `saveActiveRefresh`.
    - Ensure cold-start `ColdStartCleanupGate` runs BEFORE creating/signing into a `JniBridgeClient` (first-APK policy: no automatic `restore_session`).
+   - Note: `HostJniSmokeTest` uses a synthetic in-memory store and does **not** prove live wiring with the real Secure coordinator.
 2. **Photos UI Integration Agent**:
    - Plug `JniBridgeClient` behind `PhotosBackendGateway` in a future wiring PR (not this PR).
+   - Obtain `storeAttemptId` from the Secure coordinator before calling `beginSignInAsync(storeAttemptId, ...)`.
    - Wrap user-entered Apple ID / password / 2FA code in `ZeroizableBytes` and close immediately after `beginSignIn` / `verifySecondFactor`.
    - Always handle `BridgeResult.CommittedAfterCancel` explicitly (consume the active session or invoke `logout()`, never drop silently).
-   - Use `OpaqueMediaHandle` + `downloadMedia(tempPath, finalPath)` into generation-scoped sandbox cache directories; on `SIGNED_URL_EXPIRED` or `STALE_MEDIA_HANDLE`, call `refreshAssetUrls` without rebuilding the session.
+   - Keep `downloadMedia` disabled / fail-closed until the Review #9/#10 owner/epoch/generation staging lease + Rust `PublishPermit` gate is signed off and wired; UI DTOs must never pass raw filesystem paths. On `SIGNED_URL_EXPIRED` or `STALE_MEDIA_HANDLE`, call `refreshAssetUrls` without rebuilding the session.
 
 ---
 

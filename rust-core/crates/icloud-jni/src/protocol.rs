@@ -383,6 +383,9 @@ impl From<FacadeSecondFactorChallenge> for SecondFactorChallengeDto {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BeginSignInRequestDto {
     pub schema_version: u32,
+    /// Single authoritative sign-in attempt ID issued by the Secure coordinator's
+    /// `authorizeSignInAttempt()` (`> 0`, single-use, never invented by Rust).
+    pub store_attempt_id: u64,
 }
 
 impl VersionedDto for BeginSignInRequestDto {

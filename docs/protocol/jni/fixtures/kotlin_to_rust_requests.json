@@ -1,0 +1,87 @@
+{
+  "handshake": {
+    "schemaVersion": 1,
+    "expectedAbiMajor": 1,
+    "expectedAbiMinor": 0,
+    "expectedDtoSchemaVersion": 1
+  },
+  "createBridge": {
+    "schemaVersion": 1,
+    "region": "GLOBAL",
+    "maxConcurrentOps": 16,
+    "maxMediaHandles": 512
+  },
+  "beginSignIn": {
+    "schemaVersion": 1,
+    "storeAttemptId": 3
+  },
+  "requestSmsCode": {
+    "schemaVersion": 1,
+    "attempt": {
+      "ownerId": 7,
+      "attemptId": 3,
+      "sessionGeneration": 0
+    },
+    "phoneId": 1
+  },
+  "verifySecondFactor": {
+    "schemaVersion": 1,
+    "attempt": {
+      "ownerId": 7,
+      "attemptId": 3,
+      "sessionGeneration": 0
+    },
+    "method": "TRUSTED_DEVICE"
+  },
+  "fetchLibraryPage": {
+    "schemaVersion": 1,
+    "continuationMarker": "cursor-1",
+    "resultsLimit": 50
+  },
+  "fetchChanges": {
+    "schemaVersion": 1,
+    "syncToken": "sync-1",
+    "resultsLimit": 100
+  },
+  "refreshAssetUrls": {
+    "schemaVersion": 1,
+    "masterRecordNames": [
+      "syn-master-1"
+    ]
+  },
+  "fetchAlbums": {
+    "schemaVersion": 1,
+    "pagination": {
+      "maxPages": 10,
+      "maxTrackedCursors": 32
+    }
+  },
+  "fetchAlbumAssets": {
+    "schemaVersion": 1,
+    "albumId": "syn-album-1",
+    "resultsLimit": 50
+  },
+  "fetchSmartAlbumPage": {
+    "schemaVersion": 1,
+    "smartAlbum": "FAVORITE",
+    "resultsLimit": 50
+  },
+  "fetchCounts": {
+    "schemaVersion": 1,
+    "indexCountIds": [
+      "CPLAssetByAssetDateWithoutHiddenOrDeleted"
+    ]
+  },
+  "downloadMedia": {
+    "schemaVersion": 1,
+    "handle": {
+      "ownerId": 7,
+      "generation": 2,
+      "tokenId": 11,
+      "variant": "THUMBNAIL"
+    },
+    "sizeClass": "THUMBNAIL",
+    "expectedKind": "PREVIEW_IMAGE",
+    "artifactKey": "thumb_asset_1"
+  }
+}

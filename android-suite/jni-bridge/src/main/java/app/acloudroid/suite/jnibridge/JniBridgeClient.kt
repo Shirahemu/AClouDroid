@@ -35,17 +35,32 @@ class BridgeCancellationToken {
     private val claimed = AtomicBoolean(false)
 
     @Volatile
+    private var preStartHook: (() -> Unit)? = null
+
+    @Volatile
     private var onCancelHook: (() -> Unit)? = null
 
     fun isCancelled(): Boolean = cancelled.get()
 
     fun cancel() {
         if (cancelled.compareAndSet(false, true)) {
+            preStartHook?.invoke()
             onCancelHook?.invoke()
         }
     }
 
     internal fun tryClaim(): Boolean = claimed.compareAndSet(false, true)
+
+    internal fun bindPreStart(hook: () -> Unit) {
+        preStartHook = hook
+        if (cancelled.get()) {
+            hook()
+        }
+    }
+
+    internal fun clearPreStart() {
+        preStartHook = null
+    }
 
     internal fun bind(hook: () -> Unit) {
         onCancelHook = hook
@@ -56,6 +71,40 @@ class BridgeCancellationToken {
 
     internal fun unbind() {
         onCancelHook = null
+    }
+}
+
+/**
+ * Cooperative [CompletableFuture] returned by async bridge operations.
+ *
+ * - Calling [cancel] while the task is still queued atomically removes it from the worker queue,
+ *   wipes secret buffers exactly once, releases the admission permit, and prevents execution.
+ * - Calling [cancel] on an already-running operation signals [cancelToken] cooperatively and
+ *   returns `false` (does NOT short-circuit with `CancellationException`), preserving any
+ *   irreversible [BridgeResult.CommittedAfterCancel] terminal outcome for the UI.
+ */
+class BridgeOperationFuture<T> internal constructor(
+    val cancelToken: BridgeCancellationToken,
+    private val onPreStartCancel: () -> Boolean,
+) : CompletableFuture<BridgeResult<T>>() {
+    private val terminalOutcomeRef = AtomicReference<BridgeResult<T>?>(null)
+
+    fun terminalOutcome(): BridgeResult<T>? = terminalOutcomeRef.get()
+
+    internal fun completeOutcome(result: BridgeResult<T>) {
+        terminalOutcomeRef.compareAndSet(null, result)
+        super.complete(result)
+    }
+
+    internal fun cancelPreStartOutcome(result: BridgeResult<T>) {
+        terminalOutcomeRef.compareAndSet(null, result)
+        super.cancel(false)
+    }
+
+    override fun cancel(mayInterruptIfRunning: Boolean): Boolean {
+        val abortedPreStart = onPreStartCancel()
+        cancelToken.cancel()
+        return abortedPreStart
     }
 }
 
@@ -215,35 +264,54 @@ class JniBridgeClient private constructor(
     }
 
     fun beginSignInAsync(
+        storeAttemptId: Long,
         appleId: ZeroizableBytes,
         password: ZeroizableBytes,
         cancelToken: BridgeCancellationToken = BridgeCancellationToken(),
-    ): CompletableFuture<BridgeResult<SignInOutcome>> {
+    ): BridgeOperationFuture<SignInOutcome> {
+        if (CallbackReentrancyState.isInCallback()) {
+            return failedFuture(
+                cancelToken,
+                BridgeErrorCode.REENTRANCY_DENIED,
+                "Reentrant async bridge invocation from inside a SessionStore callback is forbidden.",
+            )
+        }
+        if (storeAttemptId <= 0L) {
+            return failedFuture(
+                cancelToken,
+                BridgeErrorCode.INVALID_REQUEST,
+                "Authoritative storeAttemptId from authorizeSignInAttempt() must be positive.",
+            )
+        }
         if (lifecycle.get() != BridgeLifecycleState.OPEN) {
-            return failedFuture(BridgeErrorCode.HANDLE_CLOSED, "Bridge handle is closing or closed.")
+            return failedFuture(cancelToken, BridgeErrorCode.HANDLE_CLOSED, "Bridge handle is closing or closed.")
         }
         if (cancelToken.isCancelled()) {
-            return failedFuture(BridgeErrorCode.CANCELLED, "The operation was cancelled.")
+            return failedFuture(cancelToken, BridgeErrorCode.CANCELLED, "The operation was cancelled.")
         }
         val idSize = try {
             appleId.size()
         } catch (_: Throwable) {
-            return failedFuture(BridgeErrorCode.INVALID_REQUEST, "Apple ID buffer is closed.")
+            return failedFuture(cancelToken, BridgeErrorCode.INVALID_REQUEST, "Apple ID buffer is closed.")
         }
         val pwSize = try {
             password.size()
         } catch (_: Throwable) {
-            return failedFuture(BridgeErrorCode.INVALID_REQUEST, "Password buffer is closed.")
+            return failedFuture(cancelToken, BridgeErrorCode.INVALID_REQUEST, "Password buffer is closed.")
         }
         if (idSize == 0 || pwSize == 0) {
-            return failedFuture(BridgeErrorCode.INVALID_REQUEST, "Credentials must not be empty.")
+            return failedFuture(cancelToken, BridgeErrorCode.INVALID_REQUEST, "Credentials must not be empty.")
         }
         if (idSize > BridgeConstants.MAX_APPLE_ID_BYTES || pwSize > BridgeConstants.MAX_PASSWORD_BYTES) {
-            return failedFuture(BridgeErrorCode.PAYLOAD_TOO_LARGE, "Credential secret exceeded bridge byte limit.")
+            return failedFuture(
+                cancelToken,
+                BridgeErrorCode.PAYLOAD_TOO_LARGE,
+                "Credential secret exceeded bridge byte limit.",
+            )
         }
         // Bounded admission check BEFORE copying any secret bytes!
         if (!asyncAdmission.tryAcquire()) {
-            return failedFuture(BridgeErrorCode.QUEUE_FULL, "Bridge async queue is at capacity.")
+            return failedFuture(cancelToken, BridgeErrorCode.QUEUE_FULL, "Bridge async queue is at capacity.")
         }
 
         val idCopy: ByteArray
@@ -252,25 +320,26 @@ class JniBridgeClient private constructor(
             idCopy = appleId.useCopy { it.copyOf() }
         } catch (_: Throwable) {
             asyncAdmission.release()
-            return failedFuture(BridgeErrorCode.INVALID_REQUEST, "Apple ID buffer is closed.")
+            return failedFuture(cancelToken, BridgeErrorCode.INVALID_REQUEST, "Apple ID buffer is closed.")
         }
         try {
             pwCopy = password.useCopy { it.copyOf() }
         } catch (_: Throwable) {
             idCopy.fill(0)
             asyncAdmission.release()
-            return failedFuture(BridgeErrorCode.INVALID_REQUEST, "Password buffer is closed.")
+            return failedFuture(cancelToken, BridgeErrorCode.INVALID_REQUEST, "Password buffer is closed.")
         }
 
         return enqueueSecretTask(
             secretBuffers = arrayOf(idCopy, pwCopy),
             cancelToken = cancelToken,
         ) {
-            beginSignInBlocking(idCopy, pwCopy, cancelToken)
+            beginSignInBlocking(storeAttemptId, idCopy, pwCopy, cancelToken)
         }
     }
 
     fun beginSignInBlocking(
+        storeAttemptId: Long,
         appleIdUtf8: ByteArray,
         passwordUtf8: ByteArray,
         cancelToken: BridgeCancellationToken = BridgeCancellationToken(),
@@ -278,6 +347,14 @@ class JniBridgeClient private constructor(
         val idCopy = appleIdUtf8.copyOf()
         val pwCopy = passwordUtf8.copyOf()
         try {
+            if (storeAttemptId <= 0L) {
+                return BridgeResult.Failure(
+                    BridgeError.local(
+                        BridgeErrorCode.INVALID_REQUEST,
+                        "Authoritative storeAttemptId from authorizeSignInAttempt() must be positive.",
+                    ),
+                )
+            }
             if (idCopy.isEmpty() || pwCopy.isEmpty()) {
                 return BridgeResult.Failure(
                     BridgeError.local(BridgeErrorCode.INVALID_REQUEST, "Credentials must not be empty."),
@@ -294,7 +371,10 @@ class JniBridgeClient private constructor(
                 )
             }
             val reqBytes = StrictJsonCodec.encodeObject(
-                mapOf("schemaVersion" to BridgeConstants.DTO_SCHEMA_VERSION),
+                mapOf(
+                    "schemaVersion" to BridgeConstants.DTO_SCHEMA_VERSION,
+                    "storeAttemptId" to storeAttemptId,
+                ),
             ) ?: return BridgeResult.Failure(
                 BridgeError.local(BridgeErrorCode.PAYLOAD_TOO_LARGE, "Request DTO exceeded 1 MiB."),
             )
@@ -312,15 +392,22 @@ class JniBridgeClient private constructor(
         attempt: AuthAttemptHandle,
         phoneId: Int,
         cancelToken: BridgeCancellationToken = BridgeCancellationToken(),
-    ): CompletableFuture<BridgeResult<SecondFactorChallenge>> {
+    ): BridgeOperationFuture<SecondFactorChallenge> {
+        if (CallbackReentrancyState.isInCallback()) {
+            return failedFuture(
+                cancelToken,
+                BridgeErrorCode.REENTRANCY_DENIED,
+                "Reentrant async bridge invocation from inside a SessionStore callback is forbidden.",
+            )
+        }
         if (lifecycle.get() != BridgeLifecycleState.OPEN) {
-            return failedFuture(BridgeErrorCode.HANDLE_CLOSED, "Bridge handle is closing or closed.")
+            return failedFuture(cancelToken, BridgeErrorCode.HANDLE_CLOSED, "Bridge handle is closing or closed.")
         }
         if (cancelToken.isCancelled()) {
-            return failedFuture(BridgeErrorCode.CANCELLED, "The operation was cancelled.")
+            return failedFuture(cancelToken, BridgeErrorCode.CANCELLED, "The operation was cancelled.")
         }
         if (!asyncAdmission.tryAcquire()) {
-            return failedFuture(BridgeErrorCode.QUEUE_FULL, "Bridge async queue is at capacity.")
+            return failedFuture(cancelToken, BridgeErrorCode.QUEUE_FULL, "Bridge async queue is at capacity.")
         }
         return enqueueSecretTask(emptyArray(), cancelToken) {
             requestSmsCodeBlocking(attempt, phoneId, cancelToken)
@@ -364,32 +451,43 @@ class JniBridgeClient private constructor(
         code: ZeroizableBytes,
         method: VerificationMethod,
         cancelToken: BridgeCancellationToken = BridgeCancellationToken(),
-    ): CompletableFuture<BridgeResult<SignInOutcome>> {
+    ): BridgeOperationFuture<SignInOutcome> {
+        if (CallbackReentrancyState.isInCallback()) {
+            return failedFuture(
+                cancelToken,
+                BridgeErrorCode.REENTRANCY_DENIED,
+                "Reentrant async bridge invocation from inside a SessionStore callback is forbidden.",
+            )
+        }
         if (lifecycle.get() != BridgeLifecycleState.OPEN) {
-            return failedFuture(BridgeErrorCode.HANDLE_CLOSED, "Bridge handle is closing or closed.")
+            return failedFuture(cancelToken, BridgeErrorCode.HANDLE_CLOSED, "Bridge handle is closing or closed.")
         }
         if (cancelToken.isCancelled()) {
-            return failedFuture(BridgeErrorCode.CANCELLED, "The operation was cancelled.")
+            return failedFuture(cancelToken, BridgeErrorCode.CANCELLED, "The operation was cancelled.")
         }
         val codeSize = try {
             code.size()
         } catch (_: Throwable) {
-            return failedFuture(BridgeErrorCode.INVALID_REQUEST, "Verification code buffer is closed.")
+            return failedFuture(cancelToken, BridgeErrorCode.INVALID_REQUEST, "Verification code buffer is closed.")
         }
         if (codeSize == 0) {
-            return failedFuture(BridgeErrorCode.INVALID_REQUEST, "Verification code must not be empty.")
+            return failedFuture(cancelToken, BridgeErrorCode.INVALID_REQUEST, "Verification code must not be empty.")
         }
         if (codeSize > BridgeConstants.MAX_VERIFICATION_CODE_BYTES) {
-            return failedFuture(BridgeErrorCode.PAYLOAD_TOO_LARGE, "Verification code exceeded bridge byte limit.")
+            return failedFuture(
+                cancelToken,
+                BridgeErrorCode.PAYLOAD_TOO_LARGE,
+                "Verification code exceeded bridge byte limit.",
+            )
         }
         if (!asyncAdmission.tryAcquire()) {
-            return failedFuture(BridgeErrorCode.QUEUE_FULL, "Bridge async queue is at capacity.")
+            return failedFuture(cancelToken, BridgeErrorCode.QUEUE_FULL, "Bridge async queue is at capacity.")
         }
         val codeCopy = try {
             code.useCopy { it.copyOf() }
         } catch (_: Throwable) {
             asyncAdmission.release()
-            return failedFuture(BridgeErrorCode.INVALID_REQUEST, "Verification code buffer is closed.")
+            return failedFuture(cancelToken, BridgeErrorCode.INVALID_REQUEST, "Verification code buffer is closed.")
         }
         return enqueueSecretTask(arrayOf(codeCopy), cancelToken) {
             verifySecondFactorBlocking(attempt, codeCopy, method, cancelToken)
@@ -704,15 +802,28 @@ class JniBridgeClient private constructor(
         secretBuffers: Array<ByteArray>,
         cancelToken: BridgeCancellationToken,
         taskBody: () -> BridgeResult<T>,
-    ): CompletableFuture<BridgeResult<T>> {
+    ): BridgeOperationFuture<T> {
         val managed = ManagedSecretTask(
             secretBuffers = secretBuffers,
             admission = asyncAdmission,
+            workerPool = workerPool,
             cancelToken = cancelToken,
             taskBody = taskBody,
         )
+        cancelToken.bindPreStart {
+            managed.abortBeforeRun(
+                BridgeError.local(BridgeErrorCode.CANCELLED, "The operation was cancelled."),
+                markFutureCancelled = false,
+            )
+        }
         return try {
             workerPool.execute(managed)
+            if (cancelToken.isCancelled()) {
+                managed.abortBeforeRun(
+                    BridgeError.local(BridgeErrorCode.CANCELLED, "The operation was cancelled."),
+                    markFutureCancelled = false,
+                )
+            }
             managed.future
         } catch (_: RejectedExecutionException) {
             val code = if (lifecycle.get() == BridgeLifecycleState.OPEN) {
@@ -720,21 +831,29 @@ class JniBridgeClient private constructor(
             } else {
                 BridgeErrorCode.HANDLE_CLOSED
             }
-            managed.abortBeforeRun(BridgeError.local(code, "Bridge async queue rejected task."))
+            managed.abortBeforeRun(
+                BridgeError.local(code, "Bridge async queue rejected task."),
+                markFutureCancelled = false,
+            )
             managed.future
         } catch (_: Throwable) {
             managed.abortBeforeRun(
                 BridgeError.local(BridgeErrorCode.INTERNAL_PANIC, "Failed to enqueue bridge task."),
+                markFutureCancelled = false,
             )
             managed.future
         }
     }
 
     private fun <T> failedFuture(
+        cancelToken: BridgeCancellationToken,
         code: BridgeErrorCode,
         message: String,
-    ): CompletableFuture<BridgeResult<T>> =
-        CompletableFuture.completedFuture(BridgeResult.Failure(BridgeError.local(code, message)))
+    ): BridgeOperationFuture<T> {
+        val future = BridgeOperationFuture<T>(cancelToken) { false }
+        future.completeOutcome(BridgeResult.Failure(BridgeError.local(code, message)))
+        return future
+    }
 
     private fun <T> executeGuardlessSync(block: () -> BridgeResult<T>): BridgeResult<T> {
         checkPreconditions()?.let { return BridgeResult.Failure(it) }
@@ -811,29 +930,49 @@ class JniBridgeClient private constructor(
     private class ManagedSecretTask<T>(
         private val secretBuffers: Array<ByteArray>,
         private val admission: Semaphore,
+        private val workerPool: ThreadPoolExecutor,
         private val cancelToken: BridgeCancellationToken,
         private val taskBody: () -> BridgeResult<T>,
     ) : Runnable {
-        val future = CompletableFuture<BridgeResult<T>>()
         private val started = AtomicBoolean(false)
         private val wiped = AtomicBoolean(false)
         private val permitReleased = AtomicBoolean(false)
 
-        fun abortBeforeRun(error: BridgeError) {
-            if (started.compareAndSet(false, true)) {
-                wipeOnce()
-                releasePermitOnce()
-                future.complete(BridgeResult.Failure(error))
+        val future: BridgeOperationFuture<T> = BridgeOperationFuture(cancelToken) {
+            abortBeforeRun(
+                BridgeError.local(BridgeErrorCode.CANCELLED, "The operation was cancelled."),
+                markFutureCancelled = true,
+            )
+        }
+
+        fun abortBeforeRun(
+            error: BridgeError,
+            markFutureCancelled: Boolean = false,
+        ): Boolean {
+            if (!started.compareAndSet(false, true)) {
+                return false
             }
+            cancelToken.clearPreStart()
+            workerPool.remove(this)
+            wipeOnce()
+            releasePermitOnce()
+            val outcome = BridgeResult.Failure(error)
+            if (markFutureCancelled) {
+                future.cancelPreStartOutcome(outcome)
+            } else {
+                future.completeOutcome(outcome)
+            }
+            return true
         }
 
         override fun run() {
             if (!started.compareAndSet(false, true)) {
                 return
             }
+            cancelToken.clearPreStart()
             try {
                 if (cancelToken.isCancelled()) {
-                    future.complete(
+                    future.completeOutcome(
                         BridgeResult.Failure(
                             BridgeError.local(BridgeErrorCode.CANCELLED, "The operation was cancelled."),
                         ),
@@ -850,7 +989,7 @@ class JniBridgeClient private constructor(
                         ),
                     )
                 }
-                future.complete(result)
+                future.completeOutcome(result)
             } finally {
                 wipeOnce()
                 releasePermitOnce()

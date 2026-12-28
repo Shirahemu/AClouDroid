@@ -35,4 +35,6 @@ pub use crate::protocol::{
     ResponseEnvelope, SessionStateKindDto, SessionStatusDto, SessionSummaryDto, SignInOutcomeDto,
     UnitResponseDto,
 };
-pub use crate::store_worker::{SessionStoreBackendAdapter, StoreBackend, StoreWorkerHandle};
+pub use crate::store_worker::{
+    SessionStoreBackendAdapter, StoreBackend, StoreWorkerHandle, StoreWriteMode,
+};

@@ -26,11 +26,59 @@ use crate::protocol::DEFAULT_STORE_QUEUE_CAPACITY;
 /// and exit before quarantining the worker fail-closed.
 pub const DEFAULT_STORE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Explicit write-context binding for `StoreWorkerProxy::save_atomic`.
+///
+/// Enforces the Stage 2 / Review #9 attempt-bound store ABI:
+/// - Initial sign-in commit MUST carry `InitialAttempt { attempt_id > 0 }`.
+/// - Routine active-session cookie/token rotation MUST carry `ActiveRefresh { expected_generation >= 1 }`.
+/// - Legacy un-scoped `save_atomic` without an explicit mode fails closed (`WriteFailed`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StoreWriteMode {
+    InitialAttempt { attempt_id: u64 },
+    ActiveRefresh { expected_generation: u64 },
+}
+
+/// RAII guard clearing [`StoreWriteMode`] on drop ONLY if it still matches `installed`
+/// (so a delayed superseded attempt A exiting never clobbers newer attempt B's active mode).
+pub struct StoreWriteModeGuard {
+    state: Arc<WorkerState>,
+    installed: StoreWriteMode,
+}
+
+impl Drop for StoreWriteModeGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.state.write_mode.lock() {
+            if *guard == Some(self.installed) {
+                *guard = None;
+            }
+        }
+    }
+}
+
 /// Backend executed exclusively on the dedicated blocking store worker thread.
 pub trait StoreBackend: Send + 'static {
     fn on_worker_start(&mut self) {}
     fn on_worker_shutdown(&mut self) {}
-    fn save_atomic(&mut self, record: &StoredSessionRecord) -> Result<(), SessionStoreError>;
+
+    /// Attempt-bound initial sign-in commit (`attempt_id > 0`, `record.generation >= 1`).
+    fn save_atomic_for_attempt(
+        &mut self,
+        attempt_id: u64,
+        record: &StoredSessionRecord,
+    ) -> Result<(), SessionStoreError>;
+
+    /// Active-session cookie/token refresh (`expected_generation >= 1`, same generation).
+    fn save_active_refresh(
+        &mut self,
+        expected_generation: u64,
+        record: &StoredSessionRecord,
+    ) -> Result<(), SessionStoreError>;
+
+    /// Legacy un-scoped initial save: always fails closed in production (no bypass).
+    fn save_atomic(&mut self, _record: &StoredSessionRecord) -> Result<(), SessionStoreError> {
+        Err(SessionStoreError::WriteFailed)
+    }
+
     fn load(&mut self) -> Result<Option<StoredSessionRecord>, SessionStoreError>;
     fn mark_cleanup_pending(&mut self) -> Result<(), SessionStoreError>;
     fn complete_cleanup(&mut self) -> Result<(), SessionStoreError>;
@@ -38,7 +86,13 @@ pub trait StoreBackend: Send + 'static {
 }
 
 enum StoreCommand {
-    SaveAtomic {
+    SaveInitialForAttempt {
+        attempt_id: u64,
+        record: StoredSessionRecord,
+        reply: mpsc::SyncSender<Result<(), SessionStoreError>>,
+    },
+    SaveActiveRefresh {
+        expected_generation: u64,
         record: StoredSessionRecord,
         reply: mpsc::SyncSender<Result<(), SessionStoreError>>,
     },
@@ -62,6 +116,7 @@ struct WorkerState {
     done_lock: Mutex<bool>,
     done_cvar: Condvar,
     quarantined: AtomicBool,
+    write_mode: Mutex<Option<StoreWriteMode>>,
 }
 
 /// Owned handle to the dedicated blocking `SessionStore` callback worker.
@@ -86,6 +141,7 @@ impl StoreWorkerHandle {
             done_lock: Mutex::new(false),
             done_cvar: Condvar::new(),
             quarantined: AtomicBool::new(false),
+            write_mode: Mutex::new(None),
         });
         let worker_state = Arc::clone(&state);
         let join = thread::Builder::new()
@@ -98,10 +154,26 @@ impl StoreWorkerHandle {
                 while let Ok(cmd) = rx.recv() {
                     let _reentry = CallbackReentrancyGuard::enter();
                     match cmd {
-                        StoreCommand::SaveAtomic { record, reply } => {
-                            let res =
-                                catch_unwind(AssertUnwindSafe(|| backend.save_atomic(&record)))
-                                    .unwrap_or(Err(SessionStoreError::CommitUncertain));
+                        StoreCommand::SaveInitialForAttempt {
+                            attempt_id,
+                            record,
+                            reply,
+                        } => {
+                            let res = catch_unwind(AssertUnwindSafe(|| {
+                                backend.save_atomic_for_attempt(attempt_id, &record)
+                            }))
+                            .unwrap_or(Err(SessionStoreError::CommitUncertain));
+                            let _ = reply.send(res);
+                        }
+                        StoreCommand::SaveActiveRefresh {
+                            expected_generation,
+                            record,
+                            reply,
+                        } => {
+                            let res = catch_unwind(AssertUnwindSafe(|| {
+                                backend.save_active_refresh(expected_generation, &record)
+                            }))
+                            .unwrap_or(Err(SessionStoreError::CommitUncertain));
                             let _ = reply.send(res);
                         }
                         StoreCommand::Load { reply } => {
@@ -153,6 +225,19 @@ impl StoreWorkerHandle {
         self.state.quarantined.load(Ordering::Acquire)
     }
 
+    /// Non-blocking close of the inbound command channel so no new store commands can be queued.
+    pub fn begin_shutdown(&self) {
+        if let Ok(mut tx_guard) = self.state.tx.lock() {
+            let _ = tx_guard.take();
+        }
+    }
+
+    /// Marks the worker fail-closed quarantined so any late proxy calls fail immediately.
+    pub fn quarantine(&self) {
+        self.begin_shutdown();
+        self.state.quarantined.store(true, Ordering::Release);
+    }
+
     /// Idempotently closes the bounded channel and waits up to `DEFAULT_STORE_SHUTDOWN_TIMEOUT`
     /// for the blocking worker to drain and release JNI refs; quarantines fail-closed on timeout.
     pub fn shutdown(&self) {
@@ -162,9 +247,12 @@ impl StoreWorkerHandle {
     /// Bounded shutdown returning `true` if the worker exited and joined cleanly within `timeout`,
     /// or `false` if it timed out and was quarantined fail-closed without blocking indefinitely.
     pub fn shutdown_with_timeout(&self, timeout: Duration) -> bool {
-        if let Ok(mut tx_guard) = self.state.tx.lock() {
-            let _ = tx_guard.take();
-        }
+        self.wait_shutdown_until(Instant::now() + timeout)
+    }
+
+    /// Bounded shutdown sharing a caller-owned deadline.
+    pub fn wait_shutdown_until(&self, deadline: Instant) -> bool {
+        self.begin_shutdown();
         let is_same_thread = self
             .state
             .join
@@ -180,7 +268,6 @@ impl StoreWorkerHandle {
             return false;
         }
 
-        let deadline = Instant::now() + timeout;
         let exited = match self.state.done_lock.lock() {
             Ok(mut done) => {
                 let mut finished = *done;
@@ -226,6 +313,25 @@ impl Drop for StoreWorkerHandle {
 }
 
 impl StoreWorkerProxy {
+    /// Binds an explicit [`StoreWriteMode`] for the duration of a sign-in establish or
+    /// active-session refresh operation. Without an active mode, `save_atomic` fails closed.
+    pub fn enter_write_mode(&self, mode: StoreWriteMode) -> StoreWriteModeGuard {
+        if let Ok(mut guard) = self.state.write_mode.lock() {
+            *guard = Some(mode);
+        }
+        StoreWriteModeGuard {
+            state: Arc::clone(&self.state),
+            installed: mode,
+        }
+    }
+
+    /// Clears `write_mode` immediately (e.g. on `cancel_sign_in`, `logout`, `close`).
+    pub fn clear_write_mode(&self) {
+        if let Ok(mut guard) = self.state.write_mode.lock() {
+            *guard = None;
+        }
+    }
+
     fn dispatch<T, F>(
         &self,
         build: F,
@@ -260,12 +366,43 @@ impl SessionStore for StoreWorkerProxy {
         if self.state.quarantined.load(Ordering::Acquire) {
             return Err(SessionStoreError::WriteFailed);
         }
+        let mode = self
+            .state
+            .write_mode
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .ok_or(SessionStoreError::WriteFailed)?;
         let cloned = record
             .try_clone()
             .map_err(|_| SessionStoreError::WriteFailed)?;
+        let (reply_tx, reply_rx) = mpsc::sync_channel::<Result<(), SessionStoreError>>(1);
+        let cmd = match mode {
+            StoreWriteMode::InitialAttempt { attempt_id } => {
+                if attempt_id == 0 || cloned.generation == 0 {
+                    return Err(SessionStoreError::WriteFailed);
+                }
+                StoreCommand::SaveInitialForAttempt {
+                    attempt_id,
+                    record: cloned,
+                    reply: reply_tx,
+                }
+            }
+            StoreWriteMode::ActiveRefresh {
+                expected_generation,
+            } => {
+                if expected_generation == 0 || cloned.generation != expected_generation {
+                    return Err(SessionStoreError::WriteFailed);
+                }
+                StoreCommand::SaveActiveRefresh {
+                    expected_generation,
+                    record: cloned,
+                    reply: reply_tx,
+                }
+            }
+        };
         // If dispatch fails before sending (queue full / worker closed), no replace happened -> WriteFailed.
         // If reply channel disconnects after send, commit outcome is uncertain -> CommitUncertain.
-        let (reply_tx, reply_rx) = mpsc::sync_channel::<Result<(), SessionStoreError>>(1);
         {
             let guard = self
                 .state
@@ -275,10 +412,7 @@ impl SessionStore for StoreWorkerProxy {
             let Some(tx) = guard.as_ref() else {
                 return Err(SessionStoreError::WriteFailed);
             };
-            match tx.try_send(StoreCommand::SaveAtomic {
-                record: cloned,
-                reply: reply_tx,
-            }) {
+            match tx.try_send(cmd) {
                 Ok(()) => {}
                 Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
                     return Err(SessionStoreError::WriteFailed);
@@ -332,7 +466,25 @@ impl<S: SessionStore + 'static> SessionStoreBackendAdapter<S> {
 }
 
 impl<S: SessionStore + 'static> StoreBackend for SessionStoreBackendAdapter<S> {
-    fn save_atomic(&mut self, record: &StoredSessionRecord) -> Result<(), SessionStoreError> {
+    fn save_atomic_for_attempt(
+        &mut self,
+        attempt_id: u64,
+        record: &StoredSessionRecord,
+    ) -> Result<(), SessionStoreError> {
+        if attempt_id == 0 || record.generation == 0 {
+            return Err(SessionStoreError::WriteFailed);
+        }
+        self.inner.save_atomic(record)
+    }
+
+    fn save_active_refresh(
+        &mut self,
+        expected_generation: u64,
+        record: &StoredSessionRecord,
+    ) -> Result<(), SessionStoreError> {
+        if expected_generation == 0 || record.generation != expected_generation {
+            return Err(SessionStoreError::WriteFailed);
+        }
         self.inner.save_atomic(record)
     }
 

@@ -9,8 +9,8 @@ use icloud_transport::CancellationToken;
 
 use crate::error::{BridgeErrorCode, BridgeErrorDto};
 use crate::protocol::{
-    MAX_AUTH_ATTEMPTS_PER_BRIDGE, MAX_CANCELLATION_HANDLES_PER_BRIDGE, MediaVariantDto,
-    OpaqueAuthAttemptHandleDto, OpaqueMediaHandleDto,
+    MAX_CANCELLATION_HANDLES_PER_BRIDGE, MediaVariantDto, OpaqueAuthAttemptHandleDto,
+    OpaqueMediaHandleDto,
 };
 
 thread_local! {
@@ -50,75 +50,130 @@ pub fn ensure_not_reentrant() -> Result<(), BridgeErrorDto> {
     Ok(())
 }
 
-/// Bounded per-owner table mapping opaque wire 2FA attempt handles to real `AuthAttemptId`s.
+/// Maximum number of distinct historical `store_attempt_id`s tracked per bridge to prevent
+/// attempt-ID reuse without unbounded memory growth.
+const MAX_USED_STORE_ATTEMPTS_PER_BRIDGE: usize = 4_096;
+
+struct ActiveAttemptEntry {
+    store_attempt_id: u64,
+    session_generation: u64,
+    facade_attempt_id: Option<AuthAttemptId>,
+}
+
+/// Bounded per-owner table binding a single authoritative Secure `store_attempt_id` across
+/// the entire `begin_sign_in -> 2FA (SMS/verify) -> saveAtomicForAttempt / cancel` lifecycle.
+///
+/// Invariants:
+/// - Rust NEVER invents its own attempt ID; `store_attempt_id` comes strictly from the caller /
+///   Secure coordinator (`authorizeSignInAttempt()`).
+/// - Every `store_attempt_id` is single-use: replaying a cancelled, superseded, or completed
+///   `store_attempt_id` fails closed with `Conflict` / `StaleAttempt`.
+/// - Only one attempt may be active at a time; starting B supersedes A without letting
+///   delayed A clobber B.
 pub struct AuthAttemptTable {
     owner_id: u64,
-    max_entries: usize,
-    entries: HashMap<u64, (u64, AuthAttemptId)>,
-    order: VecDeque<u64>,
+    active: Option<ActiveAttemptEntry>,
+    used_store_attempts: HashSet<u64>,
 }
 
 impl AuthAttemptTable {
     pub fn new(owner_id: u64) -> Self {
         Self {
             owner_id,
-            max_entries: MAX_AUTH_ATTEMPTS_PER_BRIDGE,
-            entries: HashMap::new(),
-            order: VecDeque::new(),
+            active: None,
+            used_store_attempts: HashSet::new(),
         }
     }
 
-    /// Registers a pending 2FA attempt bound to `(owner_id, attempt_id, session_generation)`.
-    pub fn register(
+    /// Claims a brand-new authoritative `store_attempt_id` for `begin_sign_in`.
+    /// Rejects `0` (`InvalidRequest`), any previously used ID (`Conflict`), or saturation (`QueueFull`).
+    pub fn claim_store_attempt(
         &mut self,
+        store_attempt_id: u64,
         session_generation: u64,
-        attempt_id: AuthAttemptId,
-    ) -> OpaqueAuthAttemptHandleDto {
-        let raw_id = attempt_id.as_u64();
-        if !self.entries.contains_key(&raw_id) {
-            while self.entries.len() >= self.max_entries {
-                if let Some(oldest) = self.order.pop_front() {
-                    self.entries.remove(&oldest);
-                } else {
-                    break;
-                }
-            }
-            self.order.push_back(raw_id);
+    ) -> Result<(), BridgeErrorDto> {
+        if store_attempt_id == 0 {
+            return Err(BridgeErrorDto::simple(BridgeErrorCode::InvalidRequest));
         }
-        self.entries
-            .insert(raw_id, (session_generation, attempt_id));
-        OpaqueAuthAttemptHandleDto {
-            owner_id: self.owner_id,
-            attempt_id: raw_id,
+        if self.used_store_attempts.contains(&store_attempt_id) {
+            return Err(BridgeErrorDto::simple(BridgeErrorCode::Conflict));
+        }
+        if self.used_store_attempts.len() >= MAX_USED_STORE_ATTEMPTS_PER_BRIDGE {
+            return Err(BridgeErrorDto::simple(BridgeErrorCode::QueueFull));
+        }
+        self.used_store_attempts.insert(store_attempt_id);
+        self.active = Some(ActiveAttemptEntry {
+            store_attempt_id,
             session_generation,
-        }
+            facade_attempt_id: None,
+        });
+        Ok(())
     }
 
-    /// Validates owner, generation, and liveness, returning the real `AuthAttemptId`.
+    /// Binds `facade_attempt_id` ONLY if `store_attempt_id` is still the active attempt.
+    /// If A was cancelled or superseded by B while in flight, fails closed with `Cancelled`
+    /// without disturbing B.
+    pub fn bind_facade_attempt(
+        &mut self,
+        store_attempt_id: u64,
+        session_generation: u64,
+        facade_attempt_id: AuthAttemptId,
+    ) -> Result<OpaqueAuthAttemptHandleDto, BridgeErrorDto> {
+        let Some(active) = self.active.as_mut() else {
+            return Err(BridgeErrorDto::simple(BridgeErrorCode::Cancelled));
+        };
+        if active.store_attempt_id != store_attempt_id {
+            return Err(BridgeErrorDto::simple(BridgeErrorCode::Cancelled));
+        }
+        active.session_generation = session_generation;
+        active.facade_attempt_id = Some(facade_attempt_id);
+        Ok(OpaqueAuthAttemptHandleDto {
+            owner_id: self.owner_id,
+            attempt_id: store_attempt_id,
+            session_generation,
+        })
+    }
+
+    /// Validates owner, generation, and liveness, returning `(store_attempt_id, facade_attempt_id)`.
     pub fn resolve(
         &self,
         handle: OpaqueAuthAttemptHandleDto,
         current_generation: u64,
-    ) -> Result<AuthAttemptId, BridgeErrorDto> {
+    ) -> Result<(u64, AuthAttemptId), BridgeErrorDto> {
         if handle.owner_id != self.owner_id {
             return Err(BridgeErrorDto::simple(BridgeErrorCode::InvalidHandle));
         }
-        let Some(&(stored_gen, attempt_id)) = self.entries.get(&handle.attempt_id) else {
+        let Some(active) = self.active.as_ref() else {
             return Err(BridgeErrorDto::simple(BridgeErrorCode::StaleAttempt));
         };
-        if stored_gen != handle.session_generation || stored_gen != current_generation {
+        if active.store_attempt_id != handle.attempt_id
+            || active.session_generation != handle.session_generation
+            || active.session_generation != current_generation
+        {
             return Err(BridgeErrorDto::simple(BridgeErrorCode::StaleAttempt));
         }
-        Ok(attempt_id)
+        let Some(facade_id) = active.facade_attempt_id else {
+            return Err(BridgeErrorDto::simple(BridgeErrorCode::StaleAttempt));
+        };
+        Ok((active.store_attempt_id, facade_id))
     }
 
-    pub fn remove(&mut self, attempt_id: u64) {
-        self.entries.remove(&attempt_id);
+    /// Clears the active attempt ONLY if it still matches `store_attempt_id` (never clobbers B).
+    /// `store_attempt_id` remains permanently in `used_store_attempts` to prevent reuse.
+    pub fn clear_active_if_matching(&mut self, store_attempt_id: u64) {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|a| a.store_attempt_id == store_attempt_id)
+        {
+            self.active = None;
+        }
     }
 
+    /// Clears any active attempt (e.g. on `cancel_sign_in`, `logout`, `retry_cleanup`, `close`),
+    /// preserving `used_store_attempts` so previously used IDs can never be replayed.
     pub fn clear(&mut self) {
-        self.entries.clear();
-        self.order.clear();
+        self.active = None;
     }
 }
 
@@ -202,14 +257,15 @@ impl MediaHandleTable {
 }
 
 /// Bounded per-owner registry of in-flight operation cancellation tokens with a
-/// pending-cancellation handshake that closes the race when `cancel_operation(op_id)`
-/// arrives before `register(op_id)`.
+/// fail-closed pending-cancellation handshake that NEVER silently evicts an already-confirmed
+/// cancellation and rejects replayed `op_id`s.
 pub struct OperationTable {
     closed: bool,
     max_entries: usize,
     active: HashMap<u64, CancellationToken>,
     pending_cancellations: HashSet<u64>,
-    pending_order: VecDeque<u64>,
+    contiguous_completed_watermark: u64,
+    completed_above_watermark: HashSet<u64>,
 }
 
 impl OperationTable {
@@ -219,7 +275,27 @@ impl OperationTable {
             max_entries: MAX_CANCELLATION_HANDLES_PER_BRIDGE,
             active: HashMap::new(),
             pending_cancellations: HashSet::new(),
-            pending_order: VecDeque::new(),
+            contiguous_completed_watermark: 0,
+            completed_above_watermark: HashSet::new(),
+        }
+    }
+
+    fn is_completed(&self, op_id: u64) -> bool {
+        op_id <= self.contiguous_completed_watermark
+            || self.completed_above_watermark.contains(&op_id)
+    }
+
+    fn mark_completed(&mut self, op_id: u64) {
+        if op_id == 0 || self.is_completed(op_id) {
+            return;
+        }
+        self.completed_above_watermark.insert(op_id);
+        while let Some(next) = self.contiguous_completed_watermark.checked_add(1) {
+            if self.completed_above_watermark.remove(&next) {
+                self.contiguous_completed_watermark = next;
+            } else {
+                break;
+            }
         }
     }
 
@@ -230,13 +306,16 @@ impl OperationTable {
         if op_id == 0 {
             return Err(BridgeErrorDto::simple(BridgeErrorCode::InvalidRequest));
         }
-        if self.pending_cancellations.remove(&op_id) {
-            return Err(BridgeErrorDto::simple(BridgeErrorCode::Cancelled));
-        }
-        if self.active.contains_key(&op_id) {
+        if self.is_completed(op_id) || self.active.contains_key(&op_id) {
             return Err(BridgeErrorDto::simple(BridgeErrorCode::Conflict));
         }
-        if self.active.len() >= self.max_entries {
+        if self.pending_cancellations.remove(&op_id) {
+            self.mark_completed(op_id);
+            return Err(BridgeErrorDto::simple(BridgeErrorCode::Cancelled));
+        }
+        if self.active.len() >= self.max_entries
+            || self.completed_above_watermark.len() >= self.max_entries.saturating_mul(4)
+        {
             return Err(BridgeErrorDto::simple(BridgeErrorCode::QueueFull));
         }
         let token = CancellationToken::new();
@@ -244,35 +323,48 @@ impl OperationTable {
         Ok(token)
     }
 
-    pub fn cancel(&mut self, op_id: u64) -> bool {
-        if self.closed || op_id == 0 {
-            return false;
+    /// Signals cancellation for `op_id`.
+    ///
+    /// - Active op -> cancels its token and returns `Ok(true)`.
+    /// - Already-pending op -> idempotent `Ok(true)`.
+    /// - Already-completed op -> late cancel returns `Ok(false)` without consuming a pending slot.
+    /// - Closed table -> returns `Err(HandleClosed)`.
+    /// - Pending table at capacity -> fails closed with `Err(QueueFull)` (never evicts an
+    ///   already-acknowledged cancellation).
+    pub fn cancel(&mut self, op_id: u64) -> Result<bool, BridgeErrorDto> {
+        if self.closed {
+            return Err(BridgeErrorDto::simple(BridgeErrorCode::HandleClosed));
+        }
+        if op_id == 0 {
+            return Err(BridgeErrorDto::simple(BridgeErrorCode::InvalidRequest));
         }
         if let Some(token) = self.active.get(&op_id) {
             token.cancel();
-            return true;
+            return Ok(true);
         }
-        if self.pending_cancellations.insert(op_id) {
-            while self.pending_order.len() >= self.max_entries {
-                if let Some(oldest) = self.pending_order.pop_front() {
-                    self.pending_cancellations.remove(&oldest);
-                } else {
-                    break;
-                }
-            }
-            self.pending_order.push_back(op_id);
+        if self.pending_cancellations.contains(&op_id) {
+            return Ok(true);
         }
-        true
+        if self.is_completed(op_id) {
+            return Ok(false);
+        }
+        if self.pending_cancellations.len() >= self.max_entries {
+            return Err(BridgeErrorDto::simple(BridgeErrorCode::QueueFull));
+        }
+        self.pending_cancellations.insert(op_id);
+        Ok(true)
     }
 
     pub fn remove(&mut self, op_id: u64) {
-        self.active.remove(&op_id);
+        if self.active.remove(&op_id).is_some() {
+            self.mark_completed(op_id);
+        }
     }
 
     pub fn close_and_cancel_all(&mut self) {
         self.closed = true;
         self.pending_cancellations.clear();
-        self.pending_order.clear();
+        self.completed_above_watermark.clear();
         for (_, token) in self.active.drain() {
             token.cancel();
         }

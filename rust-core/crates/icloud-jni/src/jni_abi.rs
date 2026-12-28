@@ -363,7 +363,8 @@ const MAX_LOAD_FRAME_BYTES: usize =
 struct JniSessionStoreBackend {
     vm: *mut JavaVm,
     callback_global_ref: JObject,
-    mid_save_atomic: JMethodId,
+    mid_save_atomic_for_attempt: JMethodId,
+    mid_save_active_refresh: JMethodId,
     mid_load: JMethodId,
     mid_mark_cleanup_pending: JMethodId,
     mid_complete_cleanup: JMethodId,
@@ -402,7 +403,10 @@ impl JniSessionStoreBackend {
             return Err(BridgeErrorDto::simple(BridgeErrorCode::CallbackFailed));
         }
 
-        let mid_save_atomic = unsafe { resolve_method(env, f, cls, c"saveAtomic", c"(IJ[B[B[B)I") };
+        let mid_save_atomic_for_attempt =
+            unsafe { resolve_method(env, f, cls, c"saveAtomicForAttempt", c"(JIJ[B[B[B)I") };
+        let mid_save_active_refresh =
+            unsafe { resolve_method(env, f, cls, c"saveActiveRefresh", c"(JI[B[B[B)I") };
         let mid_load = unsafe { resolve_method(env, f, cls, c"load", c"()[B") };
         let mid_mark_cleanup_pending =
             unsafe { resolve_method(env, f, cls, c"markCleanupPending", c"()I") };
@@ -414,13 +418,15 @@ impl JniSessionStoreBackend {
         unsafe { (f.delete_local_ref)(env, cls) };
 
         let (
-            Ok(mid_save_atomic),
+            Ok(mid_save_atomic_for_attempt),
+            Ok(mid_save_active_refresh),
             Ok(mid_load),
             Ok(mid_mark_cleanup_pending),
             Ok(mid_complete_cleanup),
             Ok(mid_is_cleanup_pending),
         ) = (
-            mid_save_atomic,
+            mid_save_atomic_for_attempt,
+            mid_save_active_refresh,
             mid_load,
             mid_mark_cleanup_pending,
             mid_complete_cleanup,
@@ -438,7 +444,8 @@ impl JniSessionStoreBackend {
         Ok(Self {
             vm,
             callback_global_ref: global_ref,
-            mid_save_atomic,
+            mid_save_atomic_for_attempt,
+            mid_save_active_refresh,
             mid_load,
             mid_mark_cleanup_pending,
             mid_complete_cleanup,
@@ -500,31 +507,20 @@ impl JniSessionStoreBackend {
         }
         self.attached_env = ptr::null_mut();
     }
-}
 
-impl Drop for JniSessionStoreBackend {
-    fn drop(&mut self) {
-        self.cleanup_jni_refs();
-    }
-}
-
-impl StoreBackend for JniSessionStoreBackend {
-    fn on_worker_start(&mut self) {
-        let _ = self.ensure_attached();
-    }
-
-    fn on_worker_shutdown(&mut self) {
-        self.cleanup_jni_refs();
-    }
-
-    fn save_atomic(&mut self, record: &StoredSessionRecord) -> Result<(), SessionStoreError> {
+    fn invoke_save_callback<F>(
+        &mut self,
+        mid: JMethodId,
+        record: &StoredSessionRecord,
+        build_args: F,
+    ) -> Result<(), SessionStoreError>
+    where
+        F: FnOnce(JInt, JByteArray, JByteArray, JByteArray) -> Vec<JValue>,
+    {
         let Some(env) = self.ensure_attached() else {
             return Err(SessionStoreError::WriteFailed);
         };
         let Some(f) = (unsafe { jni_fn(env) }) else {
-            return Err(SessionStoreError::WriteFailed);
-        };
-        let Ok(generation) = JLong::try_from(record.generation) else {
             return Err(SessionStoreError::WriteFailed);
         };
         let region_code: JInt = match record.region {
@@ -560,21 +556,9 @@ impl StoreBackend for JniSessionStoreBackend {
             return Err(SessionStoreError::WriteFailed);
         }
 
-        let args = [
-            JValue { i: region_code },
-            JValue { j: generation },
-            JValue { l: dsid_arr },
-            JValue { l: cookie_arr },
-            JValue { l: client_id_arr },
-        ];
-        let status = unsafe {
-            (f.call_int_method_a)(
-                env,
-                self.callback_global_ref,
-                self.mid_save_atomic,
-                args.as_ptr(),
-            )
-        };
+        let args = build_args(region_code, dsid_arr, cookie_arr, client_id_arr);
+        let status =
+            unsafe { (f.call_int_method_a)(env, self.callback_global_ref, mid, args.as_ptr()) };
         let had_exception = unsafe { clear_exception_if_pending(env) };
         unsafe {
             zeroize_and_delete_local_byte_array(env, f, client_id_arr, cid_bytes.len());
@@ -582,7 +566,7 @@ impl StoreBackend for JniSessionStoreBackend {
             zeroize_and_delete_local_byte_array(env, f, dsid_arr, dsid_bytes.len());
         }
         if had_exception {
-            // An unhandled throwable during save_atomic leaves durability uncertain -> fail closed.
+            // An unhandled throwable during save leaves durability uncertain -> fail closed.
             return Err(SessionStoreError::CommitUncertain);
         }
         match status {
@@ -592,6 +576,72 @@ impl StoreBackend for JniSessionStoreBackend {
             STORE_STATUS_CLEANUP_FAILED => Err(SessionStoreError::CleanupFailed),
             _ => Err(SessionStoreError::CommitUncertain),
         }
+    }
+}
+
+impl Drop for JniSessionStoreBackend {
+    fn drop(&mut self) {
+        self.cleanup_jni_refs();
+    }
+}
+
+impl StoreBackend for JniSessionStoreBackend {
+    fn on_worker_start(&mut self) {
+        let _ = self.ensure_attached();
+    }
+
+    fn on_worker_shutdown(&mut self) {
+        self.cleanup_jni_refs();
+    }
+
+    fn save_atomic_for_attempt(
+        &mut self,
+        attempt_id: u64,
+        record: &StoredSessionRecord,
+    ) -> Result<(), SessionStoreError> {
+        if attempt_id == 0 || record.generation == 0 {
+            return Err(SessionStoreError::WriteFailed);
+        }
+        let Ok(attempt_jlong) = JLong::try_from(attempt_id) else {
+            return Err(SessionStoreError::WriteFailed);
+        };
+        let Ok(generation) = JLong::try_from(record.generation) else {
+            return Err(SessionStoreError::WriteFailed);
+        };
+        let mid = self.mid_save_atomic_for_attempt;
+        self.invoke_save_callback(mid, record, |region_code, dsid_arr, cookie_arr, cid_arr| {
+            vec![
+                JValue { j: attempt_jlong },
+                JValue { i: region_code },
+                JValue { j: generation },
+                JValue { l: dsid_arr },
+                JValue { l: cookie_arr },
+                JValue { l: cid_arr },
+            ]
+        })
+    }
+
+    fn save_active_refresh(
+        &mut self,
+        expected_generation: u64,
+        record: &StoredSessionRecord,
+    ) -> Result<(), SessionStoreError> {
+        if expected_generation == 0 || record.generation != expected_generation {
+            return Err(SessionStoreError::WriteFailed);
+        }
+        let Ok(gen_jlong) = JLong::try_from(expected_generation) else {
+            return Err(SessionStoreError::WriteFailed);
+        };
+        let mid = self.mid_save_active_refresh;
+        self.invoke_save_callback(mid, record, |region_code, dsid_arr, cookie_arr, cid_arr| {
+            vec![
+                JValue { j: gen_jlong },
+                JValue { i: region_code },
+                JValue { l: dsid_arr },
+                JValue { l: cookie_arr },
+                JValue { l: cid_arr },
+            ]
+        })
     }
 
     fn load(&mut self) -> Result<Option<StoredSessionRecord>, SessionStoreError> {

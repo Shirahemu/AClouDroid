@@ -4,6 +4,8 @@
 }
 
 -keep interface app.acloudroid.suite.jnibridge.SessionStoreNativeCallback {
+    public int saveAtomicForAttempt(long, int, long, byte[], byte[], byte[]);
+    public int saveActiveRefresh(long, int, byte[], byte[], byte[]);
     public int saveAtomic(int, long, byte[], byte[], byte[]);
     public byte[] load();
     public int markCleanupPending();
@@ -12,6 +14,8 @@
 }
 
 -keep class * implements app.acloudroid.suite.jnibridge.SessionStoreNativeCallback {
+    public int saveAtomicForAttempt(long, int, long, byte[], byte[], byte[]);
+    public int saveActiveRefresh(long, int, byte[], byte[], byte[]);
     public int saveAtomic(int, long, byte[], byte[], byte[]);
     public byte[] load();
     public int markCleanupPending();
