@@ -1019,6 +1019,195 @@ class AndroidKeystoreSessionStoreJvmTest {
         assertFalse(fakeB.hasKey())
     }
 
+    @Test
+    fun coldStartCleanupGateStartsClosedEvenWithCiphertextWithoutMarkerAndSerializesRecovery() {
+        val dir = tempFolder.newFolder()
+        val fakeKeystore = JvmFakeKeystoreAeadProvider()
+        val faultOps = FaultInjectingFileStorageOps()
+        val store = newStore(dir = dir, fakeKeystore = fakeKeystore, fileOps = faultOps)
+
+        // Persist valid ciphertext with NO cleanup.pending and NO commit.intent.
+        syntheticRecord(generation = 1L).use { rec ->
+            assertEquals(SessionStoreResult.Success(Unit), store.saveAtomic(rec))
+        }
+        assertEquals(SessionStoreResult.Success(false), store.isCleanupPending())
+        assertTrue(File(dir, AndroidKeystoreSessionStore.SESSION_FILE_NAME).isFile)
+        assertFalse(File(dir, AndroidKeystoreSessionStore.CLEANUP_MARKER_FILE_NAME).exists())
+
+        // Fresh cold-start gate MUST start closed BEFORE prepareForFreshSignIn is ever called.
+        CanonicalScopeRegistry.clearInProcessQuarantine(dir)
+        val coldStartStore = newStore(dir = dir, fakeKeystore = fakeKeystore, fileOps = faultOps)
+        val gate = ColdStartCleanupGate(coldStartStore)
+        assertEquals(
+            "Gate must start closed before prepareForFreshSignIn even with ciphertext and no marker",
+            SessionStoreResult.Success(false),
+            gate.isSignInAllowed(),
+        )
+
+        // Failed prepareForFreshSignIn keeps the gate closed.
+        fakeKeystore.unavailable = true
+        assertEquals(SessionStoreResult.Failure(SessionStoreError.CLEANUP_FAILED), gate.prepareForFreshSignIn())
+        assertEquals(SessionStoreResult.Success(false), gate.isSignInAllowed())
+
+        // Successful retryCleanup opens the gate after verified full cleanup.
+        fakeKeystore.unavailable = false
+        assertEquals(SessionStoreResult.Success(Unit), gate.retryCleanup())
+        assertEquals(SessionStoreResult.Success(true), gate.isSignInAllowed())
+        assertFalse(fakeKeystore.hasKeyUnchecked())
+        assertFalse(File(dir, AndroidKeystoreSessionStore.SESSION_FILE_NAME).exists())
+        assertFalse(File(dir, AndroidKeystoreSessionStore.CLEANUP_MARKER_FILE_NAME).exists())
+
+        // Calling retryCleanup directly without prepareForFreshSignIn (UI-order independent) also works.
+        syntheticRecord(generation = 2L).use { rec ->
+            assertEquals(SessionStoreResult.Success(Unit), coldStartStore.saveAtomic(rec))
+        }
+        val secondGate = ColdStartCleanupGate(coldStartStore)
+        assertEquals(SessionStoreResult.Success(false), secondGate.isSignInAllowed())
+        assertEquals(SessionStoreResult.Success(Unit), secondGate.retryCleanup())
+        assertEquals(SessionStoreResult.Success(true), secondGate.isSignInAllowed())
+        assertFalse(fakeKeystore.hasKeyUnchecked())
+        assertFalse(File(dir, AndroidKeystoreSessionStore.SESSION_FILE_NAME).exists())
+    }
+
+    @Test
+    fun markCleanupPendingAndCompleteCleanupIndependentlyDestroyKeyOnMarkerOrDeleteFailure() {
+        // Subcase A: markCleanupPending fails on pre-rename marker write AND best-effort delete fails ->
+        // key MUST still be destroyed independently; fresh instance after process death fails closed.
+        val dirA = tempFolder.newFolder()
+        val fakeA = JvmFakeKeystoreAeadProvider()
+        val opsA = FaultInjectingFileStorageOps()
+        val storeA = newStore(dir = dirA, fakeKeystore = fakeA, fileOps = opsA)
+        syntheticRecord(generation = 1L).use { rec ->
+            assertEquals(SessionStoreResult.Success(Unit), storeA.saveAtomic(rec))
+        }
+        opsA.failWriteBeforeRenameForFileName = AndroidKeystoreSessionStore.CLEANUP_MARKER_FILE_NAME
+        opsA.failQuarantineDelete = true
+        assertEquals(SessionStoreResult.Failure(SessionStoreError.CLEANUP_FAILED), storeA.markCleanupPending())
+        assertFalse("markCleanupPending failure must independently destroy Keystore key", fakeA.hasKeyUnchecked())
+
+        CanonicalScopeRegistry.clearInProcessQuarantine(dirA)
+        val restartedA = newStore(dir = dirA, fakeKeystore = fakeA, fileOps = opsA)
+        assertEquals(SessionStoreResult.Failure(SessionStoreError.READ_FAILED), restartedA.load())
+        assertFalse("load() must never recreate a destroyed key", fakeA.hasKeyUnchecked())
+
+        // Subcase B: markCleanupPending fails on post-rename marker fsync AND best-effort delete fails ->
+        // key is independently destroyed AND cleanup.pending survives restart.
+        val dirB = tempFolder.newFolder()
+        val fakeB = JvmFakeKeystoreAeadProvider()
+        val opsB = FaultInjectingFileStorageOps()
+        val storeB = newStore(dir = dirB, fakeKeystore = fakeB, fileOps = opsB)
+        syntheticRecord(generation = 1L).use { rec ->
+            assertEquals(SessionStoreResult.Success(Unit), storeB.saveAtomic(rec))
+        }
+        opsB.failPostRenameFsyncForFileName = AndroidKeystoreSessionStore.CLEANUP_MARKER_FILE_NAME
+        opsB.failQuarantineDelete = true
+        assertEquals(SessionStoreResult.Failure(SessionStoreError.CLEANUP_FAILED), storeB.markCleanupPending())
+        assertFalse("Post-rename markCleanupPending failure must independently destroy key", fakeB.hasKeyUnchecked())
+
+        CanonicalScopeRegistry.clearInProcessQuarantine(dirB)
+        val restartedB = newStore(dir = dirB, fakeKeystore = fakeB, fileOps = opsB)
+        assertEquals(SessionStoreResult.Success(true), restartedB.isCleanupPending())
+        assertEquals(SessionStoreResult.Success(null), restartedB.load())
+
+        // Subcase C: completeCleanup fails on marker write AND ciphertext deletion -> key still destroyed.
+        val dirC = tempFolder.newFolder()
+        val fakeC = JvmFakeKeystoreAeadProvider()
+        val opsC = FaultInjectingFileStorageOps()
+        val storeC = newStore(dir = dirC, fakeKeystore = fakeC, fileOps = opsC)
+        syntheticRecord(generation = 1L).use { rec ->
+            assertEquals(SessionStoreResult.Success(Unit), storeC.saveAtomic(rec))
+        }
+        opsC.failWriteBeforeRenameForFileName = AndroidKeystoreSessionStore.CLEANUP_MARKER_FILE_NAME
+        opsC.failQuarantineDelete = true
+        assertEquals(SessionStoreResult.Failure(SessionStoreError.CLEANUP_FAILED), storeC.completeCleanup())
+        assertFalse("completeCleanup marker failure must independently destroy key", fakeC.hasKeyUnchecked())
+
+        CanonicalScopeRegistry.clearInProcessQuarantine(dirC)
+        val restartedC = newStore(dir = dirC, fakeKeystore = fakeC, fileOps = opsC)
+        assertEquals(SessionStoreResult.Failure(SessionStoreError.READ_FAILED), restartedC.load())
+        assertFalse(fakeC.hasKeyUnchecked())
+
+        // Subcase D: completeCleanup fails on ciphertext delete -> key still destroyed independently.
+        val dirD = tempFolder.newFolder()
+        val fakeD = JvmFakeKeystoreAeadProvider()
+        val opsD = FaultInjectingFileStorageOps()
+        val storeD = newStore(dir = dirD, fakeKeystore = fakeD, fileOps = opsD)
+        syntheticRecord(generation = 1L).use { rec ->
+            assertEquals(SessionStoreResult.Success(Unit), storeD.saveAtomic(rec))
+        }
+        opsD.failDeleteForFileName = AndroidKeystoreSessionStore.SESSION_FILE_NAME
+        opsD.failQuarantineDelete = true
+        assertEquals(SessionStoreResult.Failure(SessionStoreError.CLEANUP_FAILED), storeD.completeCleanup())
+        assertFalse("completeCleanup delete failure must independently destroy key", fakeD.hasKeyUnchecked())
+
+        // Subcase E: All persistent barriers fail (marker write + file delete + key delete) in completeCleanup ->
+        // cold-start gate after simulated process death blocks sign-in until verified cleanup succeeds.
+        val dirE = tempFolder.newFolder()
+        val fakeE = JvmFakeKeystoreAeadProvider()
+        val opsE = FaultInjectingFileStorageOps()
+        val storeE = newStore(dir = dirE, fakeKeystore = fakeE, fileOps = opsE)
+        syntheticRecord(generation = 1L).use { rec ->
+            assertEquals(SessionStoreResult.Success(Unit), storeE.saveAtomic(rec))
+        }
+        opsE.failWriteBeforeRenameForFileName = AndroidKeystoreSessionStore.CLEANUP_MARKER_FILE_NAME
+        opsE.failQuarantineDelete = true
+        fakeE.failNextDelete = true
+        assertEquals(SessionStoreResult.Failure(SessionStoreError.CLEANUP_FAILED), storeE.completeCleanup())
+        assertTrue(fakeE.hasKeyUnchecked())
+
+        opsE.failQuarantineDelete = false
+        CanonicalScopeRegistry.clearInProcessQuarantine(dirE)
+        val restartedE = newStore(dir = dirE, fakeKeystore = fakeE, fileOps = opsE)
+        val gateE = ColdStartCleanupGate(restartedE)
+        assertEquals(SessionStoreResult.Success(false), gateE.isSignInAllowed())
+        assertEquals(SessionStoreResult.Success(Unit), gateE.prepareForFreshSignIn())
+        assertEquals(SessionStoreResult.Success(true), gateE.isSignInAllowed())
+        assertFalse(fakeE.hasKeyUnchecked())
+        assertFalse(File(dirE, AndroidKeystoreSessionStore.SESSION_FILE_NAME).exists())
+    }
+
+    @Test
+    fun saveAtomicPostBlockProcessLockFailurePreservesCommitBoundary() {
+        val dir = tempFolder.newFolder()
+        val fakeKeystore = JvmFakeKeystoreAeadProvider()
+        val faultOps = FaultInjectingFileStorageOps()
+        val store = newStore(dir = dir, fakeKeystore = fakeKeystore, fileOps = faultOps)
+
+        syntheticRecord(generation = 1L).use { rec ->
+            assertEquals(SessionStoreResult.Success(Unit), store.saveAtomic(rec))
+        }
+
+        // 1. Pre-block process lock open failure -> proven no-commit -> WRITE_FAILED, gen 1 intact.
+        faultOps.failNextPreBlockProcessLockOpen = true
+        syntheticRecord(generation = 2L).use { rec ->
+            assertEquals(SessionStoreResult.Failure(SessionStoreError.WRITE_FAILED), store.saveAtomic(rec))
+        }
+        store.load().getOrNull()!!.use { rec ->
+            assertEquals(1L, rec.generation)
+        }
+
+        // 2. Post-block process lock close failure AFTER durable replace + intent disarm ->
+        // MUST NOT be misclassified as WRITE_FAILED; committed gen 2 is preserved.
+        faultOps.failNextPostBlockProcessLockClose = true
+        syntheticRecord(generation = 2L).use { rec ->
+            assertEquals(SessionStoreResult.Success(Unit), store.saveAtomic(rec))
+        }
+        assertEquals(SessionStoreResult.Success(false), store.isCleanupPending())
+        store.load().getOrNull()!!.use { rec ->
+            assertEquals(2L, rec.generation)
+        }
+
+        // 3. Post-block process lock close failure AFTER uncertain commit ->
+        // MUST stay COMMIT_UNCERTAIN (never downgraded to WRITE_FAILED) and remain quarantined.
+        faultOps.failPostRenameFsyncForFileName = AndroidKeystoreSessionStore.SESSION_FILE_NAME
+        faultOps.failNextPostBlockProcessLockClose = true
+        syntheticRecord(generation = 3L).use { rec ->
+            assertEquals(SessionStoreResult.Failure(SessionStoreError.COMMIT_UNCERTAIN), store.saveAtomic(rec))
+        }
+        assertEquals(SessionStoreResult.Success(true), store.isCleanupPending())
+        assertFalse(fakeKeystore.hasKeyUnchecked())
+    }
+
     private fun awaitCanonicalLockContention(dir: File) {
         val deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
         while (CanonicalScopeRegistry.queueLengthFor(dir) == 0) {

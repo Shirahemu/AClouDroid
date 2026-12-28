@@ -38,7 +38,7 @@ internal interface FileStorageOps {
     fun ensureDirectory(dir: File)
 
     @Throws(IOException::class)
-    fun <T> withProcessLock(dir: File, createDirIfMissing: Boolean, block: () -> T): T
+    fun <T> withProcessLock(lockFile: File, block: () -> T): T
 
     @Throws(IOException::class)
     fun writeStagingFileDurable(dir: File, tempFile: File, bytes: ByteArray)
@@ -132,18 +132,11 @@ internal open class PosixFileStorageOps : FileStorageOps {
         }
     }
 
-    override fun <T> withProcessLock(dir: File, createDirIfMissing: Boolean, block: () -> T): T {
-        if (createDirIfMissing) {
-            ensureDirectory(dir)
-        } else {
-            when (probeDirectory(dir)) {
-                DirPresence.ABSENT -> return block()
-                DirPresence.NON_DIRECTORY -> throw IOException("Storage path is not a directory")
-                DirPresence.DIRECTORY -> Unit
-            }
+    override fun <T> withProcessLock(lockFile: File, block: () -> T): T {
+        val parent = lockFile.parentFile
+        if (parent != null && probeDirectory(parent) != DirPresence.DIRECTORY) {
+            throw IOException("Lock file parent directory is unavailable")
         }
-
-        val lockFile = File(dir, LOCK_FILE_NAME)
         val lockPath = lockFile.toPath()
         if (probe(lockFile) == FilePresence.NON_REGULAR_ENTRY) {
             throw IOException("Store lock path is not a regular file")
@@ -363,6 +356,10 @@ internal open class PosixFileStorageOps : FileStorageOps {
             )
             if (attrs.isRegularFile) FilePresence.REGULAR_FILE else FilePresence.NON_REGULAR_ENTRY
         } catch (_: NoSuchFileException) {
+            val parent = path.parent
+            if (parent != null && probeDirectoryPath(parent) == DirPresence.NON_DIRECTORY) {
+                throw IOException("Parent path is not a directory")
+            }
             FilePresence.ABSENT
         } catch (e: IOException) {
             throw e
@@ -380,6 +377,24 @@ internal open class PosixFileStorageOps : FileStorageOps {
             )
             if (attrs.isDirectory) DirPresence.DIRECTORY else DirPresence.NON_DIRECTORY
         } catch (_: NoSuchFileException) {
+            // On POSIX/OpenJDK, ENOTDIR on an ancestor can also surface as NoSuchFileException.
+            // Verify that the nearest existing ancestor is actually a directory before reporting ABSENT.
+            var ancestor: Path? = path.parent
+            while (ancestor != null) {
+                try {
+                    val parentAttrs = Files.readAttributes(
+                        ancestor,
+                        BasicFileAttributes::class.java,
+                        LinkOption.NOFOLLOW_LINKS,
+                    )
+                    if (!parentAttrs.isDirectory) {
+                        throw IOException("Ancestor path is not a directory")
+                    }
+                    break
+                } catch (_: NoSuchFileException) {
+                    ancestor = ancestor.parent
+                }
+            }
             DirPresence.ABSENT
         } catch (e: IOException) {
             throw e

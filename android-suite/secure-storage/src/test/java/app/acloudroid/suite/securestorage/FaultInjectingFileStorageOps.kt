@@ -26,6 +26,8 @@ internal class FaultInjectingFileStorageOps : PosixFileStorageOps() {
     @Volatile var failPostRenameFsyncForFileName: String? = null
     @Volatile var failQuarantineMarkerWrite: Boolean = false
     @Volatile var failQuarantineDelete: Boolean = false
+    @Volatile var failNextPreBlockProcessLockOpen: Boolean = false
+    @Volatile var failNextPostBlockProcessLockClose: Boolean = false
 
     @Volatile var onBeforeReplaceAtomic: ((targetFile: File) -> Unit)? = null
     @Volatile var onAfterWriteAtomic: ((targetFile: File) -> Unit)? = null
@@ -34,6 +36,19 @@ internal class FaultInjectingFileStorageOps : PosixFileStorageOps() {
     val replaceCountForSessionFile: AtomicInteger = AtomicInteger(0)
 
     @Volatile private var currentReplaceTargetName: String? = null
+
+    override fun <T> withProcessLock(lockFile: File, block: () -> T): T {
+        if (failNextPreBlockProcessLockOpen) {
+            failNextPreBlockProcessLockOpen = false
+            throw IOException("Injected pre-block process lock open failure")
+        }
+        val result = super.withProcessLock(lockFile, block)
+        if (failNextPostBlockProcessLockClose) {
+            failNextPostBlockProcessLockClose = false
+            throw IOException("Injected post-block process lock close failure")
+        }
+        return result
+    }
 
     override fun writeStagingFileDurable(dir: File, tempFile: File, bytes: ByteArray) {
         if (failNextStagingWrite) {

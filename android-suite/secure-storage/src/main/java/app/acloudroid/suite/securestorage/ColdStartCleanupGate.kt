@@ -4,41 +4,79 @@ package app.acloudroid.suite.securestorage
  * Temporary first-APK integration policy gate for cold start.
  *
  * In the first APK release, cold start does **not** restore a previously persisted session.
- * Before any new sign-in is permitted, callers invoke [prepareForFreshSignIn] to perform
- * verified durable cleanup of any prior ciphertext, intent/staging files, and Keystore key.
+ * This gate starts **closed** ([isSignInAllowed] returns `Success(false)` even if ciphertext
+ * exists on disk without a cleanup/intent marker) and opens **only** after a verified full
+ * durable cleanup succeeds via [prepareForFreshSignIn] or [retryCleanup].
  *
- * If cleanup cannot be durably confirmed, the store remains blocked in `CleanupPending`,
- * [isSignInAllowed] returns `Success(false)` (or `Failure(READ_FAILED)`), and sign-in must
- * remain disabled until [retryCleanup] returns `Success(Unit)`.
- *
- * This class provides storage-layer gating only and does not implement UI or JNI wiring.
+ * All gate operations (`prepareForFreshSignIn`, `retryCleanup`, `isSignInAllowed`) are
+ * serialized under an internal lock; any cleanup failure or subsequent pending marker leaves
+ * the gate closed. This class provides storage-layer gating only and does not implement UI
+ * or JNI wiring.
  */
 class ColdStartCleanupGate(
     private val store: SessionStore,
 ) {
+    private val gateLock = Any()
+    private var verifiedClean: Boolean = false
+
     /**
-     * Enforces verified cleanup of any prior persisted session artifacts and Keystore key
-     * on cold start before allowing a new sign-in.
+     * Enforces verified durable cleanup of any prior persisted session artifacts and Keystore
+     * key on cold start before allowing a new sign-in.
+     *
+     * Keeps the gate closed on any failure.
      */
-    fun prepareForFreshSignIn(): SessionStoreResult<Unit> {
+    fun prepareForFreshSignIn(): SessionStoreResult<Unit> = synchronized(gateLock) {
+        verifiedClean = false
         val marked = store.markCleanupPending()
         if (marked is SessionStoreResult.Failure) {
             return marked
         }
-        return store.completeCleanup()
+        val completed = store.completeCleanup()
+        if (completed is SessionStoreResult.Success) {
+            verifiedClean = true
+        }
+        completed
     }
 
     /**
-     * Retries completing a pending cold-start cleanup.
+     * Retries completing full durable cleanup of any remaining session ciphertext, intent/staging
+     * files, cleanup marker, and Keystore key alias.
+     *
+     * Keeps the gate closed on any failure.
      */
-    fun retryCleanup(): SessionStoreResult<Unit> = store.completeCleanup()
+    fun retryCleanup(): SessionStoreResult<Unit> = synchronized(gateLock) {
+        verifiedClean = false
+        val completed = store.completeCleanup()
+        if (completed is SessionStoreResult.Success) {
+            verifiedClean = true
+        }
+        completed
+    }
 
     /**
-     * Returns `Success(true)` only when no cleanup or commit-intent marker is pending.
+     * Returns `Success(true)` **only** after this gate has completed a verified full cleanup
+     * AND the store currently reports no pending cleanup/intent marker.
+     *
+     * Starts closed (`Success(false)`) on every newly constructed gate instance so callers
+     * cannot bypass cold-start cleanup by relying on UI call ordering.
      */
-    fun isSignInAllowed(): SessionStoreResult<Boolean> =
-        when (val pending = store.isCleanupPending()) {
-            is SessionStoreResult.Success -> SessionStoreResult.Success(!pending.value)
-            is SessionStoreResult.Failure -> pending
+    fun isSignInAllowed(): SessionStoreResult<Boolean> = synchronized(gateLock) {
+        if (!verifiedClean) {
+            return SessionStoreResult.Success(false)
         }
+        when (val pending = store.isCleanupPending()) {
+            is SessionStoreResult.Success -> {
+                if (pending.value) {
+                    verifiedClean = false
+                    SessionStoreResult.Success(false)
+                } else {
+                    SessionStoreResult.Success(true)
+                }
+            }
+            is SessionStoreResult.Failure -> {
+                verifiedClean = false
+                pending
+            }
+        }
+    }
 }
