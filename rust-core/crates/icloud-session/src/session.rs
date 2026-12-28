@@ -25,7 +25,7 @@
 //!   already transmitted onto the network or undo server-side side effects already processed.
 
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use bytes::Bytes;
 use icloud_policy::{RequestScope, ValidatedUrl, validate};
@@ -188,6 +188,13 @@ impl SessionState {
 struct SessionInner<C, S> {
     client: Arc<C>,
     store: Arc<S>,
+    /// Synchronizes bounded final publication (`try_commit_bound`, shared read lock)
+    /// against session lifecycle transitions (`establish`, `logout`, revocation, restore
+    /// commit, cleanup; exclusive write lock).
+    ///
+    /// Global lock order: `publish_gate` -> `state` -> `store`. Never held across `.await`,
+    /// network I/O, or streaming reads.
+    publish_gate: RwLock<()>,
     state: Mutex<SessionState>,
 }
 
@@ -299,6 +306,7 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
             inner: Arc::new(SessionInner {
                 client,
                 store,
+                publish_gate: RwLock::new(()),
                 state: Mutex::new(SessionState {
                     kind,
                     region,
@@ -363,6 +371,11 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
             return Err(SessionError::InvalidValidationResponse);
         }
 
+        let _publish_guard = self
+            .inner
+            .publish_gate
+            .write()
+            .map_err(|_| SessionError::Conflict)?;
         let mut guard = self
             .inner
             .state
@@ -539,7 +552,12 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
             return self.invalidate_stale_restore_if_current(restore_epoch, &cancel);
         }
 
-        // Single lock order (state -> store) with strict cancellation and epoch checks before commit.
+        // Single lock order (publish_gate -> state -> store) with strict cancellation and epoch checks before commit.
+        let _publish_guard = self
+            .inner
+            .publish_gate
+            .write()
+            .map_err(|_| SessionError::Conflict)?;
         let mut guard = self
             .inner
             .state
@@ -759,6 +777,11 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
         match response.status {
             200 => {}
             401 | 421 => {
+                let _publish_guard = self
+                    .inner
+                    .publish_gate
+                    .write()
+                    .map_err(|_| SessionError::Conflict)?;
                 let mut guard = self
                     .inner
                     .state
@@ -785,6 +808,11 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
             return Err(SessionError::AccountMismatch);
         }
 
+        let _publish_guard = self
+            .inner
+            .publish_gate
+            .write()
+            .map_err(|_| SessionError::Conflict)?;
         let mut guard = self
             .inner
             .state
@@ -917,6 +945,11 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
             return Err(SessionError::RegionMismatch);
         }
 
+        let _publish_guard = self
+            .inner
+            .publish_gate
+            .write()
+            .map_err(|_| SessionError::Conflict)?;
         let mut guard = self
             .inner
             .state
@@ -961,11 +994,66 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
         Ok(response)
     }
 
+    /// Atomically verifies that `binding` is still the active `(dsid, generation)` session
+    /// and `cancel` is not cancelled, then executes the bounded synchronous `publish` closure
+    /// while holding the shared `publish_gate` read lock serialized against session lifecycle
+    /// transitions (`logout`, `401`/`421` revocation, `establish`/switch, restore commit, and
+    /// cleanup).
+    ///
+    /// Guarantees linearizability of final publication relative to session transitions:
+    /// - Either `publish` runs to completion strictly *before* a concurrent transition commits,
+    /// - Or the transition commits first, `publish` is **never** invoked, and `Err(SessionError)`
+    ///   is returned so the caller can abort any staged artifact.
+    ///
+    /// # Caller Contract
+    /// `publish` is strictly for the final synchronous atomic step (e.g., atomic file rename or
+    /// in-memory handle/result publication). It must never perform network I/O, streaming reads,
+    /// or call back into [`SessionHandle`] transition methods.
+    pub fn try_commit_bound<T, E, F>(
+        &self,
+        binding: &SessionBinding,
+        cancel: &CancellationToken,
+        publish: F,
+    ) -> Result<Result<T, E>, SessionError>
+    where
+        F: FnOnce() -> Result<T, E>,
+    {
+        if cancel.is_cancelled() {
+            return Err(SessionError::Cancelled);
+        }
+
+        let _publish_guard = self
+            .inner
+            .publish_gate
+            .read()
+            .map_err(|_| SessionError::Conflict)?;
+
+        if cancel.is_cancelled() {
+            return Err(SessionError::Cancelled);
+        }
+
+        {
+            let guard = self
+                .inner
+                .state
+                .lock()
+                .map_err(|_| SessionError::Conflict)?;
+            verify_active_binding(&guard, binding)?;
+        }
+
+        Ok(publish())
+    }
+
     fn invalidate_stale_restore_if_current(
         &self,
         restore_epoch: u64,
         cancel: &CancellationToken,
     ) -> Result<SessionSummary, SessionError> {
+        let _publish_guard = self
+            .inner
+            .publish_gate
+            .write()
+            .map_err(|_| SessionError::Conflict)?;
         let mut guard = self
             .inner
             .state
@@ -1033,6 +1121,11 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
     /// 3. Completes cleanup scoped to `cleanup_epoch` via [`Self::retry_cleanup_at_epoch`].
     pub async fn logout(&self, cancel: CancellationToken) -> Result<(), SessionError> {
         let (cleanup_epoch, logout_snapshot, marker_result) = {
+            let _publish_guard = self
+                .inner
+                .publish_gate
+                .write()
+                .map_err(|_| SessionError::Conflict)?;
             let mut guard = self
                 .inner
                 .state
@@ -1105,6 +1198,11 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
     }
 
     fn retry_cleanup_at_epoch(&self, expected_epoch: Option<u64>) -> Result<(), SessionError> {
+        let _publish_guard = self
+            .inner
+            .publish_gate
+            .write()
+            .map_err(|_| SessionError::Conflict)?;
         let mut guard = self
             .inner
             .state

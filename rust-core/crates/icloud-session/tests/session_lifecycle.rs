@@ -1167,3 +1167,138 @@ async fn refresh_200_auth_deletion_revokes_and_stale_401_after_account_switch_ne
     assert_eq!(persisted.dsid.as_str(), "333333");
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn try_commit_bound_linearizes_publication_against_logout_revoke_and_switch() -> TestResult {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    #[derive(Clone, Copy)]
+    enum Transition {
+        Logout,
+        Revoke401,
+        Switch,
+    }
+
+    for transition in [
+        Transition::Logout,
+        Transition::Revoke401,
+        Transition::Switch,
+    ] {
+        let client = Arc::new(ScriptedTransport::new(match transition {
+            Transition::Logout => vec![immediate_resp(
+                200,
+                RequestScope::Session(Region::Global),
+                vec![],
+                b"{}",
+            )],
+            Transition::Revoke401 => vec![immediate_resp(
+                401,
+                RequestScope::Session(Region::Global),
+                vec![],
+                b"{}",
+            )],
+            Transition::Switch => vec![],
+        }));
+
+        let store = Arc::new(InMemorySessionStore::new());
+        let handle = SessionHandle::new(Region::Global, client, store)?;
+        handle.establish(synthetic_seed(Region::Global, "111111", "tok-1")?)?;
+        let binding = handle.active_binding().ok_or("expected active binding")?;
+
+        // Pre-cancelled token never invokes publish.
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let called_on_cancel = Arc::new(AtomicBool::new(false));
+        let called_c = Arc::clone(&called_on_cancel);
+        assert_eq!(
+            handle.try_commit_bound(&binding, &cancelled, move || -> Result<(), ()> {
+                called_c.store(true, Ordering::SeqCst);
+                Ok(())
+            }),
+            Err(SessionError::Cancelled)
+        );
+        assert!(!called_on_cancel.load(Ordering::SeqCst));
+
+        // Park inside publish() while holding publish_gate.read(); verify transition blocks
+        // until publish() finishes.
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let published = Arc::new(AtomicBool::new(false));
+        let published_c = Arc::clone(&published);
+
+        let h_pub = handle.clone();
+        let b_pub = binding.clone();
+        let pub_task = tokio::task::spawn_blocking(move || {
+            h_pub.try_commit_bound(
+                &b_pub,
+                &CancellationToken::new(),
+                move || -> Result<(), ()> {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv_timeout(Duration::from_secs(2));
+                    published_c.store(true, Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+        });
+
+        tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(2)))
+            .await??;
+
+        let h_tr = handle.clone();
+        let b_tr = binding.clone();
+        let seed_b = synthetic_seed(Region::Global, "222222", "tok-2")?;
+        let mut tr_task = tokio::spawn(async move {
+            match transition {
+                Transition::Logout => {
+                    let _ = h_tr.logout(CancellationToken::new()).await;
+                }
+                Transition::Revoke401 => {
+                    let _ = h_tr
+                        .execute_account_request(
+                            &b_tr,
+                            Method::Get,
+                            "https://p12-drivews.icloud.com/item",
+                            RequestBody::Empty,
+                            CancellationToken::new(),
+                        )
+                        .await;
+                }
+                Transition::Switch => {
+                    let _ = h_tr.establish(seed_b);
+                }
+            }
+        });
+
+        // Transition MUST wait for the in-progress publish() to finish.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut tr_task)
+                .await
+                .is_err(),
+            "session transition must not complete while try_commit_bound publish is in progress"
+        );
+        assert!(!published.load(Ordering::SeqCst));
+
+        // Release publish(); it completes strictly before the transition commits.
+        let _ = release_tx.send(());
+        assert_eq!(pub_task.await?, Ok(Ok(())));
+        assert!(published.load(Ordering::SeqCst));
+        tr_task.await?;
+
+        // Subsequent stale try_commit_bound with old binding NEVER invokes publish().
+        let stale_called = Arc::new(AtomicBool::new(false));
+        let stale_c = Arc::clone(&stale_called);
+        let stale_res = handle.try_commit_bound(
+            &binding,
+            &CancellationToken::new(),
+            move || -> Result<(), ()> {
+                stale_c.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        );
+        assert!(stale_res.is_err());
+        assert!(!stale_called.load(Ordering::SeqCst));
+    }
+
+    Ok(())
+}
