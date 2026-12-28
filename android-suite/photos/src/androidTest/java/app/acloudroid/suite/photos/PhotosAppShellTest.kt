@@ -2,7 +2,7 @@ package app.acloudroid.suite.photos
 
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
-import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
@@ -11,13 +11,20 @@ import androidx.test.platform.app.InstrumentationRegistry
 import app.acloudroid.suite.design.components.SuiteWindowSize
 import app.acloudroid.suite.photos.data.PhotosAuthStepResult
 import app.acloudroid.suite.photos.data.PhotosBackendGateway
+import app.acloudroid.suite.photos.data.PhotosIntegrationBridgeAdapter
 import app.acloudroid.suite.photos.data.PhotosLibraryLoadResult
-import app.acloudroid.suite.photos.data.SyntheticDebugPhotosBackend
+import app.acloudroid.suite.photos.data.UnwiredPhotosNativeBridgePort
+import app.acloudroid.suite.photos.data.UnwiredPhotosSessionCleanupPort
+import app.acloudroid.suite.photos.model.PhotosAlbum
+import app.acloudroid.suite.photos.model.PhotosAuthAttemptHandle
 import app.acloudroid.suite.photos.model.PhotosErrorCode
+import app.acloudroid.suite.photos.model.PhotosLibrarySnapshot
+import app.acloudroid.suite.photos.model.PhotosMediaItem
+import app.acloudroid.suite.photos.model.PhotosMediaType
 import app.acloudroid.suite.photos.model.PhotosRegion
+import app.acloudroid.suite.photos.model.PhotosStartupStorageState
 import app.acloudroid.suite.photos.state.PhotosAppController
 import app.acloudroid.suite.photos.storage.PhotosSandboxCache
-import app.acloudroid.suite.photos.ui.PhotosAppRoot
 import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -33,7 +40,7 @@ import org.junit.runner.RunWith
 class PhotosAppShellTest {
 
     @get:Rule
-    val composeRule = createComposeRule()
+    val composeRule = createAndroidComposeRule<MainActivity>()
 
     private lateinit var testCacheDir: File
     private lateinit var cache: PhotosSandboxCache
@@ -57,30 +64,15 @@ class PhotosAppShellTest {
     }
 
     @Test
-    fun compactWidthUsesBottomNavigationAndDisconnectedReleaseForbidsFakeLogin() {
-        val disconnectedBackend = object : PhotosBackendGateway {
-            override val isDebugFixtureBackend: Boolean = false
-            override suspend fun beginSignIn(
-                region: PhotosRegion,
-                accountIdentifier: String,
-                password: String,
-            ) = PhotosAuthStepResult.Failure(PhotosErrorCode.BackendUnavailable)
-
-            override suspend fun submitTwoFactorCode(
-                region: PhotosRegion,
-                code: String,
-            ) = PhotosAuthStepResult.Failure(PhotosErrorCode.BackendUnavailable)
-
-            override suspend fun signOut() = Unit
-            override suspend fun loadLibrary(
-                region: PhotosRegion,
-                onProgress: (Float?) -> Unit,
-            ) = PhotosLibraryLoadResult.Disconnected
-        }
+    fun compactWidthUsesBottomNavigationAndUnwiredShellForbidsFakeLogin() {
+        val disconnectedBackend = PhotosIntegrationBridgeAdapter(
+            nativeBridge = UnwiredPhotosNativeBridgePort,
+            sessionCleanup = UnwiredPhotosSessionCleanupPort,
+        )
         val controller = PhotosAppController(scope, disconnectedBackend, cache)
 
-        composeRule.setContent {
-            PhotosAppRoot(
+        composeRule.runOnUiThread {
+            composeRule.activity.installTestHarness(
                 controller = controller,
                 cache = cache,
                 windowSizeOverride = SuiteWindowSize.Compact,
@@ -88,6 +80,7 @@ class PhotosAppShellTest {
             )
         }
 
+        composeRule.waitForIdle()
         composeRule.onNodeWithTag("suite_navigation_bar").assertIsDisplayed()
         composeRule.onNodeWithTag("photos_gallery_disconnected").assertIsDisplayed()
 
@@ -97,12 +90,122 @@ class PhotosAppShellTest {
     }
 
     @Test
-    fun expandedWidthUsesNavigationRailAndDebugFixtureOpensGalleryViewerAndAlbums() {
-        val backend = SyntheticDebugPhotosBackend(cache, stepDelayMs = 0L, slowStepDelayMs = 50L)
-        val controller = PhotosAppController(scope, backend, cache)
+    fun uncertainColdStartEntersCleanupPendingUiAndShowsRetryControl() {
+        val uncertainBackend = object : PhotosBackendGateway {
+            override val isSignInSupported: Boolean = false
+            override val isDebugFixtureBackend: Boolean = false
+            override fun inspectStartupStorageState(): PhotosStartupStorageState =
+                PhotosStartupStorageState.Uncertain
 
-        composeRule.setContent {
-            PhotosAppRoot(
+            override suspend fun beginSignIn(
+                region: PhotosRegion,
+                accountIdentifier: String,
+                password: String,
+            ) = PhotosAuthStepResult.Failure(PhotosErrorCode.BackendUnavailable)
+
+            override suspend fun submitTwoFactorCode(
+                region: PhotosRegion,
+                attemptHandle: PhotosAuthAttemptHandle,
+                code: String,
+            ) = PhotosAuthStepResult.Failure(PhotosErrorCode.BackendUnavailable)
+
+            override suspend fun signOut(expectedOwnerId: String?, expectedGeneration: Long?) = Unit
+            override suspend fun loadLibrary(
+                region: PhotosRegion,
+                expectedOwnerId: String,
+                expectedGeneration: Long,
+                onProgress: (Float?) -> Unit,
+            ) = PhotosLibraryLoadResult.Disconnected
+        }
+        val controller = PhotosAppController(scope, uncertainBackend, cache)
+
+        composeRule.runOnUiThread {
+            composeRule.activity.installTestHarness(
+                controller = controller,
+                cache = cache,
+                windowSizeOverride = SuiteWindowSize.Compact,
+                applyEdgeToEdge = false,
+            )
+        }
+
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("suite_nav_item_account").performClick()
+        composeRule.onNodeWithTag("photos_retry_cleanup_button").assertIsDisplayed()
+    }
+
+    @Test
+    fun expandedWidthUsesNavigationRailAndReadOnlyViewerExcludesSafExport() {
+        val fakeBackend = object : PhotosBackendGateway {
+            override val isSignInSupported: Boolean = true
+            override val isDebugFixtureBackend: Boolean = true
+
+            override suspend fun beginSignIn(
+                region: PhotosRegion,
+                accountIdentifier: String,
+                password: String,
+            ) = PhotosAuthStepResult.TwoFactorChallenge(
+                region = region,
+                attemptHandle = PhotosAuthAttemptHandle(
+                    ownerId = "smoke-owner",
+                    attemptId = "smoke-attempt-1",
+                    generation = 0L,
+                ),
+            )
+
+            override suspend fun submitTwoFactorCode(
+                region: PhotosRegion,
+                attemptHandle: PhotosAuthAttemptHandle,
+                code: String,
+            ) = PhotosAuthStepResult.Authenticated(
+                region = region,
+                ownerId = attemptHandle.ownerId,
+                generation = 1L,
+                displayLabel = null,
+                isSyntheticFixture = true,
+            )
+
+            override suspend fun signOut(expectedOwnerId: String?, expectedGeneration: Long?) = Unit
+
+            override suspend fun loadLibrary(
+                region: PhotosRegion,
+                expectedOwnerId: String,
+                expectedGeneration: Long,
+                onProgress: (Float?) -> Unit,
+            ): PhotosLibraryLoadResult {
+                val item = PhotosMediaItem(
+                    id = "syn-smoke-001",
+                    displayName = "SYN_SMOKE_001.png",
+                    contentDescription = "Synthetic smoke photo",
+                    sectionId = "sec-smoke",
+                    sectionTitle = "September 2026",
+                    capturedLabel = "2026-09-18 09:42",
+                    mediaType = PhotosMediaType.Photo,
+                    mimeType = "image/png",
+                    widthPx = 1000,
+                    heightPx = 1000,
+                    cacheKey = "syn-smoke-001.png",
+                    isCachedLocally = false,
+                )
+                return PhotosLibraryLoadResult.Success(
+                    ownerId = expectedOwnerId,
+                    generation = expectedGeneration,
+                    snapshot = PhotosLibrarySnapshot(
+                        items = listOf(item),
+                        albums = listOf(
+                            PhotosAlbum(
+                                id = "syn-smoke-album",
+                                title = "Smoke Album",
+                                itemIds = listOf("syn-smoke-001"),
+                            ),
+                        ),
+                    ),
+                )
+            }
+        }
+        val controller = PhotosAppController(scope, fakeBackend, cache)
+
+        composeRule.runOnUiThread {
+            composeRule.activity.installTestHarness(
                 controller = controller,
                 cache = cache,
                 windowSizeOverride = SuiteWindowSize.Expanded,
@@ -110,26 +213,26 @@ class PhotosAppShellTest {
             )
         }
 
+        composeRule.waitForIdle()
         composeRule.onNodeWithTag("suite_navigation_rail").assertIsDisplayed()
         composeRule.onNodeWithTag("suite_nav_item_account").performClick()
 
-        // Grant consent and complete synthetic auth + 2FA.
         composeRule.onNodeWithTag("photos_consent_switch").performClick()
         composeRule.onNodeWithTag("photos_auth_account_input").performTextInput("syn-demo")
         composeRule.onNodeWithTag("photos_auth_password_input").performTextInput("syn-pass")
         composeRule.onNodeWithTag("photos_auth_submit_button").performClick()
 
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("photos_2fa_input")
-            .performTextInput(SyntheticDebugPhotosBackend.SYNTHETIC_TWO_FACTOR_CODE)
+        composeRule.onNodeWithTag("photos_2fa_input").performTextInput("123456")
         composeRule.onNodeWithTag("photos_2fa_submit_button").performClick()
 
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("suite_nav_item_gallery").performClick()
         composeRule.onNodeWithTag("suite_media_grid").assertIsDisplayed()
 
-        // Open media viewer from first synthetic tile.
-        composeRule.onNodeWithTag("suite_media_tile_syn-photo-001").performClick()
+        composeRule.onNodeWithTag("suite_media_tile_syn-smoke-001").performClick()
         composeRule.onNodeWithTag("photos_media_viewer").assertIsDisplayed()
+        composeRule.onNodeWithTag("photos_viewer_readonly_badge").assertIsDisplayed()
+        composeRule.onNodeWithTag("photos_viewer_export_button").assertDoesNotExist()
     }
 }

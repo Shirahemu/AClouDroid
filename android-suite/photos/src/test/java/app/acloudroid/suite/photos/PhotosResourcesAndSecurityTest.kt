@@ -57,7 +57,7 @@ class PhotosResourcesAndSecurityTest {
     }
 
     @Test
-    fun mainProductionSourcesHaveNoHardcodedVisibleUiLiteralsNetworkFetchOrSecretPersistence() {
+    fun mainProductionSourcesEnforceReadOnlyScopeNoSafExportNoTelemetryNoLoggingAndSecretHygiene() {
         val mainSrc = File(resolvePhotosDir(), "src/main/java")
         val productionFiles = mainSrc.walkTopDown()
             .filter { it.isFile && it.extension == "kt" }
@@ -76,6 +76,13 @@ class PhotosResourcesAndSecurityTest {
             "Glide",
             "Firebase",
             "Analytics",
+            "CreateDocument",
+            "DocumentsContract",
+            "ACTION_CREATE_DOCUMENT",
+            "PhotosSafExporter",
+            "android.util.Log",
+            "println(",
+            "printStackTrace(",
         )
 
         productionFiles.forEach { file ->
@@ -96,7 +103,7 @@ class PhotosResourcesAndSecurityTest {
     }
 
     @Test
-    fun manifestEnforcesLeastPrivilegeNoBackupNoCleartextAndSingleLauncherActivity() {
+    fun mainManifestEnforcesZeroPermissionsNoBackupNoCleartextAndSingleLauncherActivity() {
         val manifestFile = File(resolvePhotosDir(), "src/main/AndroidManifest.xml")
         val factory = DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }
         val doc = factory.newDocumentBuilder().parse(manifestFile)
@@ -107,7 +114,7 @@ class PhotosResourcesAndSecurityTest {
 
         val forbiddenTags = listOf("uses-permission", "uses-permission-sdk-23", "permission")
         forbiddenTags.forEach { tag ->
-            assertEquals("Expected zero <$tag> entries", 0, doc.getElementsByTagName(tag).length)
+            assertEquals("Expected zero <$tag> entries in main/offline manifest", 0, doc.getElementsByTagName(tag).length)
         }
 
         val appNodes = doc.getElementsByTagName("application")
@@ -129,19 +136,75 @@ class PhotosResourcesAndSecurityTest {
     }
 
     @Test
-    fun releaseSourceSetHasZeroSyntheticFixturesAndRefusesFakeLogin() {
-        val releaseSrc = File(resolvePhotosDir(), "src/release/java")
-        val releaseFiles = releaseSrc.walkTopDown()
-            .filter { it.isFile && it.extension == "kt" }
-            .toList()
-        assertEquals("Expected release backend factory", 1, releaseFiles.size)
+    fun liveFlavorManifestDeclaresOnlyInternetPermission() {
+        val manifestFile = File(resolvePhotosDir(), "src/live/AndroidManifest.xml")
+        assertTrue("Expected live flavor manifest", manifestFile.isFile)
+        val factory = DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }
+        val doc = factory.newDocumentBuilder().parse(manifestFile)
+        val androidNs = "http://schemas.android.com/apk/res/android"
 
-        val content = releaseFiles.single().readText(Charsets.UTF_8)
-        assertTrue(content.contains("isDebugFixtureBackend: Boolean = false"))
-        assertTrue(content.contains("PhotosErrorCode.BackendUnavailable"))
-        assertTrue(content.contains("PhotosLibraryLoadResult.Disconnected"))
-        assertFalse(content.contains("SyntheticDebugPhotosBackend"))
-        assertFalse(content.contains("syn-photo-"))
-        assertFalse(content.contains("123456"))
+        val permissions = doc.getElementsByTagName("uses-permission")
+        assertEquals("Live manifest must declare exactly INTERNET", 1, permissions.length)
+        val perm = permissions.item(0) as org.w3c.dom.Element
+        assertEquals("android.permission.INTERNET", perm.getAttributeNS(androidNs, "name"))
+
+        assertEquals(0, doc.getElementsByTagName("uses-permission-sdk-23").length)
+        assertEquals(0, doc.getElementsByTagName("application").length)
+    }
+
+    @Test
+    fun offlineReleaseAndLiveFactoriesHaveZeroSyntheticFixturesAndStayFailClosed() {
+        listOf("src/offlineRelease/java", "src/live/java").forEach { rel ->
+            val dir = File(resolvePhotosDir(), rel)
+            val files = dir.walkTopDown().filter { it.isFile && it.extension == "kt" }.toList()
+            assertEquals("Expected single backend factory in $rel", 1, files.size)
+            val content = files.single().readText(Charsets.UTF_8)
+            assertTrue(
+                "Expected DisconnectedReleasePhotosBackendFactory in $rel",
+                content.contains("DisconnectedReleasePhotosBackendFactory.create()"),
+            )
+            assertFalse("Must not reference SyntheticDebugPhotosBackend in $rel", content.contains("SyntheticDebugPhotosBackend"))
+            assertFalse("Must not reference synthetic IDs in $rel", content.contains("syn-photo-"))
+            assertFalse("Must not reference synthetic 2FA code in $rel", content.contains("123456"))
+        }
+    }
+
+    @Test
+    fun gradleConfigPins64BitAbisAndSeparatesOfflineAndLiveFlavors() {
+        val buildGradle = File(resolvePhotosDir(), "build.gradle.kts").readText(Charsets.UTF_8)
+        assertTrue(buildGradle.contains("\"arm64-v8a\""))
+        assertTrue(buildGradle.contains("\"x86_64\""))
+        assertTrue(buildGradle.contains("create(\"offline\")"))
+        assertTrue(buildGradle.contains("create(\"live\")"))
+        assertTrue(buildGradle.contains("useLegacyPackaging = false"))
+    }
+
+    @Test
+    fun narrowBridgePortNeverAcceptsUiSuppliedFilesystemPaths() {
+        val portsFile = File(
+            resolvePhotosDir(),
+            "src/main/java/app/acloudroid/suite/photos/data/PhotosIntegrationPorts.kt",
+        )
+        val content = portsFile.readText(Charsets.UTF_8)
+        assertTrue(content.contains("sealed interface PhotosBridgeResult"))
+        assertTrue(content.contains("CommittedAfterCancel"))
+        assertTrue(content.contains("PhotosMediaHandle"))
+        assertTrue(content.contains("PhotosMediaStagingLease"))
+        assertTrue(content.contains("publishStagedMediaWithPermit"))
+        assertTrue(content.contains("PhotosAuthAttemptHandle"))
+        assertTrue(content.contains("PhotosInitialPersistenceBinding"))
+        assertTrue(content.contains("PhotosBridgeClientIdPolicy"))
+        assertTrue(content.contains("STATUS_READ_FAILED: Byte = 0x02"))
+        assertFalse("Bridge port must not accept java.io.File from UI", content.contains("java.io.File"))
+        assertFalse("Bridge port must not accept java.nio.file.Path from UI", content.contains("java.nio.file.Path"))
+        assertFalse("Bridge port must not accept android.net.Uri from UI", content.contains("android.net.Uri"))
+        assertFalse(
+            "Bridge port must not accept arbitrary/staged paths from UI",
+            content.contains("targetPath") ||
+                content.contains("outputPath") ||
+                content.contains("stagedPath") ||
+                content.contains("tempPath") ||
+                content.contains("finalPath"),
+        )
     }
 }

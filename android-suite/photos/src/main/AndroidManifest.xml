@@ -3,8 +3,10 @@
 
     <!--
         Least-privilege manifest for the independent AClouDroid Photos shell:
-        - Zero broad storage or media permissions (explicit SAF export only).
-        - Zero network permissions until the audited Rust Photos service is wired in a later PR.
+        - First APK is strictly read-only: zero storage/media permissions, zero SAF/export,
+          zero cloud mutations, zero cold-start session restore, zero telemetry.
+        - Zero network permissions in the default offline flavor; INTERNET is declared exclusively
+          in src/live/AndroidManifest.xml for direct Apple transport after the integration gate.
         - No cleartext traffic, no Android backup, no sharedUserId, no analytics providers.
     -->
     <application
