@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Monochrome themed icon layer for Android 13+ Material You home screens. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M34,30 L74,30 C77.31,30 80,32.69 80,36 L80,72 C80,75.31 77.31,78 74,78 L34,78 C30.69,78 28,75.31 28,72 L28,36 C28,32.69 30.69,30 34,30 Z M34,36 L34,72 L74,72 L74,36 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M38,66 L50,51 L60,61 L65,55 L70,66 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M61,44 m-4,0 a4,4 0 1,0 8,0 a4,4 0 1,0 -8,0" />
+</vector>
