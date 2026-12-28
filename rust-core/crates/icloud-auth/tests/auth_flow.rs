@@ -359,6 +359,8 @@ async fn trusted_device_2fa_flow_establishes_validated_session() -> TestResult {
                 Ok(SessionHttpResponse {
                     status: 200,
                     final_scope: RequestScope::Session(Region::MainlandChina),
+                    content_type: None,
+                    retry_after_secs: None,
                     set_cookies: vec![
                         SecretValue::new(
                             "X-APPLE-WEBAUTH-TOKEN=\"tok-cn-1\"; Domain=.icloud.com.cn; Path=/; Secure",
@@ -636,6 +638,8 @@ async fn challenge_gates_and_region_mismatch_fail_closed_without_bypass_or_regio
             Ok(SessionHttpResponse {
                 status: 421,
                 final_scope: RequestScope::Session(Region::Global),
+                content_type: None,
+                retry_after_secs: None,
                 set_cookies: vec![],
                 body: Bytes::from_static(br#"{"error":"wrong region"}"#),
             })
