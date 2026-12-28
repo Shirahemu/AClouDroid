@@ -94,6 +94,7 @@ fun AccountScreen(
     var twoFactorInput by remember { mutableStateOf("") }
 
     val accountCardState = when (val session = uiState.session) {
+        is PhotosSessionState.Initializing,
         is PhotosSessionState.Disconnected,
         is PhotosSessionState.Authenticating,
         is PhotosSessionState.LoggingOut,
@@ -160,7 +161,8 @@ fun AccountScreen(
         )
 
         SuiteSectionHeader(title = stringResource(R.string.photos_account_section_region))
-        val regionEditable = uiState.session !is PhotosSessionState.SignedIn &&
+        val regionEditable = uiState.session !is PhotosSessionState.Initializing &&
+            uiState.session !is PhotosSessionState.SignedIn &&
             uiState.session !is PhotosSessionState.LoggingOut &&
             uiState.session !is PhotosSessionState.CleanupPending
         Row(
@@ -326,6 +328,14 @@ private fun AuthSectionCard(
             verticalArrangement = Arrangement.spacedBy(SuiteSpacing.sm),
         ) {
             when (uiState.session) {
+                is PhotosSessionState.Initializing -> {
+                    SuiteLoadingState(
+                        title = stringResource(R.string.photos_startup_loading_title),
+                        message = stringResource(R.string.photos_startup_loading_message),
+                        onCancel = null,
+                    )
+                }
+
                 is PhotosSessionState.LoggingOut -> {
                     SuiteLoadingState(
                         title = stringResource(R.string.photos_logout_loading_title),
@@ -568,6 +578,7 @@ private fun cleanupReasonMessageRes(reason: PhotosCleanupReason): Int = when (re
     PhotosCleanupReason.StartupStorageUncertain -> R.string.photos_cleanup_startup_uncertain_message
     PhotosCleanupReason.StartupCleanupFailed -> R.string.photos_cleanup_startup_failed_message
     PhotosCleanupReason.LogoutCleanupFailed -> R.string.photos_cleanup_pending_message
+    PhotosCleanupReason.CommitUncertain -> R.string.photos_cleanup_commit_uncertain_message
 }
 
 @Composable

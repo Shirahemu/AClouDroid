@@ -1,8 +1,6 @@
 package app.acloudroid.suite.photos.ui
 
 import androidx.activity.compose.BackHandler
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -21,11 +19,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import app.acloudroid.suite.design.components.SuiteAppShell
@@ -38,11 +33,8 @@ import app.acloudroid.suite.design.theme.SuiteTheme
 import app.acloudroid.suite.photos.R
 import app.acloudroid.suite.photos.model.PhotosDestination
 import app.acloudroid.suite.photos.model.PhotosLibraryState
-import app.acloudroid.suite.photos.model.PhotosMediaItem
 import app.acloudroid.suite.photos.model.PhotosSessionState
 import app.acloudroid.suite.photos.state.PhotosAppController
-import app.acloudroid.suite.photos.storage.PhotosExportOutcome
-import app.acloudroid.suite.photos.storage.PhotosSafExporter
 import app.acloudroid.suite.photos.storage.PhotosSandboxCache
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -55,28 +47,6 @@ fun PhotosAppRoot(
 ) {
     val uiState by controller.uiState.collectAsState()
     val snackbarHostState = remember { SnackbarHostState() }
-    val context = LocalContext.current
-
-    var pendingExportItem by remember { mutableStateOf<PhotosMediaItem?>(null) }
-    val createDocumentLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.CreateDocument("*/*"),
-    ) { targetUri ->
-        val item = pendingExportItem
-        pendingExportItem = null
-        if (item == null) return@rememberLauncherForActivityResult
-        if (targetUri == null) {
-            controller.runExport { PhotosExportOutcome.Cancelled }
-        } else {
-            controller.runExport {
-                PhotosSafExporter.exportCachedItem(
-                    contentResolver = context.contentResolver,
-                    cache = cache,
-                    cacheKey = item.cacheKey,
-                    targetUri = targetUri,
-                )
-            }
-        }
-    }
 
     val bannerText = uiState.statusBanner?.let { stringResource(it.toStringRes()) }
     LaunchedEffect(uiState.statusBanner, bannerText) {
@@ -116,16 +86,6 @@ fun PhotosAppRoot(
                 onNext = controller::viewerNext,
                 onToggleMetadata = controller::toggleViewerMetadata,
                 onToggleZoom = controller::toggleViewerZoom,
-                onExportSaf = { item ->
-                    if (!item.isCachedLocally) {
-                        controller.runExport { PhotosExportOutcome.NotCached }
-                    } else {
-                        pendingExportItem = item
-                        createDocumentLauncher.launch(
-                            PhotosSandboxCache.sanitizeExportFilename(item.displayName),
-                        )
-                    }
-                },
                 snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
             )
         } else {

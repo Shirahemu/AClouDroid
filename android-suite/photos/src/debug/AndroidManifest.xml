@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!--
+        Debug-only manifest cleanup (per lead decision #8154706093):
+        :design transitively brings debugImplementation(ui-tooling, ui-test-manifest).
+        Strip their exported debug activities so MainActivity remains the sole <activity>
+        in offlineDebug and liveDebug merged manifests and packaged APKs.
+        Instrumentation tests run directly on MainActivity via createAndroidComposeRule<MainActivity>().
+    -->
+    <application>
+        <activity
+            android:name="androidx.compose.ui.tooling.PreviewActivity"
+            tools:node="remove" />
+        <activity
+            android:name="androidx.activity.ComponentActivity"
+            tools:node="remove" />
+    </application>
+</manifest>

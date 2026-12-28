@@ -1,5 +1,5 @@
 plugins {
-    id("com.android.application")
+    alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
 }
 
@@ -14,8 +14,38 @@ android {
         minSdk = 29
         targetSdk = 37
         versionCode = 1
-        versionName = "0.1.0-shell"
+        versionName = "0.1.0-readonly"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        ndk {
+            // Reproducible 64-bit ABI packaging only (arm64-v8a for devices, x86_64 for emulators).
+            abiFilters += listOf("arm64-v8a", "x86_64")
+        }
+
+        // First APK scope markers: strictly read-only, no restore, no cloud mutations, no SAF/export, no telemetry.
+        buildConfigField("boolean", "FIRST_APK_READ_ONLY", "true")
+        buildConfigField("boolean", "COLD_START_AUTO_RESTORE_ALLOWED", "false")
+        buildConfigField("boolean", "SAF_EXPORT_ENABLED", "false")
+    }
+
+    flavorDimensions += "transport"
+    productFlavors {
+        create("offline") {
+            dimension = "transport"
+            isDefault = true
+            buildConfigField("boolean", "LIVE_TRANSPORT_ENABLED", "false")
+            buildConfigField("String", "TRANSPORT_FLAVOR", "\"offline\"")
+        }
+        create("live") {
+            dimension = "transport"
+            applicationIdSuffix = ".live"
+            versionNameSuffix = "-live"
+            // Network permission (INTERNET) is declared exclusively in src/live/AndroidManifest.xml
+            // for direct Apple transport. Until the JNI and Secure Storage integration gate passes,
+            // live flavor stays fail-closed and performs zero live Apple requests.
+            buildConfigField("boolean", "LIVE_TRANSPORT_ENABLED", "true")
+            buildConfigField("String", "TRANSPORT_FLAVOR", "\"live\"")
+        }
     }
 
     buildTypes {
@@ -44,8 +74,13 @@ android {
     }
 
     packaging {
+        jniLibs {
+            // Required for 16 KB page-aligned uncompressed native libraries on Android 15+.
+            useLegacyPackaging = false
+        }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
+            excludes += "/META-INF/*.version"
         }
     }
 
@@ -71,14 +106,22 @@ dependencies {
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.compose.ui.tooling.preview)
 
-    debugImplementation(platform(libs.androidx.compose.bom))
-    debugImplementation(libs.androidx.compose.ui.tooling)
-    debugImplementation(libs.androidx.compose.ui.test.manifest)
-
     testImplementation(libs.junit)
 
     androidTestImplementation(platform(libs.androidx.compose.bom))
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)
     androidTestImplementation(libs.androidx.compose.ui.test.junit4)
+}
+
+configurations.configureEach {
+    // Optional ART baseline-profile/benchmark receiver (exported=true, permission=DUMP).
+    // Excluding it removes the extra exported receiver without affecting Compose or Lifecycle.
+    exclude(group = "androidx.profileinstaller", module = "profileinstaller")
+    // Also exclude transitive debug tooling/test-manifest from :design in app debug classpaths
+    // so PreviewActivity and ComponentActivity are never packaged into offlineDebug/liveDebug APKs.
+    if (name.endsWith("DebugRuntimeClasspath") || name.endsWith("DebugCompileClasspath")) {
+        exclude(group = "androidx.compose.ui", module = "ui-tooling")
+        exclude(group = "androidx.compose.ui", module = "ui-test-manifest")
+    }
 }
