@@ -31,6 +31,10 @@ enum class SessionStoreError(
 ) {
     READ_FAILED("READ_FAILED", "Failed to read persisted session state"),
     WRITE_FAILED("WRITE_FAILED", "Failed to persist session state atomically"),
+    COMMIT_UNCERTAIN(
+        "COMMIT_UNCERTAIN",
+        "Session state persistence outcome is uncertain; cleanup is required",
+    ),
     CLEANUP_FAILED("CLEANUP_FAILED", "Failed to complete session cleanup"),
 }
 

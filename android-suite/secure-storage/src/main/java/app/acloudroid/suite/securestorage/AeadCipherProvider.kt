@@ -35,6 +35,9 @@ internal interface AeadCipherProvider {
 
     @Throws(AeadCryptoException::class)
     fun deleteKey()
+
+    @Throws(AeadCryptoException::class)
+    fun hasKey(): Boolean
 }
 
 /**
@@ -107,6 +110,19 @@ internal class AndroidKeystoreAeadProvider(
             if (keyStore.containsAlias(keyAlias)) {
                 keyStore.deleteEntry(keyAlias)
             }
+            if (keyStore.containsAlias(keyAlias)) {
+                throw AeadCryptoException()
+            }
+        } catch (e: AeadCryptoException) {
+            throw e
+        } catch (_: Exception) {
+            throw AeadCryptoException()
+        }
+    }
+
+    override fun hasKey(): Boolean = synchronized(keyLock) {
+        try {
+            loadAndroidKeyStore().containsAlias(keyAlias)
         } catch (_: Exception) {
             throw AeadCryptoException()
         }

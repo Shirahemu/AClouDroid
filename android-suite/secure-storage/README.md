@@ -18,7 +18,7 @@ This module is strictly a storage primitive:
 | `SessionStore::complete_cleanup` | `SessionStore.completeCleanup()` | Deletes ciphertext, staging temp files, and the per-app Keystore key **before** removing `cleanup.pending`; idempotent on clean stores; fails closed (`CLEANUP_FAILED`) leaving marker intact for retry. |
 | `SessionStore::is_cleanup_pending` | `SessionStore.isCleanupPending()` | Reads the durable `cleanup.pending` marker from disk; fails closed (`READ_FAILED`) on filesystem error. |
 | `StoredSessionRecord` | `StoredSessionRecord` (`AutoCloseable`) | `region`, `dsid` (`SecretBytes`), `generation` (`Long >= 0`), `cookieHeader` (`SecretBytes`), `clientId` (`String`). All secret fields redacted in `toString()`. |
-| `SessionStoreError` | `SessionStoreError` | `READ_FAILED`, `WRITE_FAILED`, `CLEANUP_FAILED` with non-sensitive messages (never secrets, aliases, crypto stack traces, or paths). |
+| `SessionStoreError` | `SessionStoreError` | `READ_FAILED`, `WRITE_FAILED` (proven no-commit), `COMMIT_UNCERTAIN` (strictly typed uncertain replace/fsync/intent-delete), `CLEANUP_FAILED` — non-sensitive messages only, never raw exceptions/paths/secrets. |
 
 ## Cryptography, Envelope & Storage Invariants
 
@@ -48,16 +48,33 @@ Offset   Size     Field
 - **GCM AAD**: `header[0..20) || UTF-8("app.acloudroid.suite.securestorage:v1:<storeScope>")`. Tampering with the magic, version, cipher suite, lengths, IV, ciphertext, tag, or transplanting ciphertext across store scopes fails GCM verification and returns `READ_FAILED`.
 - **Plaintext payload** (inside ciphertext): binary big-endian framing (`version`, `region`, `generation`, length-prefixed `dsid`, `clientId`, `cookieHeader`) encoded/decoded directly on `ByteArray` buffers without intermediate `String` copies of secrets.
 
-### Private No-Backup Location & Atomic Durability
+### Private No-Backup Location, Locking & Atomic Durability
 
 - Root directory: `File(context.applicationContext.noBackupFilesDir, "acloudroid_secure_session/<storeScope>")`, excluded from Android Auto Backup and cloud backup.
-- Atomic durable write sequence:
-  1. Write full envelope to unique `.tmp.<uuid>.staging` file (`CREATE_NEW`).
-  2. `FileChannel.force(true)` (`fsync` file data + metadata).
-  3. `Files.move(..., ATOMIC_MOVE, REPLACE_EXISTING)` onto `session.v1.enc` (or `cleanup.pending`).
-  4. `fsync` parent directory.
-- On interrupted `saveAtomic`, any prior `session.v1.enc` remains intact and orphan `.tmp.*.staging` files are ignored by `load()` and swept on subsequent save or cleanup.
-- On interrupted logout, `cleanup.pending` is already durably committed before deletion begins, so restarts stay in `CleanupPending` until `completeCleanup()` succeeds.
+- **Single-owner & cross-instance / cross-process locking**:
+  - `AndroidKeystoreSessionStore.create(context, storeScope)` returns a canonical single-owner instance per `(canonicalStorageDir, storeScope)` within the process.
+  - Every operation acquires a two-tier exclusive lock: (1) a process-wide canonical `ReentrantLock` keyed by the canonical `storageDir` path (preventing interleaving across separate instances and avoiding JVM `OverlappingFileLockException`), and (2) an exclusive POSIX `FileLock` on `<storageDir>/.store.lock` for cross-process mutual exclusion.
+  - Both Keystore key operations (`encrypt`, `decrypt`, `deleteKey`) and file operations execute under this single lock so saves, marker checks, temp sweeps, and cleanup/key-deletion cannot interleave.
+  - **Multi-process policy**: AClouDroid suite apps are single-process by default (no `android:process` services sharing a session store). If a secondary process under the same UID ever accesses the same `storeScope`, `.store.lock` serializes access fail-closed across processes while Android Keystore keys remain UID-scoped.
+- **Strict `NOFOLLOW_LINKS` probing without decrypt**:
+  - Presence checks for `cleanup.pending`, `commit.intent`, and `session.v1.enc` use `Files.readAttributes(..., BasicFileAttributes, LinkOption.NOFOLLOW_LINKS)` instead of `Files.exists()`. Only a genuine `NoSuchFileException` is treated as absent; `AccessDeniedException`, `ENOTDIR`, symlinks/non-regular entries, and I/O errors fail closed without calling `decrypt()`.
+  - Any pending `cleanup.pending` or `commit.intent` marker (or in-process quarantine) fails closed without calling `decrypt()` and without auto-creating any Keystore key.
+- **Durable intent marker (`commit.intent`), durable parent creation & atomic write sequence**:
+  1. On first write, missing ancestor directories are created step-by-step from shallowest to deepest, calling `fsync` on every newly created directory and its parent.
+  2. Write full envelope to unique `.tmp.<uuid>.staging` file (`CREATE_NEW`) and `FileChannel.force(true)`.
+  3. **Pre-arm durable `commit.intent`** (`temp -> fsync(file) -> ATOMIC_MOVE -> fsync(dir)`) **before** any irreversible replace. If pre-arming fails, `session.v1.enc` is **never** replaced and `WRITE_FAILED` is returned (or `COMMIT_UNCERTAIN` if an armed intent cannot be cleanly disarmed).
+  4. **Irreversible replace**: `Files.move(staging, session.v1.enc, ATOMIC_MOVE, REPLACE_EXISTING)` followed by `fsync(storageDir)`.
+  5. **Clear `commit.intent` only after durable replace confirmation**: `Files.delete(commit.intent)` followed by `fsync(storageDir)`.
+- **Strict `WRITE_FAILED` vs `COMMIT_UNCERTAIN` & independent key destruction**:
+  - `WRITE_FAILED` is returned **only** when it is proven that no replace occurred and the prior committed record is unchanged.
+  - `COMMIT_UNCERTAIN` is returned whenever replace may have occurred, post-rename `fsync(dir)` failed, removing `commit.intent` failed, or any commit durability doubt exists.
+  - On `COMMIT_UNCERTAIN`, the store immediately enters **fail-closed quarantine** under the shared scope/key lock: (1) sets in-process quarantine, (2) best-effort writes durable `cleanup.pending`, (3) best-effort deletes `session.v1.enc` and staging temps, and (4) **independently attempts Keystore key alias destruction + absence verification (`!hasKey()`)** even if both marker-write and file-delete failed.
+  - If **all three** (marker-write, file-delete, and key-destruction) fail simultaneously, this module does **not** claim a post-process-death guarantee; in-process quarantine still blocks the live process, and recovery across process death relies on the first-APK cold-start cleanup gate below (or Android app-storage reset per `docs/PRIVACY.md`).
+- **Temporary first-APK cold-start cleanup gate (`ColdStartCleanupGate`)**:
+  - As a temporary integration policy for the first APK, cold start does **not** restore a saved session. Callers invoke `ColdStartCleanupGate.prepareForFreshSignIn()` before permitting a new sign-in to perform verified durable cleanup of any prior ciphertext, `commit.intent`, staging temps, and Keystore key alias.
+  - If cleanup cannot be durably confirmed (including verified key absence), the store stays blocked in `CleanupPending`, `isSignInAllowed()` returns `false` (or `READ_FAILED`), and sign-in remains disabled until `retryCleanup()` succeeds.
+  - This gate is a storage-layer primitive only and does not promise UI or JNI implementation in this module.
+- **Epoch-scoped cleanup**: `AndroidKeystoreSessionStore.currentEpoch()` and `completeCleanupIfEpoch(expectedEpoch)` prevent stale failure/cleanup retries from an older epoch from disturbing a newer committed session.
 
 ## Transient Secret Minimization & Managed Memory Limits
 
@@ -85,16 +102,19 @@ This module intentionally contains **no JNI code**. When a future integration ph
    - `is_cleanup_pending()` -> `isCleanupPending()`
 2. **Error mapping (no exception text crossing JNI):**
    - `SessionStoreError.READ_FAILED` <-> `SessionStoreError::ReadFailed`
-   - `SessionStoreError.WRITE_FAILED` <-> `SessionStoreError::WriteFailed`
+   - `SessionStoreError.WRITE_FAILED` <-> `SessionStoreError::WriteFailed` (proven no-commit; prior record unchanged)
+   - `SessionStoreError.COMMIT_UNCERTAIN` <-> `SessionStoreError::CommitUncertain` (or fail-closed transition into `CleanupPending` until the Rust enum adds `CommitUncertain`, without propagating raw error strings)
    - `SessionStoreError.CLEANUP_FAILED` <-> `SessionStoreError::CleanupFailed`
-   - Any unexpected JNI/runtime throwable on the boundary must be caught and mapped fail-closed to the corresponding `SessionStoreError` variant without propagating exception messages or stack traces.
+   - Any unexpected JNI/runtime throwable on the boundary must be caught and mapped fail-closed to the corresponding `SessionStoreError` variant (`COMMIT_UNCERTAIN` on ambiguous save outcomes) without propagating exception messages or stack traces.
 3. **Secret handoff across JNI:**
    - Pass `dsid` and `cookie_header` as UTF-8 `jbyteArray` (never `jstring`), copy into `SecretBytes` / Rust `SecretValue`, and immediately zeroize both the temporary JNI `ByteArray` and the Kotlin `StoredSessionRecord` (`record.close()`) before returning from the bridge call.
    - `region` maps by exact wire byte (`0x01` = `Region::Global`, `0x02` = `Region::MainlandChina`); unknown values fail closed.
    - `generation` maps as a non-negative 64-bit integer (`jlong >= 0` <-> `u64`).
-4. **Lock ordering & concurrency:**
+4. **Single-owner lifecycle, lock ordering & concurrency:**
+   - The JNI bridge must obtain the store via `AndroidKeystoreSessionStore.create(appContext, scope)` once and retain that single canonical handle; it must never construct competing store instances over the same scope or bypass the canonical lock.
    - Rust `SessionHandle` maintains the single lock order `SessionInner::state -> SessionStore`. The bridge must never re-enter `SessionHandle` from inside a `SessionStore` callback.
-   - `AndroidKeystoreSessionStore` serializes all storage operations internally, so concurrent calls from multiple Rust/Kotlin threads cannot observe torn state or corrupt cleanup transitions.
+   - `AndroidKeystoreSessionStore` serializes all file and Keystore operations under the canonical scope lock + OS `FileLock`, so concurrent calls from multiple Rust/Kotlin threads (or secondary same-UID processes) cannot observe torn state or interleave saves with cleanup.
+   - **Uncertain commit alignment**: `saveAtomic` returns `SessionStoreError.COMMIT_UNCERTAIN` (never `WRITE_FAILED`) whenever replace, post-rename `fsync(dir)`, or `commit.intent` deletion is uncertain, and has already entered `CleanupPending` quarantine. Future Rust/JNI integration must treat `COMMIT_UNCERTAIN` as fail-closed `CleanupPending` and route through verified `completeCleanup()` / `retry_cleanup()` before permitting sign-in.
 
 ## Testing Separation & Verification Commands
 

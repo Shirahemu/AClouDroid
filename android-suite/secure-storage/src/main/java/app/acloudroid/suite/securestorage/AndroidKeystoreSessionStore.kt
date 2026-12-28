@@ -2,25 +2,77 @@ package app.acloudroid.suite.securestorage
 
 import android.content.Context
 import java.io.File
+import java.io.IOException
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.locks.ReentrantLock
+
+/**
+ * Process-wide canonical state for a storage directory.
+ *
+ * Ensures that even if multiple [AndroidKeystoreSessionStore] instances are constructed for the
+ * same canonical directory, they share one [ReentrantLock] protecting both Keystore key
+ * operations and file operations, one fail-closed [quarantined] flag, and one monotonic [epoch].
+ */
+internal class CanonicalScopeState {
+    val lock: ReentrantLock = ReentrantLock()
+    @Volatile var quarantined: Boolean = false
+    @Volatile var epoch: Long = 0L
+}
+
+internal object CanonicalScopeRegistry {
+    private val states = ConcurrentHashMap<String, CanonicalScopeState>()
+    private val canonicalStores = ConcurrentHashMap<String, AndroidKeystoreSessionStore>()
+
+    fun canonicalKey(dir: File): String = try {
+        dir.canonicalFile.path
+    } catch (_: IOException) {
+        dir.toPath().toAbsolutePath().normalize().toString()
+    }
+
+    fun stateFor(dir: File): CanonicalScopeState =
+        states.computeIfAbsent(canonicalKey(dir)) { CanonicalScopeState() }
+
+    fun getOrCreateStore(
+        dir: File,
+        storeScope: String,
+        factory: () -> AndroidKeystoreSessionStore,
+    ): AndroidKeystoreSessionStore {
+        val key = "${canonicalKey(dir)}|$storeScope"
+        return canonicalStores.computeIfAbsent(key) { factory() }
+    }
+
+    internal fun queueLengthFor(dir: File): Int = stateFor(dir).lock.queueLength
+
+    internal fun clearInProcessQuarantine(dir: File) {
+        stateFor(dir).quarantined = false
+    }
+}
 
 /**
  * Android Keystore-backed encrypted [SessionStore] compatible with Rust `icloud-session` semantics.
  *
- * Security invariants:
- * - **Per-app key**: AES-256-GCM key stored in `AndroidKeyStore` under an isolated alias;
- *   never exported or shared across apps.
- * - **Fresh nonce & authenticated versioned envelope**: every [saveAtomic] generates a fresh
- *   12-byte Keystore IV and authenticates the versioned header + storage scope as GCM AAD.
- * - **Private no-backup location**: persists only ciphertext and the durable cleanup marker
- *   under `context.noBackupFilesDir`.
- * - **Atomic durable writes & durable cleanup marker**: temp write -> `fsync` -> `ATOMIC_MOVE`
- *   -> parent dir `fsync`. [markCleanupPending] durably writes the marker before wiping data;
- *   [completeCleanup] deletes ciphertext, temp files, and the Keystore key before removing the
- *   marker.
- * - **Fail closed**: any crypto, Keystore unavailability/invalidation, envelope corruption,
- *   or filesystem error fails closed with a structured, non-sensitive [SessionStoreError].
- * - **Zero logs / export / network / third-party SDKs**: never logs secrets, errors, or paths.
+ * Persistence & security contract:
+ * - **Strict error separation**:
+ *   - [SessionStoreError.WRITE_FAILED] is returned ONLY when it is proven that no replace/commit
+ *     occurred and any prior committed record remains unchanged.
+ *   - [SessionStoreError.COMMIT_UNCERTAIN] is returned whenever an irreversible replace may have
+ *     occurred, post-rename `fsync(dir)` failed, removing the durable intent marker failed, or
+ *     any commit durability doubt exists.
+ * - **Durable intent marker (`commit.intent`)**: armed durably (`fsync(file)` + `ATOMIC_MOVE` +
+ *   `fsync(dir)`) BEFORE replacing `session.v1.enc`; if pre-arming fails, replace is NEVER
+ *   executed. Cleared ONLY after durable replace confirmation; deletion failure enters
+ *   fail-closed quarantine and returns `COMMIT_UNCERTAIN`.
+ * - **Fail-closed pending check without decrypt**: any pending `cleanup.pending` or `commit.intent`,
+ *   in-process quarantine, or probe error fails closed without calling `decrypt()` and without
+ *   auto-creating a Keystore key.
+ * - **Uncertain-commit quarantine with independent key destruction**: best-effort durable
+ *   `cleanup.pending` + ciphertext/staging deletion + independent Keystore alias destruction
+ *   with verified key absence (`!hasKey()`). If all three fail simultaneously, post-process-death
+ *   guarantees are NOT claimed; the first-APK [ColdStartCleanupGate] enforces verified cleanup
+ *   before any new sign-in.
+ * - **Single-owner & cross-instance/cross-process locking**: shared canonical `ReentrantLock`
+ *   plus exclusive POSIX `FileLock` on `.store.lock` covering both Keystore key and file ops.
  */
 class AndroidKeystoreSessionStore internal constructor(
     private val storageDir: File,
@@ -28,12 +80,28 @@ class AndroidKeystoreSessionStore internal constructor(
     private val cipherProvider: AeadCipherProvider,
     private val fileOps: FileStorageOps,
 ) : SessionStore {
-    private val lock = Any()
+    private val scopeState: CanonicalScopeState = CanonicalScopeRegistry.stateFor(storageDir)
 
     private val sessionFile: File = File(storageDir, SESSION_FILE_NAME)
+    private val intentMarkerFile: File = File(storageDir, INTENT_MARKER_FILE_NAME)
     private val cleanupMarkerFile: File = File(storageDir, CLEANUP_MARKER_FILE_NAME)
 
-    override fun saveAtomic(record: StoredSessionRecord): SessionStoreResult<Unit> = synchronized(lock) {
+    /**
+     * Returns the current monotonic lifecycle epoch of this canonical scope.
+     *
+     * Advanced on every durably committed save, cleanup mark, and completed cleanup so stale
+     * cleanup retries scoped to an older epoch cannot disturb a newer session.
+     */
+    fun currentEpoch(): Long {
+        scopeState.lock.lock()
+        return try {
+            scopeState.epoch
+        } finally {
+            scopeState.lock.unlock()
+        }
+    }
+
+    override fun saveAtomic(record: StoredSessionRecord): SessionStoreResult<Unit> {
         if (record.isClosed()) {
             return SessionStoreResult.Failure(SessionStoreError.WRITE_FAILED)
         }
@@ -41,29 +109,78 @@ class AndroidKeystoreSessionStore internal constructor(
             ?: return SessionStoreResult.Failure(SessionStoreError.WRITE_FAILED)
 
         return try {
-            if (fileOps.exists(cleanupMarkerFile)) {
-                return SessionStoreResult.Failure(SessionStoreError.WRITE_FAILED)
-            }
+            withExclusiveLock(createDirIfMissing = true) {
+                if (isBlockedByPendingMarkerLocked()) {
+                    return@withExclusiveLock SessionStoreResult.Failure(SessionStoreError.WRITE_FAILED)
+                }
 
-            var builtHeader: ByteArray? = null
-            val encrypted = cipherProvider.encrypt(plaintext) { iv ->
-                val header = SessionEnvelope.buildHeader(iv)
-                builtHeader = header
-                SessionEnvelope.buildAad(header, scopeContext)
-            }
-            val header = builtHeader
-                ?: return SessionStoreResult.Failure(SessionStoreError.WRITE_FAILED)
-            if (encrypted.iv.size != SessionEnvelope.GCM_IV_BYTES ||
-                encrypted.ciphertextWithTag.size < SessionEnvelope.GCM_TAG_BYTES
-            ) {
-                return SessionStoreResult.Failure(SessionStoreError.WRITE_FAILED)
-            }
+                // Step 1: Encrypt and pack envelope before touching target files.
+                var builtHeader: ByteArray? = null
+                val encrypted = cipherProvider.encrypt(plaintext) { iv ->
+                    val header = SessionEnvelope.buildHeader(iv)
+                    builtHeader = header
+                    SessionEnvelope.buildAad(header, scopeContext)
+                }
+                val header = builtHeader
+                    ?: return@withExclusiveLock SessionStoreResult.Failure(SessionStoreError.WRITE_FAILED)
+                if (encrypted.iv.size != SessionEnvelope.GCM_IV_BYTES ||
+                    encrypted.ciphertextWithTag.size < SessionEnvelope.GCM_TAG_BYTES
+                ) {
+                    return@withExclusiveLock SessionStoreResult.Failure(SessionStoreError.WRITE_FAILED)
+                }
+                val envelope = SessionEnvelope.pack(header, encrypted.ciphertextWithTag)
 
-            val envelope = SessionEnvelope.pack(header, encrypted.ciphertextWithTag)
-            val tempFile = createTempFile()
-            fileOps.writeAtomicDurable(storageDir, sessionFile, tempFile, envelope)
-            sweepStaleTempFilesBestEffort()
-            SessionStoreResult.Success(Unit)
+                // Step 2: Durably write and fsync the staging session file (prior record untouched).
+                val tempSessionFile = createTempFile()
+                fileOps.writeStagingFileDurable(storageDir, tempSessionFile, envelope)
+
+                // Step 3: Pre-arm durable intent marker BEFORE any irreversible replace.
+                // If pre-arming fails, NEVER execute the replace of session.v1.enc.
+                val tempIntentFile = createTempFile()
+                try {
+                    fileOps.writeAtomicDurable(
+                        dir = storageDir,
+                        targetFile = intentMarkerFile,
+                        tempFile = tempIntentFile,
+                        bytes = INTENT_MARKER_PAYLOAD,
+                    )
+                } catch (_: PostRenameSyncException) {
+                    fileOps.deleteBestEffort(storageDir, tempSessionFile)
+                    // Intent marker is on disk with uncertain dir fsync; try to cleanly disarm it.
+                    return@withExclusiveLock try {
+                        fileOps.deleteIfExistsDurable(storageDir, intentMarkerFile)
+                        SessionStoreResult.Failure(SessionStoreError.WRITE_FAILED)
+                    } catch (_: Exception) {
+                        enterUncertainCommitQuarantineLocked()
+                        SessionStoreResult.Failure(SessionStoreError.COMMIT_UNCERTAIN)
+                    }
+                } catch (_: Exception) {
+                    fileOps.deleteBestEffort(storageDir, tempSessionFile)
+                    return@withExclusiveLock SessionStoreResult.Failure(SessionStoreError.WRITE_FAILED)
+                }
+
+                // Step 4: Irreversible replace of session.v1.enc + dir fsync.
+                // Any failure here leaves commit outcome uncertain -> quarantine + COMMIT_UNCERTAIN.
+                try {
+                    fileOps.replaceAtomicallyDurable(storageDir, tempSessionFile, sessionFile)
+                } catch (_: Exception) {
+                    enterUncertainCommitQuarantineLocked()
+                    return@withExclusiveLock SessionStoreResult.Failure(SessionStoreError.COMMIT_UNCERTAIN)
+                }
+
+                // Step 5: Remove durable intent marker ONLY after durable replace confirmation.
+                // Any failure or dir-fsync uncertainty removing intent -> quarantine + COMMIT_UNCERTAIN.
+                try {
+                    fileOps.deleteIfExistsDurable(storageDir, intentMarkerFile)
+                } catch (_: Exception) {
+                    enterUncertainCommitQuarantineLocked()
+                    return@withExclusiveLock SessionStoreResult.Failure(SessionStoreError.COMMIT_UNCERTAIN)
+                }
+
+                scopeState.epoch += 1L
+                sweepStaleTempFilesBestEffort()
+                SessionStoreResult.Success(Unit)
+            }
         } catch (_: Exception) {
             SessionStoreResult.Failure(SessionStoreError.WRITE_FAILED)
         } finally {
@@ -71,82 +188,220 @@ class AndroidKeystoreSessionStore internal constructor(
         }
     }
 
-    override fun load(): SessionStoreResult<StoredSessionRecord?> = synchronized(lock) {
+    override fun load(): SessionStoreResult<StoredSessionRecord?> {
         return try {
-            if (fileOps.exists(cleanupMarkerFile)) {
-                return SessionStoreResult.Success(null)
-            }
-            val raw = fileOps.readBounded(sessionFile, SessionEnvelope.MAX_ENVELOPE_BYTES)
-                ?: return SessionStoreResult.Success(null)
-            val parsed = SessionEnvelope.parse(raw)
-                ?: return SessionStoreResult.Failure(SessionStoreError.READ_FAILED)
-            val aad = SessionEnvelope.buildAad(parsed.header, scopeContext)
-            val plaintext = cipherProvider.decrypt(parsed.iv, aad, parsed.ciphertextWithTag)
-            try {
-                val record = SessionPayloadCodec.decode(plaintext)
-                    ?: return SessionStoreResult.Failure(SessionStoreError.READ_FAILED)
-                SessionStoreResult.Success(record)
-            } finally {
-                plaintext.fill(0)
+            withExclusiveLock(createDirIfMissing = false) {
+                // Any pending cleanup/intent marker or quarantine fails closed WITHOUT decrypting.
+                if (isBlockedByPendingMarkerLocked()) {
+                    return@withExclusiveLock SessionStoreResult.Success(null)
+                }
+                val raw = fileOps.readBounded(sessionFile, SessionEnvelope.MAX_ENVELOPE_BYTES)
+                    ?: return@withExclusiveLock SessionStoreResult.Success(null)
+                val parsed = SessionEnvelope.parse(raw)
+                    ?: return@withExclusiveLock SessionStoreResult.Failure(SessionStoreError.READ_FAILED)
+                val aad = SessionEnvelope.buildAad(parsed.header, scopeContext)
+                val plaintext = cipherProvider.decrypt(parsed.iv, aad, parsed.ciphertextWithTag)
+                try {
+                    val record = SessionPayloadCodec.decode(plaintext)
+                        ?: return@withExclusiveLock SessionStoreResult.Failure(SessionStoreError.READ_FAILED)
+                    SessionStoreResult.Success(record)
+                } finally {
+                    plaintext.fill(0)
+                }
             }
         } catch (_: Exception) {
             SessionStoreResult.Failure(SessionStoreError.READ_FAILED)
         }
     }
 
-    override fun markCleanupPending(): SessionStoreResult<Unit> = synchronized(lock) {
+    override fun markCleanupPending(): SessionStoreResult<Unit> {
         return try {
-            // Persist the durable cleanup marker BEFORE removing session files so any crash
-            // or interruption mid-logout fails closed across process restarts.
-            val markerTemp = createTempFile()
-            fileOps.writeAtomicDurable(
-                dir = storageDir,
-                targetFile = cleanupMarkerFile,
-                tempFile = markerTemp,
-                bytes = CLEANUP_MARKER_PAYLOAD,
-            )
-            fileOps.deleteIfExistsDurable(storageDir, sessionFile)
-            deleteAllTempFilesStrict()
-            SessionStoreResult.Success(Unit)
-        } catch (_: Exception) {
-            SessionStoreResult.Failure(SessionStoreError.CLEANUP_FAILED)
-        }
-    }
+            withExclusiveLock(createDirIfMissing = true) {
+                // Fail-closed in-process immediately so even if persisting the marker fails,
+                // this process will not restore or accept new saves until completeCleanup succeeds.
+                scopeState.quarantined = true
+                scopeState.epoch += 1L
 
-    override fun completeCleanup(): SessionStoreResult<Unit> = synchronized(lock) {
-        return try {
-            // If session ciphertext exists without a cleanup marker, durably persist the marker
-            // before deleting anything so a mid-cleanup failure (e.g. Keystore unavailable during
-            // key deletion) still fails closed with CleanupPending across process restarts.
-            if (fileOps.exists(sessionFile) && !fileOps.exists(cleanupMarkerFile)) {
+                // Persist the durable cleanup marker BEFORE removing session files so any crash
+                // or interruption mid-logout fails closed across process restarts.
                 val markerTemp = createTempFile()
-                fileOps.writeAtomicDurable(
-                    dir = storageDir,
-                    targetFile = cleanupMarkerFile,
-                    tempFile = markerTemp,
-                    bytes = CLEANUP_MARKER_PAYLOAD,
-                )
+                try {
+                    fileOps.writeAtomicDurable(
+                        dir = storageDir,
+                        targetFile = cleanupMarkerFile,
+                        tempFile = markerTemp,
+                        bytes = CLEANUP_MARKER_PAYLOAD,
+                    )
+                } catch (_: PostRenameSyncException) {
+                    fileOps.deleteBestEffort(storageDir, sessionFile)
+                    fileOps.deleteBestEffort(storageDir, intentMarkerFile)
+                    return@withExclusiveLock SessionStoreResult.Failure(SessionStoreError.CLEANUP_FAILED)
+                }
+
+                fileOps.deleteIfExistsDurable(storageDir, sessionFile)
+                fileOps.deleteIfExistsDurable(storageDir, intentMarkerFile)
+                deleteAllTempFilesStrict()
+                SessionStoreResult.Success(Unit)
             }
-            // Remove all session artifacts and the per-app Keystore key BEFORE deleting the
-            // durable cleanup marker so any failure keeps CleanupPending active for retry.
-            fileOps.deleteIfExistsDurable(storageDir, sessionFile)
-            deleteAllTempFilesStrict()
-            cipherProvider.deleteKey()
-            if (fileOps.exists(storageDir)) {
-                fileOps.fsyncDirectory(storageDir)
-            }
-            fileOps.deleteIfExistsDurable(storageDir, cleanupMarkerFile)
-            SessionStoreResult.Success(Unit)
         } catch (_: Exception) {
             SessionStoreResult.Failure(SessionStoreError.CLEANUP_FAILED)
         }
     }
 
-    override fun isCleanupPending(): SessionStoreResult<Boolean> = synchronized(lock) {
+    override fun completeCleanup(): SessionStoreResult<Unit> =
+        completeCleanupInternal(expectedEpoch = null).let { outcome ->
+            when (outcome) {
+                is SessionStoreResult.Success -> SessionStoreResult.Success(Unit)
+                is SessionStoreResult.Failure -> outcome
+            }
+        }
+
+    /**
+     * Completes cleanup ONLY if the store's current epoch still matches [expectedEpoch].
+     *
+     * Returns `Success(false)` without touching disk or Keystore if a newer epoch is already
+     * active, ensuring a stale failure/retry from an older epoch can never corrupt a newer session.
+     */
+    fun completeCleanupIfEpoch(expectedEpoch: Long): SessionStoreResult<Boolean> =
+        completeCleanupInternal(expectedEpoch = expectedEpoch)
+
+    private fun completeCleanupInternal(expectedEpoch: Long?): SessionStoreResult<Boolean> {
         return try {
-            SessionStoreResult.Success(fileOps.exists(cleanupMarkerFile))
+            withExclusiveLock(createDirIfMissing = false) {
+                if (expectedEpoch != null && scopeState.epoch != expectedEpoch) {
+                    return@withExclusiveLock SessionStoreResult.Success(false)
+                }
+
+                val hasSession = when (fileOps.probe(sessionFile)) {
+                    FilePresence.ABSENT -> false
+                    FilePresence.REGULAR_FILE -> true
+                    FilePresence.NON_REGULAR_ENTRY -> throw IOException("Session path is not a regular file")
+                }
+                val hasIntent = when (fileOps.probe(intentMarkerFile)) {
+                    FilePresence.ABSENT -> false
+                    FilePresence.REGULAR_FILE -> true
+                    FilePresence.NON_REGULAR_ENTRY -> throw IOException("Intent path is not a regular file")
+                }
+                val hasMarker = when (fileOps.probe(cleanupMarkerFile)) {
+                    FilePresence.ABSENT -> false
+                    FilePresence.REGULAR_FILE -> true
+                    FilePresence.NON_REGULAR_ENTRY -> throw IOException("Marker path is not a regular file")
+                }
+
+                // If any session/intent artifact exists without cleanup.pending, durably persist
+                // cleanup.pending before deleting anything so a mid-cleanup failure stays fail closed.
+                if ((hasSession || hasIntent) && !hasMarker) {
+                    scopeState.quarantined = true
+                    val markerTemp = createTempFile()
+                    try {
+                        fileOps.writeAtomicDurable(
+                            dir = storageDir,
+                            targetFile = cleanupMarkerFile,
+                            tempFile = markerTemp,
+                            bytes = CLEANUP_MARKER_PAYLOAD,
+                        )
+                    } catch (_: PostRenameSyncException) {
+                        fileOps.deleteBestEffort(storageDir, sessionFile)
+                        fileOps.deleteBestEffort(storageDir, intentMarkerFile)
+                        return@withExclusiveLock SessionStoreResult.Failure(SessionStoreError.CLEANUP_FAILED)
+                    }
+                }
+
+                // Remove all ciphertext, intent, and staging files, destroy the Keystore alias,
+                // and verify key absence BEFORE deleting cleanup.pending.
+                fileOps.deleteIfExistsDurable(storageDir, sessionFile)
+                fileOps.deleteIfExistsDurable(storageDir, intentMarkerFile)
+                deleteAllTempFilesStrict()
+                cipherProvider.deleteKey()
+                if (cipherProvider.hasKey()) {
+                    throw AeadCryptoException()
+                }
+                if (fileOps.probeDirectory(storageDir) == DirPresence.DIRECTORY) {
+                    fileOps.fsyncDirectory(storageDir)
+                }
+                fileOps.deleteIfExistsDurable(storageDir, cleanupMarkerFile)
+
+                scopeState.quarantined = false
+                scopeState.epoch += 1L
+                SessionStoreResult.Success(true)
+            }
+        } catch (_: Exception) {
+            SessionStoreResult.Failure(SessionStoreError.CLEANUP_FAILED)
+        }
+    }
+
+    override fun isCleanupPending(): SessionStoreResult<Boolean> {
+        return try {
+            withExclusiveLock(createDirIfMissing = false) {
+                SessionStoreResult.Success(isBlockedByPendingMarkerLocked())
+            }
         } catch (_: Exception) {
             SessionStoreResult.Failure(SessionStoreError.READ_FAILED)
+        }
+    }
+
+    private fun <T> withExclusiveLock(createDirIfMissing: Boolean, block: () -> T): T {
+        scopeState.lock.lock()
+        try {
+            return fileOps.withProcessLock(storageDir, createDirIfMissing, block)
+        } finally {
+            scopeState.lock.unlock()
+        }
+    }
+
+    @Throws(IOException::class)
+    private fun isBlockedByPendingMarkerLocked(): Boolean {
+        val cleanupPresence = fileOps.probe(cleanupMarkerFile)
+        if (cleanupPresence == FilePresence.NON_REGULAR_ENTRY) {
+            throw IOException("Cleanup marker is not a regular file")
+        }
+        val intentPresence = fileOps.probe(intentMarkerFile)
+        if (intentPresence == FilePresence.NON_REGULAR_ENTRY) {
+            throw IOException("Intent marker is not a regular file")
+        }
+        return cleanupPresence == FilePresence.REGULAR_FILE ||
+            intentPresence == FilePresence.REGULAR_FILE ||
+            scopeState.quarantined
+    }
+
+    /**
+     * Fail-closed quarantine after an uncertain commit:
+     * 1. Sets in-process quarantine immediately.
+     * 2. Best-effort writes `cleanup.pending`.
+     * 3. Best-effort deletes `session.v1.enc` and staging temp files.
+     * 4. Independently attempts Keystore key destruction + absence verification even if
+     *    both marker-write and file-delete failed.
+     */
+    private fun enterUncertainCommitQuarantineLocked() {
+        scopeState.quarantined = true
+
+        // 1. Best-effort durable cleanup marker.
+        fileOps.writeQuarantineMarkerBestEffort(
+            dir = storageDir,
+            targetFile = cleanupMarkerFile,
+            tempFile = createTempFile(),
+            bytes = CLEANUP_MARKER_PAYLOAD,
+        )
+
+        // 2. Best-effort delete ciphertext and staging files.
+        fileOps.deleteBestEffort(storageDir, sessionFile)
+        try {
+            val temps = fileOps.listTempFiles(storageDir, TEMP_PREFIX, TEMP_SUFFIX)
+            for (temp in temps) {
+                fileOps.deleteBestEffort(storageDir, temp)
+            }
+        } catch (_: Exception) {
+            // Continue to independent key destruction.
+        }
+
+        // 3. Independent Keystore key destruction + absence check regardless of filesystem failures.
+        try {
+            cipherProvider.deleteKey()
+            cipherProvider.hasKey()
+        } catch (_: Exception) {
+            // Key destruction could not be confirmed; in-process quarantine remains set and
+            // caller receives COMMIT_UNCERTAIN. Post-process-death guarantee is NOT claimed
+            // when marker-write, file-delete, and key-destruction all fail.
         }
     }
 
@@ -179,21 +434,24 @@ class AndroidKeystoreSessionStore internal constructor(
         const val DEFAULT_SCOPE: String = "default"
         internal const val ROOT_SUBDIR: String = "acloudroid_secure_session"
         internal const val SESSION_FILE_NAME: String = "session.v1.enc"
+        internal const val INTENT_MARKER_FILE_NAME: String = "commit.intent"
         internal const val CLEANUP_MARKER_FILE_NAME: String = "cleanup.pending"
         internal const val TEMP_PREFIX: String = ".tmp."
         internal const val TEMP_SUFFIX: String = ".staging"
 
         private const val MAX_SCOPE_LENGTH: Int = 48
+        private val INTENT_MARKER_PAYLOAD: ByteArray =
+            "ACSS_COMMIT_INTENT_V1".toByteArray(Charsets.UTF_8)
         private val CLEANUP_MARKER_PAYLOAD: ByteArray =
             "ACSS_CLEANUP_PENDING_V1".toByteArray(Charsets.UTF_8)
 
         /**
-         * Creates a per-app [AndroidKeystoreSessionStore] rooted in `context.noBackupFilesDir`.
+         * Returns the canonical single-owner per-app [AndroidKeystoreSessionStore] rooted in
+         * `context.noBackupFilesDir`.
          *
-         * @param context Android context; [Context.getApplicationContext] is used.
-         * @param storeScope Isolated scope identifier (`[A-Za-z0-9._-]`, 1..48 chars, no `..`).
-         * @throws IllegalArgumentException if [storeScope] is invalid.
-         * @throws IllegalStateException if `noBackupFilesDir` is unavailable.
+         * Repeated calls for the same canonical directory and [storeScope] return the same
+         * process-wide owner instance so callers (including future JNI bridges) never construct
+         * competing stores over the same scope.
          */
         fun create(
             context: Context,
@@ -206,12 +464,14 @@ class AndroidKeystoreSessionStore internal constructor(
             val storageDir = File(File(noBackupRoot, ROOT_SUBDIR), storeScope)
             val keyAlias = "app.acloudroid.suite.securestorage.v1.$storeScope"
             val scopeContext = buildScopeContext(storeScope)
-            return AndroidKeystoreSessionStore(
-                storageDir = storageDir,
-                scopeContext = scopeContext,
-                cipherProvider = AndroidKeystoreAeadProvider(keyAlias),
-                fileOps = PosixFileStorageOps(),
-            )
+            return CanonicalScopeRegistry.getOrCreateStore(storageDir, storeScope) {
+                AndroidKeystoreSessionStore(
+                    storageDir = storageDir,
+                    scopeContext = scopeContext,
+                    cipherProvider = AndroidKeystoreAeadProvider(keyAlias),
+                    fileOps = PosixFileStorageOps(),
+                )
+            }
         }
 
         internal fun buildScopeContext(storeScope: String): ByteArray =

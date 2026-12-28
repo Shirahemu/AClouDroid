@@ -27,7 +27,18 @@ internal class JvmFakeKeystoreAeadProvider : AeadCipherProvider {
     var keyGenerationCount: Int = 0
         private set
 
-    fun hasKey(): Boolean = synchronized(lock) { key != null }
+    var decryptCallCount: Int = 0
+        private set
+
+    var deleteKeyCallCount: Int = 0
+        private set
+
+    override fun hasKey(): Boolean = synchronized(lock) {
+        if (unavailable) throw AeadCryptoException()
+        key != null
+    }
+
+    fun hasKeyUnchecked(): Boolean = synchronized(lock) { key != null }
 
     fun revokeKeyExternally() = synchronized(lock) {
         key = null
@@ -70,6 +81,7 @@ internal class JvmFakeKeystoreAeadProvider : AeadCipherProvider {
         aad: ByteArray,
         ciphertextWithTag: ByteArray,
     ): ByteArray = synchronized(lock) {
+        decryptCallCount += 1
         if (unavailable) throw AeadCryptoException()
         if (failNextDecrypt) {
             failNextDecrypt = false
@@ -89,6 +101,7 @@ internal class JvmFakeKeystoreAeadProvider : AeadCipherProvider {
     }
 
     override fun deleteKey() = synchronized(lock) {
+        deleteKeyCallCount += 1
         if (unavailable) throw AeadCryptoException()
         if (failNextDelete) {
             failNextDelete = false
