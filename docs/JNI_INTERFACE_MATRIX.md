@@ -1,0 +1,368 @@
+# AClouDroid JNI/Kotlin Bridge — Interface Matrix (Draft for Cross-Agent Alignment)
+
+Status: **DRAFT (not yet approved/agreed)** — prepared for cross-agent review & alignment (branch `agent/jni-bridge-01`, base `aabb7bd`).
+Scope: Rust `cdylib` (`rust-core/crates/icloud-jni`) <-> Typed Kotlin wrapper (`android-suite/jni-bridge`), bridging `icloud-photos-facade` (`AccountPhotosFacade`) and `android-suite/secure-storage` (`SessionStore`) / `android-suite/photos` (`PhotosBackendGateway`).
+
+> [!IMPORTANT]
+> **Explicit Limitations & Spec Gaps (No Unverified Claims)**
+> 1. The agreed detailed spec at `https://github.com/Shirahemu/AClouDroid/pull/8#issuecomment-8134990149` was **not accessible** from this offline sandbox environment. Any naming, wire-format, or error-code differences from that comment must be reconciled during human/coordinator review.
+> 2. Build/test commands (`cargo test`, `cargo clippy`, `./gradlew`) were **not executed** inside this sandbox because host Rust/JDK/Android toolchains are outside the permitted sandbox. Verification commands for the coordinator are listed in §10.
+> 3. **Managed memory zeroization**: `ByteArray.fill(0)` on JVM/ART is **best-effort only** (ART compacting/copying GC, Binder/Keystore IPC, and JCA internals may retain prior copies). Rust `zeroize` scrubs owned buffers on drop but cannot erase copies outside Rust's address space.
+> 4. **Live Apple compatibility**: Unverified; all tests use offline synthetic doubles/fixtures.
+> 5. **No UniFFI**: Hand-written audited JNI 1.6 C-ABI table (`icloud-jni/src/jni_abi.rs`).
+> 6. **Untouched boundaries**: `icloud-transport`, `icloud-session`, `android-suite/photos`, `android-suite/design`, and `android-suite/secure-storage` are **not modified** by this PR.
+
+---
+
+## 1. ABI Handshake & Hard Wire Bounds
+
+| Constant | Value | Enforcement |
+| --- | --- | --- |
+| `JNI_ABI_MAJOR` | `1` | Must match exactly (`expectedMajor == 1`) |
+| `JNI_ABI_MINOR` | `0` | Forward-compatible (`expectedMinor <= 0`) |
+| `DTO_SCHEMA_VERSION` | `1` | Required in every JSON request/response (`schemaVersion == 1`) |
+| `MAX_DTO_JSON_BYTES` | `1_048_576` (1 MiB) | Checked on both Kotlin and Rust sides before decode/return |
+| `MAX_SECRET_BYTES` | `16_384` (16 KiB) | Cookie header & general secret `ByteArray` cap (matches `:secure-storage` `MAX_COOKIE_HEADER_BYTES = 16 KiB` and exceeds `icloud-transport` `MAX_HEADER_VALUE_LEN = 8 KiB`) |
+| `MAX_APPLE_ID_BYTES` | `1_024` | Separate secret `ByteArray` cap for `beginSignIn` (does not shrink RFC/UTF-8 IDs) |
+| `MAX_PASSWORD_BYTES` | `4_096` | Separate secret `ByteArray` cap for `beginSignIn` (bounded DoS cap that does not silently shrink `icloud-auth::SecretPassword` for long UTF-8 passphrases) |
+| `MAX_VERIFICATION_CODE_BYTES` | `64` | Separate secret `ByteArray` cap for `verifySecondFactor` |
+| `MAX_DSID_BYTES` | `64` | Separate secret `ByteArray` cap for `SessionStore` callback (strict 1..=64 ASCII `[A-Za-z0-9_-]`, no trim/normalization) |
+| `MAX_CLIENT_ID_BYTES` | `64` | Session/JNI/Android Keystore `clientId`: strictly 1..=64 ASCII `[A-Za-z0-9_-]` with **zero** trimming, normalization, or transformation (per coordinator decision PR #8 comment `8145230447`; broader internal Photos Core remains unchanged) |
+| `MAX_ARTIFACT_KEY_LEN` | `64` | Safe ASCII `[A-Za-z0-9_-]{1,64}` key for trusted-root `StagedFile` downloads |
+| `DEFAULT_MAX_CONCURRENT_OPS` | `32` (configurable `1..=64`) | Per-bridge non-blocking semaphore (`QUEUE_FULL` when saturated) |
+| `MAX_ACTIVE_BRIDGES` | `16` | Process-local bounded `BridgeRegistry` |
+| `MAX_CANCELLATION_HANDLES_PER_BRIDGE` | `64` | Per-bridge `OperationTable` |
+| `MAX_AUTH_ATTEMPTS_PER_BRIDGE` | `16` | Per-bridge `AuthAttemptTable` |
+| `DEFAULT_STORE_QUEUE_CAPACITY` | `16` | Bounded `sync_channel` to dedicated blocking `StoreWorker` thread |
+
+**Wire rules**:
+- All JSON DTOs cross JNI strictly as UTF-8 `ByteArray` (`jbyteArray`), **never** `String` / `jstring` (avoids JNI Modified UTF-8 corruption and immutable string copies).
+- All request DTOs use `#[serde(deny_unknown_fields)]` and require `schemaVersion = 1`.
+- Secrets (`appleId`, `password`, 2FA `code`, `dsid`, `cookieHeader`) **never** appear in JSON DTOs, logs, `Debug`, or `toString()`.
+- Raw signed CDN URLs, `ckdatabasews` URLs, cookies, HTTP headers, and Apple server bodies **never** cross JNI.
+
+---
+
+## 2. Exact Opaque Handle Models
+
+| Handle | Fields | Ownership & Invalidation Rules |
+| --- | --- | --- |
+| `BridgeOwnerHandle` | `ownerId: Long` (`> 0`, monotonic `u64`, never reused) | Created by `createBridge`; invalidated immediately and idempotently by `close()`. Use after close returns `HANDLE_CLOSED`; `<= 0` or unknown owner returns `INVALID_HANDLE` / `HANDLE_CLOSED`. |
+| `OperationHandle` | `ownerId: Long`, `opId: Long` (`> 0`, monotonic per client) | Registered before invoking any async JNI call; unregistered via RAII guard on return/unwind. `cancelOperation(ownerId, opId)` is idempotent. |
+| `AuthAttemptHandle` | `ownerId: Long`, `attemptId: Long`, `sessionGeneration: Long` | Issued ONLY by `SignInOutcome.SecondFactorRequired`. Required by `requestSmsCode` and `verifySecondFactor`. Cross-owner -> `INVALID_HANDLE`; stale, superseded by newer `beginSignIn`, post-`cancelSignIn`, post-`logout`, or generation mismatch -> `STALE_ATTEMPT` / `CANCELLED`. |
+| `OpaqueMediaHandle` | `ownerId: Long`, `generation: Long`, `tokenId: Long`, `variant: MediaVariant` (`THUMBNAIL`, `MEDIUM`, `ORIGINAL`, `VIDEO_COMPLEMENT`) | Issued by library/changes/refresh/album/smart-album/recently-deleted queries. Mapped in Rust per-owner bounded `MediaHandleTable` to `icloud_photos_facade::MediaHandle`. Cleared immediately on generation change, `logout`, `retryCleanup`, or `close`. Cross-owner -> `INVALID_HANDLE`; generation mismatch -> `SESSION_INVALIDATED`; evicted/unknown -> `STALE_MEDIA_HANDLE`. |
+
+---
+
+## 3. Exact Kotlin <-> Rust JNI Entry Points (`JniNativeTransport`)
+
+Package: `app.acloudroid.suite.jnibridge`
+Class: `JniNativeTransport` (native library name: `"icloud_jni"`, JNI 1.6 `JNI_OnLoad`).
+Every method returns strict UTF-8 JSON `ByteArray` containing `ResponseEnvelope<T>` (never throws Java exceptions; Rust panics return `INTERNAL_PANIC` envelope).
+
+| Kotlin `external fun` Signature | Rust C-ABI Symbol | Secret `ByteArray` Args | Commit-Point? |
+| --- | --- | --- | --- |
+| `nativeHandshake(requestJson: ByteArray): ByteArray` | `Java_app_acloudroid_suite_jnibridge_JniNativeTransport_nativeHandshake` | None | No |
+| `nativeCreateBridge(requestJson: ByteArray, storeCallback: SessionStoreNativeCallback): ByteArray` | `..._nativeCreateBridge` | None | No |
+| `nativeCloseBridge(ownerId: Long): ByteArray` | `..._nativeCloseBridge` | None | Idempotent teardown |
+| `nativeCancelOperation(ownerId: Long, opId: Long): ByteArray` | `..._nativeCancelOperation` | None | Idempotent signal |
+| `nativeGetStatus(ownerId: Long): ByteArray` | `..._nativeGetStatus` | None | No |
+| `nativeCancelSignIn(ownerId: Long): ByteArray` | `..._nativeCancelSignIn` | None | No |
+| `nativeRetryCleanup(ownerId: Long): ByteArray` | `..._nativeRetryCleanup` | None | Yes (cleanup commit) |
+| `nativeBeginSignIn(ownerId: Long, opId: Long, requestJson: ByteArray, appleIdUtf8: ByteArray, passwordUtf8: ByteArray): ByteArray` | `..._nativeBeginSignIn` | `appleIdUtf8`, `passwordUtf8` | Yes if `Authenticated` |
+| `nativeRequestSmsCode(ownerId: Long, opId: Long, requestJson: ByteArray): ByteArray` | `..._nativeRequestSmsCode` | None | No |
+| `nativeVerifySecondFactor(ownerId: Long, opId: Long, requestJson: ByteArray, codeUtf8: ByteArray): ByteArray` | `..._nativeVerifySecondFactor` | `codeUtf8` | Yes if `Authenticated` |
+| `nativeRefreshSession(ownerId: Long, opId: Long): ByteArray` | `..._nativeRefreshSession` | None | Yes on rotation |
+| `nativeLogout(ownerId: Long, opId: Long): ByteArray` | `..._nativeLogout` | None | Yes (local revoke) |
+| `nativeCheckPrimaryZone(ownerId: Long, opId: Long): ByteArray` | `..._nativeCheckPrimaryZone` | None | No |
+| `nativeFetchLibraryPage(ownerId: Long, opId: Long, requestJson: ByteArray): ByteArray` | `..._nativeFetchLibraryPage` | None | No |
+| `nativeFetchChanges(ownerId: Long, opId: Long, requestJson: ByteArray): ByteArray` | `..._nativeFetchChanges` | None | No |
+| `nativeRefreshAssetUrls(ownerId: Long, opId: Long, requestJson: ByteArray): ByteArray` | `..._nativeRefreshAssetUrls` | None | No |
+| `nativeFetchRecentlyDeletedPage(ownerId: Long, opId: Long, requestJson: ByteArray): ByteArray` | `..._nativeFetchRecentlyDeletedPage` | None | No |
+| `nativeFetchRecentlyDeletedIds(ownerId: Long, opId: Long, requestJson: ByteArray): ByteArray` | `..._nativeFetchRecentlyDeletedIds` | None | No |
+| `nativeFetchAlbums(ownerId: Long, opId: Long, requestJson: ByteArray): ByteArray` | `..._nativeFetchAlbums` | None | No |
+| `nativeFetchAlbumAssets(ownerId: Long, opId: Long, requestJson: ByteArray): ByteArray` | `..._nativeFetchAlbumAssets` | None | No |
+| `nativeFetchSmartAlbumPage(ownerId: Long, opId: Long, requestJson: ByteArray): ByteArray` | `..._nativeFetchSmartAlbumPage` | None | No |
+| `nativeFetchCounts(ownerId: Long, opId: Long, requestJson: ByteArray): ByteArray` | `..._nativeFetchCounts` | None | No |
+| `nativeDownloadMedia(ownerId: Long, opId: Long, requestJson: ByteArray): ByteArray` | `..._nativeDownloadMedia` | None (safe `artifactKey` only; trusted root constructs `StagedFile` paths) | Yes (atomic rename) |
+
+### 3.1 Review #9 Integration Gate: Owner/Session-Bound `StagedFile` Staging Lease (BLOCKER — Draft for Secure Agent Alignment)
+
+> [!CAUTION]
+> **INTEGRATION BLOCKER (NOT YET COMPLETE):**
+> The current `TrustedStagedMediaRoot` in `icloud-jni` is **NOT sufficient** for production media wiring and must **NOT** be treated as satisfying Review #9. Specifically:
+> - **Current baseline only**: validates an absolute root directory with `symlink_metadata` no-follow, rejects arbitrary per-request paths from UI (`artifactKey` `[A-Za-z0-9_-]{1,64}` only), creates `gen-<generation>` subdirs, and passes `BoundedMediaDestination::StagedFile` to `AccountPhotosFacade::download_media` (which holds Rust `PublishPermit` across atomic rename).
+> - **Explicit Blockers remaining before integration**:
+>   1. **No trusted owner/session-bound staging lease yet**: `CreateBridgeRequestDto.stagedMediaRoot` still accepts a string parameter at bridge creation rather than receiving a host-provisioned, owner/session-bound staging lease from a trusted storage layer (arbitrary JNI callers must not supply raw paths).
+>   2. **No bounded storage quotas / reservation**: `TrustedStagedMediaRoot` does not enforce max entry count, total byte budget, per-lease byte reservation, or fail-closed eviction on quota exhaustion.
+>   3. **No coordinated cache validation & generation/orphan cleanup**: orphan `.tmp` sweep, post-logout/account-switch `gen-<old>` directory purge, and cache-read validation are not yet bound to a shared lease/storage owner with `:secure-storage` / `PhotosSandboxCache`.
+>   4. **No proof tests for owner/lease/quota/validation invariants**: synthetic tests proving lease revocation, quota exhaustion, eviction failure, and cross-generation isolation under the lease do not exist yet.
+
+#### Target Contract for Alignment with Secure Agent
+
+All media downloads MUST satisfy all five invariants simultaneously:
+1. **Single tracked media path only**: Every download executes exclusively through `AccountPhotosFacade::download_media` (`RequestScope::CookieFree`, `IdentityOnly`, streaming `BoundedMediaDestination::StagedFile`, atomic rename strictly under Rust `SessionHandle::acquire_publish_permit`). No second untracked media path is permitted.
+2. **Zero full-original buffering**: Originals and full media stream directly to the leased staging file; `BoundedMediaDestination::InMemory` is forbidden on the JNI boundary.
+3. **Zero raw paths from UI or arbitrary JNI callers**: Neither UI nor arbitrary JNI callers pass filesystem paths (`tempPath`, `finalPath`, or arbitrary root strings). Only the trusted platform storage owner issues a bounded, owner/session-bound staging lease (`leaseId`, `ownerId`, `generation`, `epoch`).
+4. **Bounded storage + fail-closed quotas**: Every lease reserves against explicit `(maxEntries, maxTotalBytes, maxEntryBytes)` budgets before streaming begins; quota or eviction failure aborts fail-closed without writing.
+5. **No-follow, epoch/generation isolation & cache validation**: Every directory and file step verifies `NOFOLLOW_LINKS` / `symlink_metadata`, isolates artifacts by `(generation, epoch)`, validates container magic bytes before commit, and sweeps orphan `.tmp` files and stale generations on logout, `CleanupPending`, account switch, and cold start.
+
+#### Proposed Lease Boundary (Draft — Requires Secure Agent Sign-Off)
+
+```kotlin
+// Invoked exclusively on the dedicated blocking worker (never UI thread, never reentrant)
+interface MediaStagingLeaseCallback {
+    // Reserves quota & creates a no-follow, generation/epoch-isolated staging lease.
+    // Returns lease frame or error code (QUOTA_EXCEEDED / POLICY_VIOLATION / CLEANUP_PENDING).
+    fun acquireStagingLease(
+        ownerId: Long,
+        generation: Long,
+        opId: Long,
+        artifactKeyUtf8: ByteArray,
+        sizeClassCode: Int,
+        maxBytes: Long,
+    ): ByteArray
+
+    // Finalizes accounting after Rust PublishPermit atomic rename succeeded.
+    fun confirmLeaseCommitted(leaseId: Long, bytesWritten: Long, magicCode: Int): Int
+
+    // Releases reservation & deletes staged temp artifact on error, cancel, or stale generation.
+    fun abortStagingLease(leaseId: Long): Int
+
+    // Purges stale generation directories & orphan temp files on logout/account switch/cold start.
+    fun purgeStaleGenerations(activeGeneration: Long): Int
+}
+```
+
+Open alignment items with the Secure agent before removing this blocker:
+- Whether `acquireStagingLease` returns a trusted pre-opened staging descriptor (`ParcelFileDescriptor`/FD) or a host-canonicalized directory handle inside the app's private cache sandbox (zero caller-supplied paths).
+- Exact quota defaults (`maxEntries`, `maxTotalBytes`, `maxThumbnailBytes`, `maxFullMediaBytes`) aligned with `PhotosSandboxCache` and `MediaDownloadLimits`.
+- Ownership of `purgeStaleGenerations` during `CleanupPending` and `ColdStartCleanupGate`.
+
+---
+
+## 4. Exact Reverse JNI Callback Signatures (`SessionStoreNativeCallback`)
+
+Invoked **exclusively** on Rust's dedicated single-threaded blocking worker (`"icloud-jni-store"`), never on Tokio async reactor threads and never on the Android UI thread.
+Held by Rust via a single `GlobalRef` deleted deterministically on `close()` / `Drop`.
+
+```kotlin
+package app.acloudroid.suite.jnibridge
+
+interface SessionStoreNativeCallback {
+    // JNI descriptor: (IJ[B[B[B)I
+    // regionCode: 0x01 = GLOBAL, 0x02 = MAINLAND_CHINA
+    // Returns: 0 = OK, 1 = READ_FAILED, 2 = WRITE_FAILED, 3 = COMMIT_UNCERTAIN, 4 = CLEANUP_FAILED
+    fun saveAtomic(
+        regionCode: Int,
+        generation: Long,
+        dsidUtf8: ByteArray,
+        cookieHeaderUtf8: ByteArray,
+        clientIdUtf8: ByteArray,
+    ): Int
+
+    // JNI descriptor: ()[B
+    // Returns binary frame:
+    //   [0x00]                       -> empty (exact length 1; trailing bytes fail closed with READ_FAILED)
+    //   [0x01][region:1B][gen:8B BE][dsidLen:2B BE][dsid][cidLen:2B BE][cid][cookieLen:4B BE][cookie]
+    //   [0x02]                       -> READ_FAILED
+    // Any unknown tag (e.g. 0x03..0xFF), truncated/trailing frame, invalid region, invalid dsid,
+    // or invalid clientId (outside 1..=64 ASCII [A-Za-z0-9_-], no trim/normalization) fails closed
+    // with SessionStoreError::ReadFailed.
+    fun load(): ByteArray
+
+    // JNI descriptor: ()I  (0 = OK, 4 = CLEANUP_FAILED)
+    fun markCleanupPending(): Int
+
+    // JNI descriptor: ()I  (0 = OK, 4 = CLEANUP_FAILED)
+    fun completeCleanup(): Int
+
+    // JNI descriptor: ()I  (0 = FALSE, 1 = TRUE, 2 = READ_FAILED)
+    fun isCleanupPending(): Int
+}
+```
+
+### Callback Safety & Exception / Reentrancy Rules
+
+1. **Exception Boundary**: Rust calls `ExceptionCheck` after every callback. Any Java/Kotlin `Throwable` is cleared with `ExceptionClear` (never propagated or logged) and mapped fail-closed:
+   - `saveAtomic` throwable or unknown status -> `SessionStoreError::CommitUncertain`
+   - `load` / `isCleanupPending` throwable -> `SessionStoreError::ReadFailed`
+   - `markCleanupPending` / `completeCleanup` throwable -> `SessionStoreError::CleanupFailed`
+2. **Reentrancy Prohibition**:
+   - Rust sets thread-local `IN_BRIDGE_CALLBACK = true` on `"icloud-jni-store"` around every callback; any reentrant `native*` call returns `REENTRANCY_DENIED` without acquiring locks.
+   - Kotlin `SessionStoreCallbackAdapter` sets `ThreadLocal<Boolean> inStoreCallback = true` around every callback; any reentrant `JniBridgeClient` call returns `BridgeErrorCode.REENTRANCY_DENIED` before crossing JNI.
+3. **Secret Handoff with `:secure-storage` (`AndroidKeystoreSessionStore`)**:
+   - The integrating agent adapts `SessionStoreCallbackAdapter` directly onto `app.acloudroid.suite.securestorage.SessionStore` (`AndroidKeystoreSessionStore.create(appContext, scope)`):
+     - `saveAtomic` constructs `StoredSessionRecord.create(...)`, runs `record.use { store.saveAtomic(it) }`, and zeroes `dsidUtf8` and `cookieHeaderUtf8` in `finally`.
+     - `load` calls `store.load()`, encodes `StoredSessionRecord` directly into the binary frame inside `record.use { ... }` without intermediate `String` copies of `dsid`/`cookieHeader`.
+   - Must keep a single canonical `AndroidKeystoreSessionStore` instance per scope (never construct competing instances).
+
+---
+
+## 5. Exact State & Outcome Models (Kotlin `:jni-bridge`)
+
+```kotlin
+enum class BridgeRegion { GLOBAL, MAINLAND_CHINA }
+
+enum class SessionStateKind {
+    SIGNED_OUT, ACTIVE, EXPIRED, LOGGED_OUT, CLEANUP_PENDING
+}
+
+data class SessionSummary(
+    val state: SessionStateKind,
+    val region: BridgeRegion,
+    val generation: Long,
+    val hasAuthToken: Boolean,
+    val hasHsaTrust: Boolean,
+    val hasCloudKitPcs: Boolean,
+    val hasCkDatabaseEndpoint: Boolean,
+    val hasDriveEndpoint: Boolean,
+    val hasDocsEndpoint: Boolean,
+    val hasCalendarEndpoint: Boolean,
+    val hasContactsEndpoint: Boolean,
+    val hasPhotosUploadEndpoint: Boolean,
+)
+
+data class SessionStatus(
+    val ownerId: Long,
+    val summary: SessionSummary,
+    val authInProgress: Boolean,
+)
+
+sealed interface SignInOutcome {
+    data class SecondFactorRequired(
+        val attempt: AuthAttemptHandle,
+        val challenge: SecondFactorChallenge,
+    ) : SignInOutcome
+
+    data class Authenticated(val status: SessionStatus) : SignInOutcome
+
+    data class RecoveryRequired(val reason: RecoveryReason) : SignInOutcome
+}
+
+sealed interface BridgeResult<out T> {
+    data class Success<T>(val value: T) : BridgeResult<T>
+
+    /**
+     * Operation crossed its irreversible local commit-point (e.g., SessionHandle::establish
+     * or atomic file rename) BEFORE or CONCURRENTLY with cancellation.
+     * Callers MUST consume [value] (or explicitly call logout / generation cleanup) rather
+     * than treating the operation as cancelled.
+     */
+    data class CommittedAfterCancel<T>(val value: T) : BridgeResult<T>
+
+    data class Failure(val error: BridgeError) : BridgeResult<Nothing>
+}
+```
+
+---
+
+## 6. Exact Cancellation Semantics (Before vs. After Commit-Point)
+
+| Operation | Commit-Point | Cancel Strictly BEFORE Commit-Point | Cancel AT/AFTER Commit-Point |
+| --- | --- | --- | --- |
+| `beginSignIn` (direct auth) | `SessionHandle::establish` under `session_transition_lock` | Aborts SRP/network; returns `Failure(CANCELLED)`; session remains `SIGNED_OUT`. | Returns `CommittedAfterCancel(SignInOutcome.Authenticated(status))`; Kotlin does **not** swallow as `CancellationException`. Caller must consume active session or call `logout()`. |
+| `verifySecondFactor` | `SessionHandle::establish` under `session_transition_lock` | Aborts 2FA verify; returns `Failure(CANCELLED)`; session remains `SIGNED_OUT`. | Returns `CommittedAfterCancel(SignInOutcome.Authenticated(status))`. |
+| `downloadMedia` | Atomic `fs::rename(temp_path, final_path)` under `PublishPermit` | Aborts stream, deletes `temp_path`; returns `Failure(CANCELLED)`. | File is atomically published; returns `CommittedAfterCancel(DownloadMediaResult)` with `generation` for platform generation-scoped cleanup. |
+| `logout` | `SessionHandle::begin_logout_local` (`CleanupPending` + local wipe) | Local wipe is synchronous under lock; remote notify may cancel. | Returns `CommittedAfterCancel(Unit)` or `Failure(CLEANUP_PENDING)` if durable cleanup did not complete. |
+| Read-only queries (`fetchLibraryPage`, `fetchChanges`, `fetchAlbums`, etc.) | None (idempotent reads) | Aborts request; returns `Failure(CANCELLED)`. | No irreversible side effect; if response already projected, returns `Success` or `Failure(CANCELLED)`. |
+
+**Kotlin Coroutine Integration**:
+- Every async call on `JniBridgeClient` runs on a dedicated bounded blocking worker pool (never the Android main/UI thread; main-thread synchronous calls are rejected fail-closed with `MAIN_THREAD_BLOCKED`).
+- When a caller's coroutine is cancelled, `JniBridgeClient` invokes `nativeCancelOperation(ownerId, opId)` and awaits the native call's deterministic return under `NonCancellable` so that if Rust returned `ok = true, committed = true`, Kotlin delivers `BridgeResult.CommittedAfterCancel(value)` rather than throwing `CancellationException` and stranding a committed session!
+
+---
+
+## 7. Cross-Agent Error Mapping Matrix
+
+| Rust `FacadeError` / `BridgeErrorCode` | Wire `code` | Wire `protocolCode` | `:photos` `PhotosErrorCode` (suggested mapping) |
+| --- | --- | --- | --- |
+| `BridgeErrorCode::AbiMismatch` | `ABI_MISMATCH` | `UNKNOWN` | `UNKNOWN` (fail-closed disconnected) |
+| `BridgeErrorCode::HandleClosed` / `InvalidHandle` | `HANDLE_CLOSED` / `INVALID_HANDLE` | `UNKNOWN` | `UNKNOWN` |
+| `BridgeErrorCode::StaleAttempt` | `STALE_ATTEMPT` | `UNKNOWN` | `AUTH_EXPIRED` / reset 2FA flow |
+| `BridgeErrorCode::StaleMediaHandle` | `STALE_MEDIA_HANDLE` | `UNKNOWN` | Refresh media handles (`shouldRefreshMediaHandles = true`) |
+| `BridgeErrorCode::QueueFull` | `QUEUE_FULL` | `UNKNOWN` | `RATE_LIMITED` / retryable (`isRetryable = true`) |
+| `BridgeErrorCode::ReentrancyDenied` | `REENTRANCY_DENIED` | `CONFLICT` | `UNKNOWN` (programming invariant violation) |
+| `BridgeErrorCode::PayloadTooLarge` / `InvalidUtf8` / `SchemaVersionMismatch` / `InvalidRequest` | `PAYLOAD_TOO_LARGE` / `INVALID_UTF8` / `SCHEMA_VERSION_MISMATCH` / `INVALID_REQUEST` | `UNKNOWN` | `PARSE` / `UNKNOWN` |
+| `BridgeErrorCode::InternalPanic` | `INTERNAL_PANIC` | `UNKNOWN` | `UNKNOWN` |
+| `FacadeError::Cancelled` | `CANCELLED` | `CANCELLED` | `CANCELLED` |
+| `FacadeError::Auth(InvalidCredentials)` | `INVALID_CREDENTIALS` | `INVALID_CREDENTIALS` | `INVALID_CREDENTIALS` |
+| `FacadeError::Auth(InvalidCode)` | `INVALID_CODE` | `INVALID_CODE` | `INVALID_CODE` |
+| `FacadeError::Auth(WebAuthRequired(r))` | `WEB_AUTH_REQUIRED` + `recoveryReason` | `WEB_AUTH_REQUIRED` | `WEB_AUTH_REQUIRED` |
+| `FacadeError::Auth(AccountLocked)` | `ACCOUNT_LOCKED` | `ACCOUNT_LOCKED` | `ACCOUNT_LOCKED` |
+| `FacadeError::SessionExpired` / `SessionInvalidated` / `NotAuthenticated` / `RegionMismatch` | `AUTH_EXPIRED` / `SESSION_INVALIDATED` / `NOT_AUTHENTICATED` / `REGION_MISMATCH` | `AUTH_EXPIRED` | `AUTH_EXPIRED` |
+| `FacadeError::CleanupPending` | `CLEANUP_PENDING` | `CONFLICT` | `CLEANUP_PENDING` (block sign-in until `retryCleanup`) |
+| `FacadeError::Photos(SignedUrlExpired)` | `SIGNED_URL_EXPIRED` (`shouldRefreshMediaHandles = true`) | `UNKNOWN` | Refresh handles via `refreshAssetUrls` (do NOT rebuild session) |
+| `FacadeError::Photos(RateLimited)` | `RATE_LIMITED` (`retryAfterSecs`, `isRetryable = true`) | `RATE_LIMITED` | `RATE_LIMITED` |
+| `FacadeError::Photos(ZoneMissing)` / `PhotosEndpointUnavailable` | `ZONE_MISSING` / `PHOTOS_ENDPOINT_UNAVAILABLE` | `ZONE_MISSING` | `ZONE_MISSING` |
+| `SessionStoreError::ReadFailed` | `STORAGE_READ_FAILED` | `UNKNOWN` | `UNKNOWN` |
+| `SessionStoreError::WriteFailed` | `STORAGE_WRITE_FAILED` | `UNKNOWN` | `UNKNOWN` (prior active session preserved) |
+| `SessionStoreError::CommitUncertain` | `STORAGE_COMMIT_UNCERTAIN` | `UNKNOWN` | `CLEANUP_PENDING` (fail-closed) |
+| `SessionStoreError::CleanupFailed` | `STORAGE_CLEANUP_FAILED` | `UNKNOWN` | `CLEANUP_PENDING` (retryable) |
+
+---
+
+## 8. JSON Envelope Wire Format
+
+Every JNI method returns strict UTF-8 JSON (`<= 1 MiB`):
+
+```json
+{
+  "schemaVersion": 1,
+  "ok": true,
+  "committed": false,
+  "cancelledAfterCommit": false,
+  "data": { ... }
+}
+```
+
+Error envelope:
+
+```json
+{
+  "schemaVersion": 1,
+  "ok": false,
+  "committed": false,
+  "cancelledAfterCommit": false,
+  "error": {
+    "code": "STALE_ATTEMPT",
+    "protocolCode": "UNKNOWN",
+    "message": "Authentication attempt is stale, cancelled, or no longer active.",
+    "shouldRefreshMediaHandles": false,
+    "shouldResetCursor": false,
+    "isRetryable": false
+  }
+}
+```
+
+---
+
+## 9. Guidance for Parallel Agents
+
+1. **Secure-Storage / Keystore Integration Agent**:
+   - Wire `AndroidKeystoreSessionStore.create(appContext, scope)` to `SessionStoreNativeCallback` via `SessionStoreCallbackAdapter` (in `:jni-bridge`).
+   - Do not modify `SessionStoreContract.kt` or `AndroidKeystoreSessionStore.kt`; all 5 methods map 1:1.
+   - Ensure cold-start `ColdStartCleanupGate` runs BEFORE creating/signing into a `JniBridgeClient` (first-APK policy: no automatic `restore_session`).
+2. **Photos UI Integration Agent**:
+   - Plug `JniBridgeClient` behind `PhotosBackendGateway` in a future wiring PR (not this PR).
+   - Wrap user-entered Apple ID / password / 2FA code in `ZeroizableBytes` and close immediately after `beginSignIn` / `verifySecondFactor`.
+   - Always handle `BridgeResult.CommittedAfterCancel` explicitly (consume the active session or invoke `logout()`, never drop silently).
+   - Use `OpaqueMediaHandle` + `downloadMedia(tempPath, finalPath)` into generation-scoped sandbox cache directories; on `SIGNED_URL_EXPIRED` or `STALE_MEDIA_HANDLE`, call `refreshAssetUrls` without rebuilding the session.
+
+---
+
+## 10. Verification Commands for Coordinator
+
+From `rust-core/` (note: first run updates `Cargo.lock` with the new workspace member `icloud-jni`; no new external crates.io dependencies were added):
+
+```sh
+cargo fmt --all -- --check
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+From repository root (requires JDK 25 and Android SDK `platforms;android-37.0`):
+
+```sh
+./gradlew -p android-suite --no-daemon :jni-bridge:testDebugUnitTest :jni-bridge:lintDebug :jni-bridge:assembleDebug :jni-bridge:assembleRelease
+```

@@ -1,0 +1,1201 @@
+//! Offline synthetic integration tests for `icloud-jni`.
+//!
+//! Covers:
+//! - ABI handshake & versioned strict UTF-8 JSON DTO validation (<= 1 MiB, deny_unknown_fields)
+//! - Owner handle lifetime, cross-owner isolation, and idempotent close
+//! - 2FA attempt-bound lifecycle & stale attempt rejection
+//! - Media handle generation isolation & post-logout invalidation
+//! - Exact pre-commit vs post-commit cancellation semantics
+//! - Bounded operation queue (`QUEUE_FULL`)
+//! - Callback reentrancy guard (`REENTRANCY_DENIED`) on blocking store worker
+//! - Panic boundary (`INTERNAL_PANIC` without leaking panic payloads)
+//! - Zero raw URLs/cookies/headers/secrets in responses and errors
+
+use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Barrier, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use bytes::Bytes;
+use icloud_auth::{AuthHeaderSnapshot, AuthHttpClient, AuthHttpFuture, AuthHttpResponse};
+use icloud_jni::error::internal_panic_envelope_bytes;
+use icloud_jni::jni_abi::{
+    decode_is_cleanup_pending_status, decode_loaded_record_frame, is_valid_session_client_id,
+};
+use icloud_jni::protocol::{
+    AbiHandshakeRequestDto, AbiHandshakeResponseDto, BeginSignInRequestDto, CreateBridgeRequestDto,
+    CreateBridgeResponseDto, DTO_SCHEMA_VERSION, DownloadMediaRequestDto, ExpectedMediaKindDto,
+    JNI_ABI_MAJOR, JNI_ABI_MINOR, LibraryPageRequestDto, MAX_DTO_JSON_BYTES, MediaSizeClassDto,
+    OpaqueAuthAttemptHandleDto, PhotoPageDto, RegionDto, RequestSmsCodeRequestDto,
+    ResponseEnvelope, SessionStateKindDto, SessionStatusDto, SignInOutcomeDto, UnitResponseDto,
+    VerificationMethodKindDto, VerifySecondFactorRequestDto,
+};
+use icloud_jni::{
+    BridgeErrorCode, BridgeRegistry, CallbackReentrancyGuard, SessionStoreBackendAdapter,
+    StoreBackend,
+};
+use icloud_photos::{BoxFuture, MediaRequest, MediaStreamResponse, PhotosError};
+use icloud_photos_facade::{AccountPhotosFacade, MediaHttpClient};
+use icloud_policy::RequestScope;
+use icloud_session::{
+    InMemorySessionStore, SessionHandle, SessionHttpClient, SessionHttpFuture, SessionHttpResponse,
+    SessionStore, SessionStoreError, StoredSessionRecord,
+};
+use icloud_transport::{AuthRequest, Request, SecretValue, TransportError};
+use icloud_types::Region;
+use serde::de::DeserializeOwned;
+
+struct ScriptedAuth {
+    auth_responses: Mutex<VecDeque<Result<AuthHttpResponse, TransportError>>>,
+    session_responses: Mutex<VecDeque<Result<SessionHttpResponse, TransportError>>>,
+    delay_before_auth: Duration,
+}
+
+impl ScriptedAuth {
+    fn new(
+        auth_responses: Vec<Result<AuthHttpResponse, TransportError>>,
+        session_responses: Vec<Result<SessionHttpResponse, TransportError>>,
+    ) -> Self {
+        Self {
+            auth_responses: Mutex::new(auth_responses.into()),
+            session_responses: Mutex::new(session_responses.into()),
+            delay_before_auth: Duration::ZERO,
+        }
+    }
+
+    fn with_delay(mut self, delay: Duration) -> Self {
+        self.delay_before_auth = delay;
+        self
+    }
+}
+
+impl AuthHttpClient for ScriptedAuth {
+    fn send_auth<'a>(&'a self, _request: AuthRequest) -> AuthHttpFuture<'a> {
+        let delay = self.delay_before_auth;
+        let next = self
+            .auth_responses
+            .lock()
+            .ok()
+            .and_then(|mut q| q.pop_front())
+            .unwrap_or(Err(TransportError::ProtocolError));
+        Box::pin(async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            next
+        })
+    }
+
+    fn send_session<'a>(&'a self, _request: Request) -> SessionHttpFuture<'a> {
+        let next = self
+            .session_responses
+            .lock()
+            .ok()
+            .and_then(|mut q| q.pop_front())
+            .unwrap_or(Err(TransportError::ProtocolError));
+        Box::pin(async move { next })
+    }
+}
+
+struct ScriptedSession {
+    responses: Mutex<VecDeque<Result<SessionHttpResponse, TransportError>>>,
+    delay: Duration,
+}
+
+impl ScriptedSession {
+    fn empty() -> Self {
+        Self {
+            responses: Mutex::new(VecDeque::new()),
+            delay: Duration::ZERO,
+        }
+    }
+
+    fn with_responses(
+        responses: Vec<Result<SessionHttpResponse, TransportError>>,
+        delay: Duration,
+    ) -> Self {
+        Self {
+            responses: Mutex::new(responses.into()),
+            delay,
+        }
+    }
+}
+
+impl SessionHttpClient for ScriptedSession {
+    fn send<'a>(&'a self, _request: Request) -> SessionHttpFuture<'a> {
+        let delay = self.delay;
+        let next = self
+            .responses
+            .lock()
+            .ok()
+            .and_then(|mut q| q.pop_front())
+            .unwrap_or(Err(TransportError::ProtocolError));
+        Box::pin(async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            next
+        })
+    }
+}
+
+struct UnusedMedia;
+impl MediaHttpClient for UnusedMedia {
+    fn send_cookie_free_media(
+        &self,
+        _req: MediaRequest,
+    ) -> BoxFuture<'_, Result<MediaStreamResponse, PhotosError>> {
+        Box::pin(async move { Err(PhotosError::Cancelled) })
+    }
+}
+
+fn decode_env<T: DeserializeOwned>(
+    bytes: &[u8],
+) -> Result<ResponseEnvelope<T>, Box<dyn std::error::Error>> {
+    let env: ResponseEnvelope<T> = serde_json::from_slice(bytes)?;
+    assert_eq!(env.schema_version, DTO_SCHEMA_VERSION);
+    Ok(env)
+}
+
+type SyntheticAuthScript = (
+    Vec<Result<AuthHttpResponse, TransportError>>,
+    Vec<Result<SessionHttpResponse, TransportError>>,
+);
+
+fn two_factor_auth_responses() -> Result<SyntheticAuthScript, Box<dyn std::error::Error>> {
+    let auth = vec![
+        // SignInInit
+        Ok(AuthHttpResponse {
+            status: 200,
+            final_scope: RequestScope::Auth,
+            auth_headers: AuthHeaderSnapshot::default(),
+            body: Bytes::from_static(
+                br#"{"iteration":100,"salt":"MDEyMzQ1Njc4OWFiY2RlZg==","protocol":"s2k","b":"EtaH","c":"c-1"}"#,
+            ),
+        }),
+        // SignInComplete -> 409 HSA2
+        Ok(AuthHttpResponse {
+            status: 409,
+            final_scope: RequestScope::Auth,
+            auth_headers: AuthHeaderSnapshot {
+                scnt: Some(SecretValue::new("scnt-syn-1")?),
+                apple_id_session_id: Some(SecretValue::new("sid-syn-1")?),
+                ..AuthHeaderSnapshot::default()
+            },
+            body: Bytes::from_static(br#"{"authType":"hsa2"}"#),
+        }),
+        // AuthOptions
+        Ok(AuthHttpResponse {
+            status: 200,
+            final_scope: RequestScope::Auth,
+            auth_headers: AuthHeaderSnapshot::default(),
+            body: Bytes::from_static(
+                r#"{"phoneNumberVerification":{"trustedPhoneNumbers":[{"id":1,"numberWithDialCode":"•••• 42"}]},"trustedDeviceCount":1}"#
+                    .as_bytes(),
+            ),
+        }),
+        // TriggerTrustedDevicePush
+        Ok(AuthHttpResponse {
+            status: 202,
+            final_scope: RequestScope::Auth,
+            auth_headers: AuthHeaderSnapshot::default(),
+            body: Bytes::new(),
+        }),
+        // VerifyTrustedDeviceCode
+        Ok(AuthHttpResponse {
+            status: 204,
+            final_scope: RequestScope::Auth,
+            auth_headers: AuthHeaderSnapshot::default(),
+            body: Bytes::new(),
+        }),
+        // TrustBrowser
+        Ok(AuthHttpResponse {
+            status: 204,
+            final_scope: RequestScope::Auth,
+            auth_headers: AuthHeaderSnapshot {
+                apple_session_token: Some(SecretValue::new("ds-sess-syn")?),
+                apple_twosv_trust_token: Some(SecretValue::new("trust-syn")?),
+                ..AuthHeaderSnapshot::default()
+            },
+            body: Bytes::new(),
+        }),
+    ];
+    let session = vec![Ok(SessionHttpResponse {
+        status: 200,
+        final_scope: RequestScope::Session(Region::Global),
+        content_type: Some("application/json".to_owned()),
+        retry_after_secs: None,
+        set_cookies: vec![
+            SecretValue::new("X-APPLE-WEBAUTH-TOKEN=tok-syn; Domain=.icloud.com; Path=/; Secure")?,
+            SecretValue::new(
+                "X-APPLE-WEBAUTH-HSA-TRUST=hsa-syn; Domain=.icloud.com; Path=/; Secure",
+            )?,
+            SecretValue::new(
+                "X-APPLE-WEBAUTH-PCS-CloudKit=pcs-syn; Domain=.icloud.com; Path=/; Secure",
+            )?,
+        ],
+        body: Bytes::from_static(
+            br#"{"dsInfo":{"dsid":"9990777","hsaVersion":2},"webservices":{"ckdatabasews":{"url":"https://p42-ckdatabasews.icloud.com:443"}}}"#,
+        ),
+    })];
+    Ok((auth, session))
+}
+
+fn create_synthetic_bridge(
+    registry: &BridgeRegistry,
+    auth: Arc<ScriptedAuth>,
+    session_client: Arc<ScriptedSession>,
+    store: impl StoreBackend,
+    max_concurrent_ops: Option<usize>,
+) -> Result<u64, Box<dyn std::error::Error>> {
+    let req = serde_json::to_vec(&CreateBridgeRequestDto {
+        schema_version: DTO_SCHEMA_VERSION,
+        region: RegionDto::Global,
+        max_concurrent_ops,
+        max_media_handles: Some(64),
+        staged_media_root: None,
+    })?;
+    let resp_bytes =
+        registry.create_bridge_with_facade(&req, store, move |region, store_proxy, limits| {
+            let session = SessionHandle::new(region, session_client, store_proxy)?;
+            AccountPhotosFacade::from_parts(region, auth, session, Arc::new(UnusedMedia), limits)
+        });
+    let env: ResponseEnvelope<CreateBridgeResponseDto> = decode_env(&resp_bytes)?;
+    assert!(env.ok);
+    let data = env.data.ok_or("missing create response data")?;
+    Ok(data.owner_id)
+}
+
+#[test]
+fn handshake_and_strict_utf8_dto_bounds() -> Result<(), Box<dyn std::error::Error>> {
+    let registry = BridgeRegistry::new();
+
+    // 1. Valid handshake
+    let ok_req = serde_json::to_vec(&AbiHandshakeRequestDto {
+        schema_version: DTO_SCHEMA_VERSION,
+        expected_abi_major: JNI_ABI_MAJOR,
+        expected_abi_minor: JNI_ABI_MINOR,
+        expected_dto_schema_version: DTO_SCHEMA_VERSION,
+    })?;
+    let env: ResponseEnvelope<AbiHandshakeResponseDto> = decode_env(&registry.handshake(&ok_req))?;
+    assert!(env.ok);
+    let data = env.data.ok_or("missing handshake data")?;
+    assert!(data.compatible);
+    assert_eq!(data.max_dto_bytes, MAX_DTO_JSON_BYTES);
+
+    // 2. Major version mismatch fails closed
+    let bad_major = serde_json::to_vec(&AbiHandshakeRequestDto {
+        schema_version: DTO_SCHEMA_VERSION,
+        expected_abi_major: JNI_ABI_MAJOR + 1,
+        expected_abi_minor: 0,
+        expected_dto_schema_version: DTO_SCHEMA_VERSION,
+    })?;
+    let env_bad: ResponseEnvelope<()> = decode_env(&registry.handshake(&bad_major))?;
+    assert!(!env_bad.ok);
+    assert_eq!(
+        env_bad.error.map(|e| e.code),
+        Some(BridgeErrorCode::AbiMismatch)
+    );
+
+    // 3. Invalid UTF-8 rejected
+    let invalid_utf8 = [0xFFu8, 0xFE, 0xFD];
+    let env_utf8: ResponseEnvelope<()> = decode_env(&registry.handshake(&invalid_utf8))?;
+    assert!(!env_utf8.ok);
+    assert_eq!(
+        env_utf8.error.map(|e| e.code),
+        Some(BridgeErrorCode::InvalidUtf8)
+    );
+
+    // 4. Payload > 1 MiB rejected before decode
+    let oversized = vec![b' '; MAX_DTO_JSON_BYTES + 1];
+    let env_big: ResponseEnvelope<()> = decode_env(&registry.handshake(&oversized))?;
+    assert!(!env_big.ok);
+    assert_eq!(
+        env_big.error.map(|e| e.code),
+        Some(BridgeErrorCode::PayloadTooLarge)
+    );
+
+    // 5. Unknown field rejected (`deny_unknown_fields`)
+    let extra_field = br#"{"schemaVersion":1,"expectedAbiMajor":1,"expectedAbiMinor":0,"expectedDtoSchemaVersion":1,"unexpected":true}"#;
+    let env_extra: ResponseEnvelope<()> = decode_env(&registry.handshake(extra_field))?;
+    assert!(!env_extra.ok);
+    assert_eq!(
+        env_extra.error.map(|e| e.code),
+        Some(BridgeErrorCode::InvalidRequest)
+    );
+
+    Ok(())
+}
+
+#[test]
+fn lifetime_idempotent_close_and_owner_isolation() -> Result<(), Box<dyn std::error::Error>> {
+    let registry = BridgeRegistry::new();
+    let owner_id = create_synthetic_bridge(
+        &registry,
+        Arc::new(ScriptedAuth::new(vec![], vec![])),
+        Arc::new(ScriptedSession::empty()),
+        SessionStoreBackendAdapter::new(InMemorySessionStore::new()),
+        None,
+    )?;
+
+    let status_env: ResponseEnvelope<SessionStatusDto> =
+        decode_env(&registry.get_status(owner_id))?;
+    assert!(status_env.ok);
+    assert_eq!(
+        status_env.data.map(|d| d.summary.state),
+        Some(SessionStateKindDto::SignedOut)
+    );
+
+    // First close succeeds
+    let close1: ResponseEnvelope<UnitResponseDto> = decode_env(&registry.close_bridge(owner_id))?;
+    assert!(close1.ok);
+
+    // Second close is idempotent
+    let close2: ResponseEnvelope<UnitResponseDto> = decode_env(&registry.close_bridge(owner_id))?;
+    assert!(close2.ok);
+
+    // Use after close fails closed with HandleClosed
+    let after: ResponseEnvelope<SessionStatusDto> = decode_env(&registry.get_status(owner_id))?;
+    assert!(!after.ok);
+    assert_eq!(
+        after.error.map(|e| e.code),
+        Some(BridgeErrorCode::HandleClosed)
+    );
+
+    // Invalid handle (0) fails closed with InvalidHandle
+    let zero: ResponseEnvelope<SessionStatusDto> = decode_env(&registry.get_status(0))?;
+    assert!(!zero.ok);
+    assert_eq!(
+        zero.error.map(|e| e.code),
+        Some(BridgeErrorCode::InvalidHandle)
+    );
+
+    Ok(())
+}
+
+#[test]
+fn two_factor_attempt_bound_and_stale_attempt_rejection() -> Result<(), Box<dyn std::error::Error>>
+{
+    let registry = BridgeRegistry::new();
+    let (auth_resps, sess_resps) = two_factor_auth_responses()?;
+    let owner_id = create_synthetic_bridge(
+        &registry,
+        Arc::new(ScriptedAuth::new(auth_resps, sess_resps)),
+        Arc::new(ScriptedSession::empty()),
+        SessionStoreBackendAdapter::new(InMemorySessionStore::new()),
+        None,
+    )?;
+
+    let begin_req = serde_json::to_vec(&BeginSignInRequestDto {
+        schema_version: DTO_SCHEMA_VERSION,
+    })?;
+    let begin_raw = registry.begin_sign_in(
+        owner_id,
+        1,
+        &begin_req,
+        b"synthetic@example.invalid",
+        b"synthetic-pass",
+    );
+    // Verify secrets and raw tokens do not appear in serialized DTO
+    let begin_text = std::str::from_utf8(&begin_raw)?;
+    assert!(!begin_text.contains("synthetic-pass"));
+    assert!(!begin_text.contains("scnt-syn-1"));
+
+    let begin_env: ResponseEnvelope<SignInOutcomeDto> = decode_env(&begin_raw)?;
+    assert!(begin_env.ok);
+    assert!(!begin_env.committed);
+    let attempt = match begin_env.data {
+        Some(SignInOutcomeDto::SecondFactorRequired { attempt, .. }) => attempt,
+        other => return Err(format!("expected SecondFactorRequired, got {other:?}").into()),
+    };
+    assert_eq!(attempt.owner_id, owner_id);
+
+    // Cross-owner attempt rejected with InvalidHandle
+    let wrong_owner_req = serde_json::to_vec(&RequestSmsCodeRequestDto {
+        schema_version: DTO_SCHEMA_VERSION,
+        attempt: OpaqueAuthAttemptHandleDto {
+            owner_id: owner_id + 99,
+            attempt_id: attempt.attempt_id,
+            session_generation: attempt.session_generation,
+        },
+        phone_id: 1,
+    })?;
+    let wrong_owner_env: ResponseEnvelope<()> =
+        decode_env(&registry.request_sms_code(owner_id, 2, &wrong_owner_req))?;
+    assert!(!wrong_owner_env.ok);
+    assert_eq!(
+        wrong_owner_env.error.map(|e| e.code),
+        Some(BridgeErrorCode::InvalidHandle)
+    );
+
+    // Valid verify_second_factor commits session
+    let verify_req = serde_json::to_vec(&VerifySecondFactorRequestDto {
+        schema_version: DTO_SCHEMA_VERSION,
+        attempt,
+        method: VerificationMethodKindDto::TrustedDevice,
+        phone_id: None,
+    })?;
+    let verify_raw = registry.verify_second_factor(owner_id, 3, &verify_req, b"123456");
+    let verify_text = std::str::from_utf8(&verify_raw)?;
+    assert!(!verify_text.contains("tok-syn"));
+    assert!(!verify_text.contains("9990777"));
+    assert!(!verify_text.contains("ckdatabasews"));
+
+    let verify_env: ResponseEnvelope<SignInOutcomeDto> = decode_env(&verify_raw)?;
+    assert!(verify_env.ok);
+    assert!(verify_env.committed);
+    assert!(!verify_env.cancelled_after_commit);
+    assert!(matches!(
+        verify_env.data,
+        Some(SignInOutcomeDto::Authenticated { .. })
+    ));
+
+    // Replaying the already-consumed attempt fails closed with StaleAttempt
+    let replay_env: ResponseEnvelope<SignInOutcomeDto> =
+        decode_env(&registry.verify_second_factor(owner_id, 4, &verify_req, b"123456"))?;
+    assert!(!replay_env.ok);
+    assert_eq!(
+        replay_env.error.map(|e| e.code),
+        Some(BridgeErrorCode::StaleAttempt)
+    );
+
+    let _ = registry.close_bridge(owner_id);
+    Ok(())
+}
+
+#[test]
+fn cancellation_before_commit_point_aborts_without_establishing_session()
+-> Result<(), Box<dyn std::error::Error>> {
+    let registry = Arc::new(BridgeRegistry::new());
+    let (auth_resps, sess_resps) = two_factor_auth_responses()?;
+    let owner_id = create_synthetic_bridge(
+        &registry,
+        Arc::new(ScriptedAuth::new(auth_resps, sess_resps).with_delay(Duration::from_millis(120))),
+        Arc::new(ScriptedSession::empty()),
+        SessionStoreBackendAdapter::new(InMemorySessionStore::new()),
+        None,
+    )?;
+
+    let reg_bg = Arc::clone(&registry);
+    let handle = thread::spawn(move || {
+        let begin_req = serde_json::to_vec(&BeginSignInRequestDto {
+            schema_version: DTO_SCHEMA_VERSION,
+        })
+        .unwrap_or_default();
+        reg_bg.begin_sign_in(
+            owner_id,
+            77,
+            &begin_req,
+            b"synthetic@example.invalid",
+            b"synthetic-pass",
+        )
+    });
+
+    thread::sleep(Duration::from_millis(25));
+    let cancel_env: ResponseEnvelope<UnitResponseDto> =
+        decode_env(&registry.cancel_operation(owner_id, 77))?;
+    assert!(cancel_env.ok);
+
+    let result_bytes = handle.join().map_err(|_| "worker panicked")?;
+    let env: ResponseEnvelope<SignInOutcomeDto> = decode_env(&result_bytes)?;
+    assert!(!env.ok);
+    assert!(!env.committed);
+    assert_eq!(env.error.map(|e| e.code), Some(BridgeErrorCode::Cancelled));
+
+    let status_env: ResponseEnvelope<SessionStatusDto> =
+        decode_env(&registry.get_status(owner_id))?;
+    assert_eq!(
+        status_env.data.map(|d| d.summary.state),
+        Some(SessionStateKindDto::SignedOut)
+    );
+
+    let _ = registry.close_bridge(owner_id);
+    Ok(())
+}
+
+#[test]
+fn cancellation_after_commit_point_surfaces_committed_result()
+-> Result<(), Box<dyn std::error::Error>> {
+    struct CancelAfterCommitStore {
+        inner: InMemorySessionStore,
+        registry: Arc<BridgeRegistry>,
+        owner_id: Arc<Mutex<u64>>,
+        op_id: u64,
+        cancelled: Arc<AtomicBool>,
+    }
+
+    impl StoreBackend for CancelAfterCommitStore {
+        fn save_atomic(&mut self, record: &StoredSessionRecord) -> Result<(), SessionStoreError> {
+            self.inner.save_atomic(record)?;
+            // Simulate cancellation arriving strictly AFTER durable commit succeeded,
+            // while still inside the operation before the response returns to Kotlin.
+            // Note: we spawn a separate thread to signal cancel_operation so we don't trigger
+            // the same-thread reentrancy guard!
+            let reg = Arc::clone(&self.registry);
+            let owner = self.owner_id.lock().ok().map(|g| *g).unwrap_or(0);
+            let op_id = self.op_id;
+            let flag = Arc::clone(&self.cancelled);
+            let _ = thread::spawn(move || {
+                let _ = reg.cancel_operation(owner, op_id);
+                flag.store(true, Ordering::Release);
+            })
+            .join();
+            Ok(())
+        }
+
+        fn load(&mut self) -> Result<Option<StoredSessionRecord>, SessionStoreError> {
+            self.inner.load()
+        }
+
+        fn mark_cleanup_pending(&mut self) -> Result<(), SessionStoreError> {
+            self.inner.mark_cleanup_pending()
+        }
+
+        fn complete_cleanup(&mut self) -> Result<(), SessionStoreError> {
+            self.inner.complete_cleanup()
+        }
+
+        fn is_cleanup_pending(&mut self) -> Result<bool, SessionStoreError> {
+            self.inner.is_cleanup_pending()
+        }
+    }
+
+    let registry = Arc::new(BridgeRegistry::new());
+    let owner_slot = Arc::new(Mutex::new(0u64));
+    let cancelled_flag = Arc::new(AtomicBool::new(false));
+    let (auth_resps, sess_resps) = two_factor_auth_responses()?;
+    let store = CancelAfterCommitStore {
+        inner: InMemorySessionStore::new(),
+        registry: Arc::clone(&registry),
+        owner_id: Arc::clone(&owner_slot),
+        op_id: 2,
+        cancelled: Arc::clone(&cancelled_flag),
+    };
+
+    let owner_id = create_synthetic_bridge(
+        &registry,
+        Arc::new(ScriptedAuth::new(auth_resps, sess_resps)),
+        Arc::new(ScriptedSession::empty()),
+        store,
+        None,
+    )?;
+    if let Ok(mut g) = owner_slot.lock() {
+        *g = owner_id;
+    }
+
+    let begin_req = serde_json::to_vec(&BeginSignInRequestDto {
+        schema_version: DTO_SCHEMA_VERSION,
+    })?;
+    let begin_env: ResponseEnvelope<SignInOutcomeDto> = decode_env(&registry.begin_sign_in(
+        owner_id,
+        1,
+        &begin_req,
+        b"synthetic@example.invalid",
+        b"synthetic-pass",
+    ))?;
+    let attempt = match begin_env.data {
+        Some(SignInOutcomeDto::SecondFactorRequired { attempt, .. }) => attempt,
+        other => return Err(format!("expected 2FA, got {other:?}").into()),
+    };
+
+    let verify_req = serde_json::to_vec(&VerifySecondFactorRequestDto {
+        schema_version: DTO_SCHEMA_VERSION,
+        attempt,
+        method: VerificationMethodKindDto::TrustedDevice,
+        phone_id: None,
+    })?;
+    let verify_env: ResponseEnvelope<SignInOutcomeDto> =
+        decode_env(&registry.verify_second_factor(owner_id, 2, &verify_req, b"123456"))?;
+    assert!(cancelled_flag.load(Ordering::Acquire));
+    assert!(verify_env.ok);
+    assert!(verify_env.committed);
+    assert!(verify_env.cancelled_after_commit);
+    assert!(matches!(
+        verify_env.data,
+        Some(SignInOutcomeDto::Authenticated { .. })
+    ));
+
+    let _ = registry.close_bridge(owner_id);
+    Ok(())
+}
+
+#[test]
+fn bounded_queue_rejects_excess_concurrent_ops_with_queue_full()
+-> Result<(), Box<dyn std::error::Error>> {
+    let registry = Arc::new(BridgeRegistry::new());
+    let (auth_resps, sess_resps) = two_factor_auth_responses()?;
+    let owner_id = create_synthetic_bridge(
+        &registry,
+        Arc::new(ScriptedAuth::new(auth_resps, sess_resps).with_delay(Duration::from_millis(120))),
+        Arc::new(ScriptedSession::empty()),
+        SessionStoreBackendAdapter::new(InMemorySessionStore::new()),
+        Some(1), // max_concurrent_ops = 1
+    )?;
+
+    let barrier = Arc::new(Barrier::new(2));
+    let reg_bg = Arc::clone(&registry);
+    let b_bg = Arc::clone(&barrier);
+    let t = thread::spawn(move || {
+        let req = serde_json::to_vec(&BeginSignInRequestDto {
+            schema_version: DTO_SCHEMA_VERSION,
+        })
+        .unwrap_or_default();
+        b_bg.wait();
+        reg_bg.begin_sign_in(owner_id, 10, &req, b"a@example.invalid", b"pw")
+    });
+
+    barrier.wait();
+    thread::sleep(Duration::from_millis(25));
+
+    // Second concurrent op while semaphore(1) is occupied must fail closed with QueueFull
+    let second_env: ResponseEnvelope<()> = decode_env(&registry.check_primary_zone(owner_id, 11))?;
+    assert!(!second_env.ok);
+    assert_eq!(
+        second_env.error.map(|e| e.code),
+        Some(BridgeErrorCode::QueueFull)
+    );
+
+    let _ = t.join();
+    let _ = registry.close_bridge(owner_id);
+    Ok(())
+}
+
+#[test]
+fn reentrant_call_inside_store_callback_is_denied_without_deadlock()
+-> Result<(), Box<dyn std::error::Error>> {
+    struct ReentrantStore {
+        registry: Arc<BridgeRegistry>,
+        owner_id: Arc<Mutex<u64>>,
+        observed_reentrancy_denied: Arc<AtomicBool>,
+    }
+
+    impl StoreBackend for ReentrantStore {
+        fn save_atomic(&mut self, _record: &StoredSessionRecord) -> Result<(), SessionStoreError> {
+            let owner = self.owner_id.lock().ok().map(|g| *g).unwrap_or(0);
+            let bytes = self.registry.get_status(owner);
+            if let Ok(env) = serde_json::from_slice::<ResponseEnvelope<SessionStatusDto>>(&bytes) {
+                if env.error.map(|e| e.code) == Some(BridgeErrorCode::ReentrancyDenied) {
+                    self.observed_reentrancy_denied
+                        .store(true, Ordering::Release);
+                }
+            }
+            Ok(())
+        }
+
+        fn load(&mut self) -> Result<Option<StoredSessionRecord>, SessionStoreError> {
+            Ok(None)
+        }
+
+        fn mark_cleanup_pending(&mut self) -> Result<(), SessionStoreError> {
+            Ok(())
+        }
+
+        fn complete_cleanup(&mut self) -> Result<(), SessionStoreError> {
+            Ok(())
+        }
+
+        fn is_cleanup_pending(&mut self) -> Result<bool, SessionStoreError> {
+            Ok(false)
+        }
+    }
+
+    let registry = Arc::new(BridgeRegistry::new());
+    let owner_slot = Arc::new(Mutex::new(0u64));
+    let observed = Arc::new(AtomicBool::new(false));
+    let (auth_resps, sess_resps) = two_factor_auth_responses()?;
+    let owner_id = create_synthetic_bridge(
+        &registry,
+        Arc::new(ScriptedAuth::new(auth_resps, sess_resps)),
+        Arc::new(ScriptedSession::empty()),
+        ReentrantStore {
+            registry: Arc::clone(&registry),
+            owner_id: Arc::clone(&owner_slot),
+            observed_reentrancy_denied: Arc::clone(&observed),
+        },
+        None,
+    )?;
+    if let Ok(mut g) = owner_slot.lock() {
+        *g = owner_id;
+    }
+
+    let begin_req = serde_json::to_vec(&BeginSignInRequestDto {
+        schema_version: DTO_SCHEMA_VERSION,
+    })?;
+    let begin_env: ResponseEnvelope<SignInOutcomeDto> = decode_env(&registry.begin_sign_in(
+        owner_id,
+        1,
+        &begin_req,
+        b"synthetic@example.invalid",
+        b"synthetic-pass",
+    ))?;
+    let attempt = match begin_env.data {
+        Some(SignInOutcomeDto::SecondFactorRequired { attempt, .. }) => attempt,
+        other => return Err(format!("expected 2FA, got {other:?}").into()),
+    };
+
+    let verify_req = serde_json::to_vec(&VerifySecondFactorRequestDto {
+        schema_version: DTO_SCHEMA_VERSION,
+        attempt,
+        method: VerificationMethodKindDto::TrustedDevice,
+        phone_id: None,
+    })?;
+    let _ = registry.verify_second_factor(owner_id, 2, &verify_req, b"123456");
+    assert!(observed.load(Ordering::Acquire));
+
+    // Direct thread-local guard check
+    {
+        let _guard = CallbackReentrancyGuard::enter();
+        let env: ResponseEnvelope<SessionStatusDto> = decode_env(&registry.get_status(owner_id))?;
+        assert!(!env.ok);
+        assert_eq!(
+            env.error.map(|e| e.code),
+            Some(BridgeErrorCode::ReentrancyDenied)
+        );
+    }
+
+    let _ = registry.close_bridge(owner_id);
+    Ok(())
+}
+
+#[test]
+fn media_handle_invalidated_after_logout_and_no_raw_urls_exported()
+-> Result<(), Box<dyn std::error::Error>> {
+    let registry = BridgeRegistry::new();
+    let (auth_resps, sess_resps) = two_factor_auth_responses()?;
+    let ck_page_body = Bytes::from_static(
+        br#"{
+            "records": [
+                {
+                    "recordName": "asset-1",
+                    "recordType": "CPLAsset",
+                    "fields": {
+                        "masterRef": {"value": {"recordName": "master-1"}},
+                        "assetDate": {"value": 1700000000000}
+                    }
+                },
+                {
+                    "recordName": "master-1",
+                    "recordType": "CPLMaster",
+                    "fields": {
+                        "itemType": {"value": "public.jpeg"},
+                        "resJPEGThumbRes": {
+                            "value": {
+                                "downloadURL": "https://cvws.icloud-content.com/B/secret-signed-token/thumb.jpg?o=abc"
+                            }
+                        }
+                    }
+                }
+            ]
+        }"#,
+    );
+    let session_client = Arc::new(ScriptedSession::with_responses(
+        vec![
+            Ok(SessionHttpResponse {
+                status: 200,
+                final_scope: RequestScope::Session(Region::Global),
+                content_type: Some("application/json".to_owned()),
+                retry_after_secs: None,
+                set_cookies: vec![],
+                body: ck_page_body,
+            }),
+            // Logout remote response
+            Ok(SessionHttpResponse {
+                status: 200,
+                final_scope: RequestScope::Session(Region::Global),
+                content_type: Some("application/json".to_owned()),
+                retry_after_secs: None,
+                set_cookies: vec![],
+                body: Bytes::from_static(b"{}"),
+            }),
+        ],
+        Duration::ZERO,
+    ));
+
+    let owner_id = create_synthetic_bridge(
+        &registry,
+        Arc::new(ScriptedAuth::new(auth_resps, sess_resps)),
+        session_client,
+        SessionStoreBackendAdapter::new(InMemorySessionStore::new()),
+        None,
+    )?;
+
+    // Sign in
+    let begin_req = serde_json::to_vec(&BeginSignInRequestDto {
+        schema_version: DTO_SCHEMA_VERSION,
+    })?;
+    let begin_env: ResponseEnvelope<SignInOutcomeDto> = decode_env(&registry.begin_sign_in(
+        owner_id,
+        1,
+        &begin_req,
+        b"synthetic@example.invalid",
+        b"synthetic-pass",
+    ))?;
+    let attempt = match begin_env.data {
+        Some(SignInOutcomeDto::SecondFactorRequired { attempt, .. }) => attempt,
+        other => return Err(format!("expected 2FA, got {other:?}").into()),
+    };
+    let verify_req = serde_json::to_vec(&VerifySecondFactorRequestDto {
+        schema_version: DTO_SCHEMA_VERSION,
+        attempt,
+        method: VerificationMethodKindDto::TrustedDevice,
+        phone_id: None,
+    })?;
+    let _ = registry.verify_second_factor(owner_id, 2, &verify_req, b"123456");
+
+    // Fetch library page -> opaque MediaHandle, ZERO raw signed URLs in JSON
+    let page_req = serde_json::to_vec(&LibraryPageRequestDto {
+        schema_version: DTO_SCHEMA_VERSION,
+        continuation_marker: None,
+        results_limit: 50,
+    })?;
+    let page_raw = registry.fetch_library_page(owner_id, 3, &page_req);
+    let page_text = std::str::from_utf8(&page_raw)?;
+    assert!(!page_text.contains("cvws.icloud-content.com"));
+    assert!(!page_text.contains("secret-signed-token"));
+
+    let page_env: ResponseEnvelope<PhotoPageDto> = decode_env(&page_raw)?;
+    assert!(page_env.ok);
+    let thumb_handle = page_env
+        .data
+        .and_then(|p| p.photos.into_iter().next())
+        .and_then(|item| item.master)
+        .and_then(|m| m.thumb_handle)
+        .ok_or("expected opaque thumb_handle")?;
+    assert_eq!(thumb_handle.owner_id, owner_id);
+
+    // Logout clears media handles
+    let logout_env: ResponseEnvelope<UnitResponseDto> = decode_env(&registry.logout(owner_id, 4))?;
+    assert!(logout_env.ok);
+    assert!(logout_env.committed);
+
+    // Using old MediaHandle after logout fails closed without touching filesystem or network
+    let dl_req = serde_json::to_vec(&DownloadMediaRequestDto {
+        schema_version: DTO_SCHEMA_VERSION,
+        handle: thumb_handle,
+        size_class: MediaSizeClassDto::Thumbnail,
+        expected_kind: ExpectedMediaKindDto::PreviewImage,
+        range: None,
+        max_bytes_override: None,
+        artifact_key: "thumb_asset_1".to_owned(),
+    })?;
+    let dl_env: ResponseEnvelope<()> = decode_env(&registry.download_media(owner_id, 5, &dl_req))?;
+    assert!(!dl_env.ok);
+    assert_eq!(
+        dl_env.error.map(|e| e.code),
+        Some(BridgeErrorCode::SessionInvalidated)
+    );
+
+    let _ = registry.close_bridge(owner_id);
+    Ok(())
+}
+
+#[test]
+fn trusted_staged_media_root_enforces_no_follow_traversal_and_generation_isolation()
+-> Result<(), Box<dyn std::error::Error>> {
+    use icloud_jni::handles::TrustedStagedMediaRoot;
+
+    // Relative root is rejected fail-closed
+    assert_eq!(
+        TrustedStagedMediaRoot::new("relative/path")
+            .err()
+            .map(|e| e.code),
+        Some(BridgeErrorCode::PolicyViolation)
+    );
+
+    let base = std::env::temp_dir().join(format!("icloud_jni_staged_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base)?;
+
+    let canonical_base = std::fs::canonicalize(&base)?;
+    let root_str = canonical_base.to_str().ok_or("non-utf8 temp dir")?;
+    let trusted = TrustedStagedMediaRoot::new(root_str)?;
+
+    // Safe artifact key produces generation-scoped temp & final paths inside trusted root
+    let (temp_p, final_p, rel) = trusted.resolve_staged_destination(1, 3, 9, "thumb_asset-1")?;
+    assert_eq!(rel, "gen-3/thumb_asset-1");
+    assert!(temp_p.starts_with(&canonical_base));
+    assert!(final_p.starts_with(&canonical_base));
+    assert_ne!(temp_p, final_p);
+
+    // Generation/epoch isolation: distinct generations map to distinct gen-<N> directories
+    let (_, final_gen4, rel_gen4) =
+        trusted.resolve_staged_destination(1, 4, 10, "thumb_asset-1")?;
+    assert_eq!(rel_gen4, "gen-4/thumb_asset-1");
+    assert_ne!(final_p.parent(), final_gen4.parent());
+
+    // Path traversal, separators, dots, and empty keys are rejected fail-closed
+    for bad_key in ["", "..", "../escape", "a/b", "a\\b", "foo.bar", "key\0nul"] {
+        assert_eq!(
+            trusted
+                .resolve_staged_destination(1, 3, 10, bad_key)
+                .err()
+                .map(|e| e.code),
+            Some(BridgeErrorCode::PolicyViolation)
+        );
+    }
+
+    // Unix symlink no-follow verification (root, gen-<N>, final_path, and temp_path)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let link_root = base.join("symlink_root");
+        symlink(&base, &link_root)?;
+        let link_str = link_root.to_str().ok_or("non-utf8 link")?;
+        assert_eq!(
+            TrustedStagedMediaRoot::new(link_str).err().map(|e| e.code),
+            Some(BridgeErrorCode::PolicyViolation)
+        );
+
+        let gen_link = base.join("gen-99");
+        symlink(&base, &gen_link)?;
+        assert_eq!(
+            trusted
+                .resolve_staged_destination(1, 99, 11, "valid_key")
+                .err()
+                .map(|e| e.code),
+            Some(BridgeErrorCode::PolicyViolation)
+        );
+
+        let gen3_dir = canonical_base.join("gen-3");
+        let target_file = canonical_base.join("outside.bin");
+        std::fs::write(&target_file, b"x")?;
+        symlink(&target_file, gen3_dir.join("sym_final"))?;
+        assert_eq!(
+            trusted
+                .resolve_staged_destination(1, 3, 12, "sym_final")
+                .err()
+                .map(|e| e.code),
+            Some(BridgeErrorCode::PolicyViolation)
+        );
+        symlink(&target_file, gen3_dir.join(".tmp-1-13-sym_temp"))?;
+        assert_eq!(
+            trusted
+                .resolve_staged_destination(1, 3, 13, "sym_temp")
+                .err()
+                .map(|e| e.code),
+            Some(BridgeErrorCode::PolicyViolation)
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+    Ok(())
+}
+
+fn build_load_frame(
+    tag: u8,
+    region: u8,
+    generation: u64,
+    dsid: &[u8],
+    client_id: &[u8],
+    cookie: &[u8],
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let mut frame = Vec::new();
+    frame.push(tag);
+    frame.push(region);
+    frame.extend_from_slice(&generation.to_be_bytes());
+    frame.extend_from_slice(&(u16::try_from(dsid.len())?).to_be_bytes());
+    frame.extend_from_slice(dsid);
+    frame.extend_from_slice(&(u16::try_from(client_id.len())?).to_be_bytes());
+    frame.extend_from_slice(client_id);
+    frame.extend_from_slice(&(u32::try_from(cookie.len())?).to_be_bytes());
+    frame.extend_from_slice(cookie);
+    Ok(frame)
+}
+
+#[test]
+fn client_id_strict_boundaries_and_load_frame_fail_closed() -> Result<(), Box<dyn std::error::Error>>
+{
+    let cid_1 = "a";
+    let cid_64 = "Az09-_".repeat(10) + "Ab1_"; // exact 64 ASCII bytes
+    let cid_65 = format!("{cid_64}x");
+    assert_eq!(cid_64.len(), 64);
+    assert_eq!(cid_65.len(), 65);
+
+    // Exact length boundaries: 1 and 64 accepted verbatim; 0 and 65 rejected
+    assert!(!is_valid_session_client_id(b""));
+    assert!(is_valid_session_client_id(cid_1.as_bytes()));
+    assert!(is_valid_session_client_id(cid_64.as_bytes()));
+    assert!(!is_valid_session_client_id(cid_65.as_bytes()));
+
+    // Exact preservation (no trim, no normalization, no case folding)
+    let valid_mixed = build_load_frame(
+        0x01,
+        0x01,
+        5,
+        b"9990001",
+        cid_64.as_bytes(),
+        b"X-APPLE-WEBAUTH-TOKEN=tok",
+    )?;
+    let decoded = decode_loaded_record_frame(&valid_mixed)?
+        .ok_or("expected valid 64-byte clientId record")?;
+    assert_eq!(decoded.client_id, cid_64);
+
+    let valid_one = build_load_frame(
+        0x01,
+        0x02,
+        0,
+        b"1",
+        cid_1.as_bytes(),
+        b"X-APPLE-WEBAUTH-TOKEN=t",
+    )?;
+    let decoded_one =
+        decode_loaded_record_frame(&valid_one)?.ok_or("expected valid 1-byte clientId record")?;
+    assert_eq!(decoded_one.client_id, "a");
+    assert_eq!(decoded_one.region, Region::MainlandChina);
+
+    // Forbidden clientId lengths (0, 65) and characters (no trim/normalization)
+    let bad_client_ids: &[&[u8]] = &[
+        b"",
+        cid_65.as_bytes(),
+        b" abc",
+        b"abc ",
+        b"a b",
+        b"a.b",
+        b"a/b",
+        b"a\\b",
+        b"a:b",
+        b"a@b",
+        b"a+b",
+        b"a\0b",
+        b"a\rb",
+        b"a\nb",
+        "clïent".as_bytes(),
+        "клиент".as_bytes(),
+    ];
+    for bad in bad_client_ids {
+        assert!(!is_valid_session_client_id(bad));
+        let frame = build_load_frame(0x01, 0x01, 1, b"9990001", bad, b"X-APPLE-WEBAUTH-TOKEN=tok")?;
+        assert_eq!(
+            decode_loaded_record_frame(&frame).err(),
+            Some(SessionStoreError::ReadFailed)
+        );
+    }
+
+    // DSID with leading/trailing whitespace must also fail closed (no trim)
+    let spaced_dsid = build_load_frame(
+        0x01,
+        0x01,
+        1,
+        b" 9990001 ",
+        b"client-1",
+        b"X-APPLE-WEBAUTH-TOKEN=tok",
+    )?;
+    assert_eq!(
+        decode_loaded_record_frame(&spaced_dsid).err(),
+        Some(SessionStoreError::ReadFailed)
+    );
+
+    // Load frame tag & corruption boundary matrix
+    assert!(decode_loaded_record_frame(&[0x00])?.is_none());
+    assert_eq!(
+        decode_loaded_record_frame(&[0x00, 0x00]).err(),
+        Some(SessionStoreError::ReadFailed)
+    );
+    assert_eq!(
+        decode_loaded_record_frame(&[0x02]).err(),
+        Some(SessionStoreError::ReadFailed)
+    );
+    for unknown_tag in [0x03u8, 0x04, 0x7F, 0xFF] {
+        assert_eq!(
+            decode_loaded_record_frame(&[unknown_tag]).err(),
+            Some(SessionStoreError::ReadFailed)
+        );
+    }
+    // Truncated and trailing-byte corrupt frames
+    assert_eq!(
+        decode_loaded_record_frame(&valid_mixed[..valid_mixed.len() - 1]).err(),
+        Some(SessionStoreError::ReadFailed)
+    );
+    let mut with_trailing = valid_mixed.clone();
+    with_trailing.push(0x00);
+    assert_eq!(
+        decode_loaded_record_frame(&with_trailing).err(),
+        Some(SessionStoreError::ReadFailed)
+    );
+    // Invalid region wire code
+    let bad_region = build_load_frame(
+        0x01,
+        0x03,
+        1,
+        b"9990001",
+        b"client-1",
+        b"X-APPLE-WEBAUTH-TOKEN=tok",
+    )?;
+    assert_eq!(
+        decode_loaded_record_frame(&bad_region).err(),
+        Some(SessionStoreError::ReadFailed)
+    );
+
+    // Tri-state isCleanupPending() decoding: 0 = false, 1 = true, 2 = READ_FAILED, others fail-closed
+    assert_eq!(decode_is_cleanup_pending_status(0), Ok(false));
+    assert_eq!(decode_is_cleanup_pending_status(1), Ok(true));
+    assert_eq!(
+        decode_is_cleanup_pending_status(2),
+        Err(SessionStoreError::ReadFailed)
+    );
+    for invalid_status in [-1, 3, 4, 100, i32::MIN, i32::MAX] {
+        assert_eq!(
+            decode_is_cleanup_pending_status(invalid_status),
+            Err(SessionStoreError::ReadFailed)
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn panic_boundary_and_binary_load_frame_validation() -> Result<(), Box<dyn std::error::Error>> {
+    let bytes = catch_unwind(AssertUnwindSafe(|| -> Vec<u8> {
+        panic!("sensitive-secret-in-panic-payload");
+    }))
+    .unwrap_or_else(|_| internal_panic_envelope_bytes());
+
+    let text = std::str::from_utf8(&bytes)?;
+    assert!(!text.contains("sensitive-secret-in-panic-payload"));
+    let env: ResponseEnvelope<()> = decode_env(&bytes)?;
+    assert!(!env.ok);
+    assert_eq!(
+        env.error.map(|e| e.code),
+        Some(BridgeErrorCode::InternalPanic)
+    );
+
+    // Binary load frame decoding: empty, valid, and malformed
+    assert!(decode_loaded_record_frame(&[0u8])?.is_none());
+    assert_eq!(
+        decode_loaded_record_frame(&[2u8]).err(),
+        Some(SessionStoreError::ReadFailed)
+    );
+    assert_eq!(
+        decode_loaded_record_frame(&[]).err(),
+        Some(SessionStoreError::ReadFailed)
+    );
+
+    let mut frame = Vec::new();
+    frame.push(1u8); // LOAD_TAG_RECORD
+    frame.push(0x01u8); // GLOBAL
+    frame.extend_from_slice(&7u64.to_be_bytes());
+    let dsid = b"9990001";
+    frame.extend_from_slice(&(u16::try_from(dsid.len())?).to_be_bytes());
+    frame.extend_from_slice(dsid);
+    let cid = b"client-1";
+    frame.extend_from_slice(&(u16::try_from(cid.len())?).to_be_bytes());
+    frame.extend_from_slice(cid);
+    let cookie = b"X-APPLE-WEBAUTH-TOKEN=abc";
+    frame.extend_from_slice(&(u32::try_from(cookie.len())?).to_be_bytes());
+    frame.extend_from_slice(cookie);
+
+    let decoded =
+        decode_loaded_record_frame(&frame)?.ok_or("expected decoded StoredSessionRecord")?;
+    assert_eq!(decoded.region, Region::Global);
+    assert_eq!(decoded.generation, 7);
+    assert_eq!(decoded.dsid.as_str(), "9990001");
+    assert_eq!(decoded.client_id, "client-1");
+    assert_eq!(
+        decoded.cookie_header.expose_secret(),
+        "X-APPLE-WEBAUTH-TOKEN=abc"
+    );
+
+    Ok(())
+}

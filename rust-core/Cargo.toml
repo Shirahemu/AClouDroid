@@ -8,6 +8,7 @@ members = [
     "crates/icloud-auth",
     "crates/icloud-photos",
     "crates/icloud-photos-facade",
+    "crates/icloud-jni",
 ]
 
 [workspace.package]
