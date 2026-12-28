@@ -8,7 +8,6 @@ import app.acloudroid.suite.securestorage.SessionStoreError
 import app.acloudroid.suite.securestorage.SessionStoreResult
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
@@ -160,6 +159,7 @@ class SessionStoreNativeCallbackAdapterTest {
         coordinator.use {
             val callback = KeystoreNativeCallbackAdapter(coordinator, adapter)
             assertEquals(NativeCallbackStatus.OK, callback.completeCleanup())
+            assertTrue(coordinator.authorizeSignInAttempt().isSuccess)
 
             // Rejected invalid clientIds (no truncation, no trimming/normalization, all zeroized):
             val rejectedClientIds = listOf(
@@ -191,6 +191,7 @@ class SessionStoreNativeCallbackAdapterTest {
             }
 
             // Accepted minimum boundary: 1 byte ASCII.
+            assertTrue(coordinator.authorizeSignInAttempt().isSuccess)
             run {
                 val id1 = "Z".toByteArray(Charsets.UTF_8)
                 assertEquals(
@@ -206,6 +207,7 @@ class SessionStoreNativeCallbackAdapterTest {
             // Logout & prepare for exact 64-byte boundary with mixed case, digits, '-', '_'.
             assertEquals(NativeCallbackStatus.OK, callback.markCleanupPending())
             assertEquals(NativeCallbackStatus.OK, callback.completeCleanup())
+            assertTrue(coordinator.authorizeSignInAttempt().isSuccess)
 
             val exact64 = "Aa09_-Bb18_-Cc27_-Dd36_-Ee45_-Ff54_-Gg63_-Hh72_-Ii81_-Jj90_-Kk12"
             assertEquals(64, exact64.length)
@@ -271,6 +273,7 @@ class SessionStoreNativeCallbackAdapterTest {
 
             assertEquals(NativeCallbackStatus.OK, callback.completeCleanup())
             assertEquals(NativeCallbackStatus.CLEANUP_NOT_PENDING, callback.isCleanupPending())
+            assertTrue(coordinator.authorizeSignInAttempt().isSuccess)
 
             // 2) Early reject: invalid regionCode -> WRITE_FAILED + inputs zeroized.
             run {
@@ -372,6 +375,7 @@ class SessionStoreNativeCallbackAdapterTest {
         coordinator.use {
             val callback = KeystoreNativeCallbackAdapter(coordinator, adapter)
             assertEquals(NativeCallbackStatus.OK, callback.completeCleanup())
+            assertTrue(coordinator.authorizeSignInAttempt().isSuccess)
 
             // Inject post-rename directory fsync failure -> COMMIT_UNCERTAIN + CLEANUP_PENDING + zeroized.
             storeFileOps.failPostRenameFsyncForFileName =
@@ -454,6 +458,7 @@ class SessionStoreNativeCallbackAdapterTest {
         coordinator.use {
             val callback = KeystoreNativeCallbackAdapter(coordinator, throwingBridge)
             assertEquals(NativeCallbackStatus.OK, callback.completeCleanup())
+            assertTrue(coordinator.authorizeSignInAttempt().isSuccess)
 
             // Throwable during saveAtomic -> COMMIT_UNCERTAIN + CLEANUP_PENDING + zeroized.
             val dsid = validDsid()
@@ -532,6 +537,7 @@ class SessionStoreNativeCallbackAdapterTest {
             val callback = KeystoreNativeCallbackAdapter(coordinator, reentrantBridge)
             callbackRef = callback
             assertEquals(NativeCallbackStatus.OK, callback.completeCleanup())
+            assertTrue(coordinator.authorizeSignInAttempt().isSuccess)
 
             val outerDsid = validDsid()
             val outerCookie = validCookie()

@@ -9,7 +9,6 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -20,7 +19,6 @@ import java.nio.file.StandardCopyOption
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
@@ -137,6 +135,7 @@ class ReviewP1RegressionAndStagingLeaseTest {
     fun p1_1_activeSessionCookieRefreshViaJniPreservesUiEpochAndRejectsBindingMismatch() {
         openHarness().use { h ->
             assertEquals(NativeCallbackStatus.OK, h.nativeCallback.completeCleanup())
+            assertTrue(h.coordinator.authorizeSignInAttempt().isSuccess)
 
             val dsid = "100001-synth"
             val clientId = "client-active-01"
@@ -269,6 +268,7 @@ class ReviewP1RegressionAndStagingLeaseTest {
     fun p1_1_activeSessionUncertainCommitAndLogoutOrderingForbidRetainingActiveSession() {
         openHarness().use { h ->
             assertEquals(NativeCallbackStatus.OK, h.nativeCallback.completeCleanup())
+            assertTrue(h.coordinator.authorizeSignInAttempt().isSuccess)
             val dsid = "100001-synth"
             val clientId = "client-active-01"
             val cookieV1 = "X-APPLE-WEBAUTH-TOKEN=\"SYNTH_V1\""
@@ -299,6 +299,7 @@ class ReviewP1RegressionAndStagingLeaseTest {
 
             // Retry cleanup -> fresh sign-in -> logout -> late active update rejected.
             assertEquals(NativeCallbackStatus.OK, h.nativeCallback.completeCleanup())
+            assertTrue(h.coordinator.authorizeSignInAttempt().isSuccess)
             assertEquals(
                 NativeCallbackStatus.OK,
                 h.nativeCallback.saveAtomic(1, 2L, dsid.toByteArray(), cookieV1.toByteArray(), clientId.toByteArray()),
@@ -562,10 +563,11 @@ class ReviewP1RegressionAndStagingLeaseTest {
             ).getOrNull()!!
 
             try {
-                // Paths are strictly inside mediaDir/gen_3/.
+                // Paths are strictly internal and confined inside mediaDir/gen_3/.
+                val trustedPaths = h.mediaCache.trustedPathsFor(lease1)!!
                 val expectedGenDir = File(h.mediaDir, "gen_3").toPath()
-                assertEquals(expectedGenDir, lease1.paths.tempPath.parent)
-                assertEquals(expectedGenDir, lease1.paths.finalPath.parent)
+                assertEquals(expectedGenDir, trustedPaths.tempPath.parent)
+                assertEquals(expectedGenDir, trustedPaths.finalPath.parent)
                 assertEquals(80L, h.mediaCache.totalActiveReservedBytesForTest())
 
                 // Second concurrent lease for 50 bytes exceeds total 100 -> QUOTA_EXCEEDED.
@@ -582,20 +584,21 @@ class ReviewP1RegressionAndStagingLeaseTest {
                     ),
                 )
 
-                // Simulate Rust streaming into tempPath and renaming under PublishPermit.
-                Files.write(lease1.paths.tempPath, payload)
-                val permitCalled = AtomicBoolean(false)
-                val published = lease1.validateAndPublish { tempPath, finalPath ->
-                    permitCalled.set(true)
-                    Files.move(
-                        tempPath,
-                        finalPath,
-                        StandardCopyOption.ATOMIC_MOVE,
-                        StandardCopyOption.REPLACE_EXISTING,
-                    )
-                    true
-                }
-                assertTrue(permitCalled.get())
+                // Phase 1: Rust writes tempPath, Kotlin validates & releases all Kotlin locks.
+                Files.write(trustedPaths.tempPath, payload)
+                val prepared = lease1.prepareForRustPublish()
+                assertTrue(prepared.isSuccess)
+
+                // Phase 2: Rust executes atomic rename strictly under Rust PublishPermit (zero Kotlin locks held!).
+                Files.move(
+                    trustedPaths.tempPath,
+                    trustedPaths.finalPath,
+                    StandardCopyOption.ATOMIC_MOVE,
+                    StandardCopyOption.REPLACE_EXISTING,
+                )
+
+                // Phase 3: Kotlin confirms post-rename durability (fsync + regular file + size + magic).
+                val published = lease1.confirmRustPublished(prepared.getOrNull()!!)
                 assertTrue(published.isSuccess)
                 assertEquals(0L, h.mediaCache.totalActiveReservedBytesForTest())
 
@@ -616,10 +619,11 @@ class ReviewP1RegressionAndStagingLeaseTest {
                     expectedLength = 20L,
                 ),
             ).getOrNull()!!.use { badLease ->
-                Files.write(badLease.paths.tempPath, "<html>Error!</html>!".toByteArray())
-                val res = badLease.validateAndPublish()
+                val badPaths = h.mediaCache.trustedPathsFor(badLease)!!
+                Files.write(badPaths.tempPath, "<html>Error!</html>!".toByteArray())
+                val res = badLease.prepareForRustPublish()
                 assertEquals(IntegrationResult.Failure(IntegrationErrorCode.CONTENT_VALIDATION_FAILED), res)
-                assertFalse(Files.exists(badLease.paths.tempPath))
+                assertFalse(Files.exists(badPaths.tempPath))
             }
             assertEquals(0L, h.mediaCache.totalActiveReservedBytesForTest())
         }

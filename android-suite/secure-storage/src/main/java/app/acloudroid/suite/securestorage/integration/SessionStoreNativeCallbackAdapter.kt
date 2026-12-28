@@ -139,7 +139,7 @@ class KeystoreNativeCallbackAdapter(
                 ?: return NativeCallbackStatus.WRITE_FAILED
 
             return when (
-                val res = coordinator.saveSessionFromNativeBoundary(
+                coordinator.saveSessionFromNativeBoundary(
                     regionWireCode = regionWire,
                     dsidUtf8 = dsid,
                     generation = generation,
@@ -147,29 +147,9 @@ class KeystoreNativeCallbackAdapter(
                     clientId = clientIdString,
                 )
             ) {
-                is IntegrationResult.Success -> NativeCallbackStatus.OK
-                is IntegrationResult.Failure -> when (res.error) {
-                    IntegrationErrorCode.SESSION_WRITE_FAILED,
-                    IntegrationErrorCode.INVALID_INPUT,
-                    IntegrationErrorCode.GATE_CLOSED,
-                    IntegrationErrorCode.CLEANUP_PENDING,
-                    IntegrationErrorCode.GENERATION_MISMATCH,
-                    -> NativeCallbackStatus.WRITE_FAILED
-                    IntegrationErrorCode.SESSION_COMMIT_UNCERTAIN,
-                    IntegrationErrorCode.CLEANUP_FAILED,
-                    IntegrationErrorCode.IO_FAILED,
-                    IntegrationErrorCode.OWNER_CONFLICT,
-                    IntegrationErrorCode.SESSION_READ_FAILED,
-                    IntegrationErrorCode.STALE_EPOCH,
-                    IntegrationErrorCode.QUOTA_EXCEEDED,
-                    IntegrationErrorCode.CHUNK_LIMIT_EXCEEDED,
-                    IntegrationErrorCode.CONTENT_VALIDATION_FAILED,
-                    IntegrationErrorCode.SYMLINK_OR_NON_REGULAR_REJECTED,
-                    -> {
-                        ensureCleanupPendingBestEffort()
-                        NativeCallbackStatus.COMMIT_UNCERTAIN
-                    }
-                }
+                NativeSaveOutcome.COMMITTED -> NativeCallbackStatus.OK
+                NativeSaveOutcome.PROVEN_NO_COMMIT_UNCHANGED -> NativeCallbackStatus.WRITE_FAILED
+                NativeSaveOutcome.QUARANTINED_UNCERTAIN -> NativeCallbackStatus.COMMIT_UNCERTAIN
             }
         } catch (_: Throwable) {
             // Draft JNI contract: any Throwable during saveAtomic -> CommitUncertain + CleanupPending.

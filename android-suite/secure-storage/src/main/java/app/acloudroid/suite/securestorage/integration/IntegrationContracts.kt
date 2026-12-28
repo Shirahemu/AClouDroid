@@ -165,6 +165,35 @@ interface KeystoreSessionBridge {
 }
 
 /**
+ * Opaque authorization token for a single explicit fresh sign-in attempt.
+ *
+ * Prevents a late native cookie-refresh callback after logout from being misinterpreted as a
+ * brand-new sign-in when the coordinator is back in [LifecycleGateState.READY_FOR_SIGN_IN].
+ */
+@JvmInline
+value class SignInAttemptId(val value: Long) {
+    init {
+        require(value > 0L) { "SignInAttemptId must be positive" }
+    }
+}
+
+/**
+ * Atomic, lock-bound outcome of a native `saveAtomic` call decided strictly under `lifecycleLock`.
+ *
+ * Eliminates any racy post-lock snapshot inspection when mapping to JNI status codes.
+ */
+internal enum class NativeSaveOutcome {
+    /** Session sign-in or active cookie refresh durably committed. */
+    COMMITTED,
+
+    /** Proven no-commit; prior state (clean or active session) is guaranteed unchanged. */
+    PROVEN_NO_COMMIT_UNCHANGED,
+
+    /** Commit uncertain OR active session was invalidated/quarantined -> CLEANUP_PENDING. */
+    QUARANTINED_UNCERTAIN,
+}
+
+/**
  * Narrow boundary for any private cache namespace that must be durably wiped before the
  * cold-start or post-logout gate may open.
  */
@@ -185,8 +214,26 @@ interface PrivateCacheNamespaceCleaner {
     fun hasAnyArtifacts(): IntegrationResult<Boolean>
 
     /**
-     * Revokes this cache's owner authority and drains/cancels any active sinks, staging leases,
-     * and in-flight reads BEFORE ownership is transferred to a new owner on coordinator close.
+     * Phase 1 of close (non-blocking): immediately revokes cache authority, signals cancellation
+     * to active native writers, and closes open staging/reader descriptors without waiting.
+     */
+    fun beginRevokeAuthorityNonBlocking() {
+        revokeAuthorityAndDrain()
+    }
+
+    /**
+     * Phase 2 of close (executed OUTSIDE `lifecycleLock`): waits up to [timeoutMillis] for all
+     * active readers and native writers to exit. Returns `true` ONLY when zero active writers or
+     * readers remain that could touch the shared namespace. If `false`, invokes [onLaterDrained]
+     * when the last stuck reader/writer eventually exits so ownership handoff stays gated.
+     */
+    fun awaitDrainedOutsideLifecycleLock(
+        timeoutMillis: Long = 2_000L,
+        onLaterDrained: (() -> Unit)? = null,
+    ): Boolean = true
+
+    /**
+     * Legacy combined revoke+drain hook for simple test cleaners.
      */
     fun revokeAuthorityAndDrain() {}
 }
@@ -339,6 +386,7 @@ data class MediaQuotaConfig(
     val maxGenerationTotalBytes: Long = DEFAULT_MAX_GENERATION_TOTAL_BYTES,
     val maxGenerationFileCount: Int = DEFAULT_MAX_GENERATION_FILE_COUNT,
     val maxTotalCacheBytes: Long = DEFAULT_MAX_TOTAL_CACHE_BYTES,
+    val maxConcurrentActiveSinks: Int = DEFAULT_MAX_CONCURRENT_ACTIVE_SINKS,
 ) {
     init {
         require(maxChunkBytes in 1..HARD_MAX_CHUNK_BYTES) {
@@ -350,6 +398,9 @@ data class MediaQuotaConfig(
         require(maxGenerationFileCount > 0) { "maxGenerationFileCount must be positive" }
         require(maxTotalCacheBytes >= maxGenerationTotalBytes) {
             "maxTotalCacheBytes must be >= maxGenerationTotalBytes"
+        }
+        require(maxConcurrentActiveSinks in 1..HARD_MAX_CONCURRENT_ACTIVE_SINKS) {
+            "maxConcurrentActiveSinks must be within 1..$HARD_MAX_CONCURRENT_ACTIVE_SINKS"
         }
     }
 
@@ -369,12 +420,14 @@ data class MediaQuotaConfig(
 
     companion object {
         const val HARD_MAX_CHUNK_BYTES: Int = 1024 * 1024 // 1 MiB
+        const val HARD_MAX_CONCURRENT_ACTIVE_SINKS: Int = 64
         const val DEFAULT_MAX_CHUNK_BYTES: Int = 64 * 1024 // 64 KiB
         const val DEFAULT_MAX_THUMBNAIL_BYTES: Long = 16L * 1024L * 1024L
         const val DEFAULT_MAX_FULL_MEDIA_BYTES: Long = 64L * 1024L * 1024L
         const val DEFAULT_MAX_GENERATION_TOTAL_BYTES: Long = 128L * 1024L * 1024L
         const val DEFAULT_MAX_GENERATION_FILE_COUNT: Int = 512
         const val DEFAULT_MAX_TOTAL_CACHE_BYTES: Long = 128L * 1024L * 1024L
+        const val DEFAULT_MAX_CONCURRENT_ACTIVE_SINKS: Int = 16
     }
 }
 
@@ -412,33 +465,56 @@ data class MediaStagingLeaseRequest(
 /**
  * Trusted staging paths allocated inside the active generation's private no-backup namespace.
  *
- * Intended strictly for the trusted JNI/Rust `StagedFile` bridge — never exposed to UI.
+ * Strictly `internal` to the trusted integration/JNI bridge layer — raw paths never escape to UI
+ * or untrusted callers.
  */
 class TrustedStagedPaths internal constructor(
-    val tempPath: java.nio.file.Path,
-    val finalPath: java.nio.file.Path,
+    internal val tempPath: java.nio.file.Path,
+    internal val finalPath: java.nio.file.Path,
 ) {
     override fun toString(): String = "TrustedStagedPaths([REDACTED])"
 }
 
 /**
+ * Opaque proof returned by [TrustedMediaStagingLease.prepareForRustPublish] after validating
+ * `NOFOLLOW_LINKS`, actual staged size, 64-byte magic/type header, and quotas under lock,
+ * then releasing all Kotlin locks before Rust executes atomic rename under its own `PublishPermit`.
+ */
+class PreparedRustPublishToken internal constructor(
+    internal val expectedActualSize: Long,
+    internal val detectedMagic: MediaMagicKind,
+)
+
+/**
  * Owner-, epoch-, and generation-bound staging lease for Rust `BoundedMediaDestination::StagedFile`.
  *
- * Enforces quota reservation, `NOFOLLOW_LINKS`, header magic/type/actual-length validation
- * (without buffering full originals in memory), Rust publish-permit handoff, and idempotent
- * release of only its own registered reservation.
+ * Enforces the unified lock-free 3-phase Rust publish-permit protocol:
+ * 1. Rust streams into `tempPath` without exceeding [reservedBytes] while polling [isCancelled].
+ * 2. [prepareForRustPublish] validates `NOFOLLOW_LINKS`, actual size `<= reservedBytes`, 64-byte
+ *    magic/type header (zero full-file buffering), and quotas, then releases all Kotlin locks.
+ * 3. Rust executes atomic `rename(tempPath, finalPath)` strictly under Rust's own `PublishPermit`
+ *    (zero Kotlin/JNI callbacks invoked under `PublishPermit`, zero foreign callbacks under
+ *    `scopeLock`/`cacheLock`).
+ * 4. [confirmRustPublished] fsyncs the generation directory, re-verifies the published regular
+ *    file (`NOFOLLOW_LINKS` + exact size + magic), and deletes/quarantines any unverified
+ *    artifact on post-rename durability failure.
  */
 interface TrustedMediaStagingLease : AutoCloseable {
-    val paths: TrustedStagedPaths
+    val reservedBytes: Long
+
+    fun isCancelled(): Boolean
 
     /**
-     * Validates the staged temp file on disk (size, `NOFOLLOW_LINKS`, 64-byte magic/type header),
-     * enforces quotas, executes [publishUnderRustPermit] (or default atomic publish), fsyncs the
-     * generation directory, and returns the bound [PublishedMediaEntry].
+     * Phase 1 (before Rust `PublishPermit`): validates staged file & quotas under lock, then
+     * releases `cacheLock` and `scopeLock` before returning.
      */
-    fun validateAndPublish(
-        publishUnderRustPermit: ((tempPath: java.nio.file.Path, finalPath: java.nio.file.Path) -> Boolean)? = null,
-    ): IntegrationResult<PublishedMediaEntry>
+    fun prepareForRustPublish(): IntegrationResult<PreparedRustPublishToken>
+
+    /**
+     * Phase 3 (after Rust `PublishPermit` atomic rename): fsyncs generation directory and verifies
+     * the published artifact; deletes/quarantines any unverified artifact on durability failure.
+     */
+    fun confirmRustPublished(token: PreparedRustPublishToken): IntegrationResult<PublishedMediaEntry>
 
     fun abort()
 

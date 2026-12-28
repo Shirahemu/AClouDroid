@@ -20,6 +20,7 @@ import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.BasicFileAttributes
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.ReentrantLock
@@ -27,11 +28,6 @@ import java.util.concurrent.locks.ReentrantLock
 /**
  * Single-assignment fail-closed [EpochLivenessOracle] holder to break construction-time cycles
  * between [ColdStartSessionCoordinator] and [GenerationScopedMediaCache].
- *
- * Until [bind] is called once, [currentSnapshot] always reports [LifecycleGateState.CLOSED_COLD_START]
- * with no active generation (fail-closed). When bound to a [ColdStartSessionCoordinator], also
- * exposes the coordinator's [ScopeAuthorityLease] so cache operations share the exact same
- * [OwnerIncarnation] and [CanonicalScopeAuthority.scopeLock].
  */
 class SingleBindLivenessOracle : EpochLivenessOracle {
     private val ref = AtomicReference<EpochLivenessOracle?>(null)
@@ -208,20 +204,23 @@ private class SinkReservation(
     val tempFileName: String,
     var reservedBytes: Long,
     var channel: FileChannel?,
+    val cancelled: AtomicBoolean = AtomicBoolean(false),
 )
 
 /**
  * Private, no-backup, generation-scoped media cache with:
  * - Non-reusable [OwnerIncarnation] authority and shared [CanonicalScopeAuthority.scopeLock]
  *   across owner incarnations (strict lock order: `lifecycleLock -> scopeLock -> cacheLock`).
- * - Unique per-sink/lease [ReservationKey] quota registry (stale aborts/closes never corrupt a
- *   newer session's quota; old descriptors are closed immediately on logout/drain).
- * - Unified [BoundedMediaSink] AND trusted [TrustedMediaStagingLease] (for Rust `StagedFile`)
- *   sharing one generation-isolated namespace, quota budget, `NOFOLLOW_LINKS`, and validation.
- * - Lock-free `consumer` invocation in [readVerifiedChunks] with magic validation BEFORE any
- *   bytes are delivered to the consumer.
- *
- * Strictly forbids SAF/export APIs, native FD exposure, UI-supplied paths, and cloud mutations.
+ * - Unique per-sink/lease [ReservationKey] quota registry accounting for ALL physical files
+ *   (committed + active reserved + untracked/orphan/failed-delete staged files) plus a hard cap
+ *   on concurrent active sinks/leases (`maxConcurrentActiveSinks`).
+ * - Unified [BoundedMediaSink] AND lock-free 3-phase [TrustedMediaStagingLease] (for Rust
+ *   `BoundedMediaDestination::StagedFile`, with internal-only trusted paths, zero foreign
+ *   callbacks under `scopeLock`/`cacheLock`, and post-rename durability quarantine).
+ * - Non-blocking close invalidation + outside-`lifecycleLock` drain gating ownership handoff
+ *   until zero active readers and native writers remain.
+ * - Lock-free `consumer` invocation in [readVerifiedChunks] with pre-delivery magic validation
+ *   and post-callback final presentation check.
  */
 class GenerationScopedMediaCache internal constructor(
     override val namespaceId: String,
@@ -232,10 +231,12 @@ class GenerationScopedMediaCache internal constructor(
 ) : PrivateCacheNamespaceCleaner, MediaPresentationReader {
 
     private val cacheLock = ReentrantLock()
-    private val readerDrainLock = ReentrantLock()
-    private val readersDrained = readerDrainLock.newCondition()
+    private val drainLock = ReentrantLock()
+    private val allDrainedCondition = drainLock.newCondition()
     private var activeReaderCount: Int = 0
+    private var activeNativeWriterCount: Int = 0
     private val activeReaderStreams = HashSet<InputStream>()
+    private val deferredDrainCallbacks = ArrayList<() -> Unit>()
 
     private val sinkIdGenerator = AtomicLong(1L)
     private val activeReservations = HashMap<ReservationKey, SinkReservation>()
@@ -243,7 +244,6 @@ class GenerationScopedMediaCache internal constructor(
     @Volatile
     private var cacheRevoked: Boolean = false
 
-    // Fallback standalone authority when constructed without ColdStartSessionCoordinator (unit tests).
     private val fallbackAuthorityLease: ScopeAuthorityLease by lazy {
         val key = SingleOwnerScopeRegistry.canonicalScopeKey(cacheRootDir, namespaceId)
         val incarnation = SingleOwnerScopeRegistry.nextIncarnation()
@@ -285,21 +285,20 @@ class GenerationScopedMediaCache internal constructor(
         !cacheRevoked && lease.isAuthoritative()
 
     /**
-     * Revokes this cache instance's authority, closes all open staging file descriptors and
-     * active reader streams, clears this incarnation's reservations, and waits for any active
-     * lock-free reader callbacks to finish BEFORE ownership is transferred to a new owner.
+     * Phase 1 of close (non-blocking): immediately revokes cache authority, signals cancellation
+     * to all active native writers, closes open staging channels & active reader streams, and
+     * clears this incarnation's reservations without blocking.
      */
-    override fun revokeAuthorityAndDrain() {
+    override fun beginRevokeAuthorityNonBlocking() {
         cacheRevoked = true
         withScopeAndCacheLock { lease ->
-            closeAllActiveSinkChannelsLocked()
+            cancelAndCloseAllActiveSinksLocked()
             activeReservations.clear()
             if (lease === fallbackAuthorityLease) {
                 lease.revokeLocked()
             }
         }
-        // Close any active reader streams and wait boundedly for lock-free callbacks to exit.
-        readerDrainLock.lock()
+        drainLock.lock()
         try {
             for (stream in activeReaderStreams) {
                 try {
@@ -308,23 +307,53 @@ class GenerationScopedMediaCache internal constructor(
                     // Best-effort interrupt of blocked reader.
                 }
             }
-            var remainingNanos = TimeUnit.SECONDS.toNanos(2L)
-            while (activeReaderCount > 0 && remainingNanos > 0L) {
+        } finally {
+            drainLock.unlock()
+        }
+    }
+
+    /**
+     * Phase 2 of close (executed OUTSIDE `lifecycleLock`): waits up to [timeoutMillis] for BOTH
+     * `activeReaderCount == 0` AND `activeNativeWriterCount == 0`.
+     *
+     * Returns `true` ONLY when fully drained. If still active after timeout, registers
+     * [onLaterDrained] to fire when the last active reader/writer exits so ownership handoff
+     * remains gated until no old writer or reader can touch the shared namespace.
+     */
+    override fun awaitDrainedOutsideLifecycleLock(
+        timeoutMillis: Long,
+        onLaterDrained: (() -> Unit)?,
+    ): Boolean {
+        drainLock.lock()
+        try {
+            var remainingNanos = TimeUnit.MILLISECONDS.toNanos(timeoutMillis.coerceAtLeast(0L))
+            while ((activeReaderCount > 0 || activeNativeWriterCount > 0) && remainingNanos > 0L) {
                 try {
-                    remainingNanos = readersDrained.awaitNanos(remainingNanos)
+                    remainingNanos = allDrainedCondition.awaitNanos(remainingNanos)
                 } catch (_: InterruptedException) {
                     Thread.currentThread().interrupt()
                     break
                 }
             }
+            if (activeReaderCount == 0 && activeNativeWriterCount == 0) {
+                return true
+            }
+            if (onLaterDrained != null) {
+                deferredDrainCallbacks.add(onLaterDrained)
+            }
+            return false
         } finally {
-            readerDrainLock.unlock()
+            drainLock.unlock()
         }
     }
 
+    override fun revokeAuthorityAndDrain() {
+        beginRevokeAuthorityNonBlocking()
+        awaitDrainedOutsideLifecycleLock(timeoutMillis = 2_000L, onLaterDrained = null)
+    }
+
     /**
-     * Opens a bounded, owner-, epoch-, and generation-scoped [BoundedMediaSink] for streaming
-     * chunks into `cacheRootDir/gen_<generation>/`.
+     * Opens a bounded, owner-, epoch-, and generation-scoped [BoundedMediaSink].
      */
     fun openSink(request: MediaWriteRequest): IntegrationResult<BoundedMediaSink> {
         val maxEntryBytes = quota.maxEntryBytesFor(request.assetKey.variant, request.maxBytesOverride)
@@ -345,6 +374,13 @@ class GenerationScopedMediaCache internal constructor(
                 expectedGeneration = request.generation,
             )
             if (epochCheck != null) return@withScopeAndCacheLock IntegrationResult.Failure(epochCheck)
+
+            // Enforce concurrent active sink/FD limit.
+            if (activeReservations.size >= quota.maxConcurrentActiveSinks) {
+                return@withScopeAndCacheLock IntegrationResult.Failure(
+                    IntegrationErrorCode.QUOTA_EXCEEDED,
+                )
+            }
 
             val genDir = generationDir(request.generation)
             val dirCheck = ensureSafeGenerationDirLocked(genDir)
@@ -368,14 +404,13 @@ class GenerationScopedMediaCache internal constructor(
                 generation = request.generation,
                 sinkId = sinkIdGenerator.getAndIncrement(),
             )
-            val reservation = SinkReservation(
+            activeReservations[resKey] = SinkReservation(
                 key = resKey,
                 tempFile = tempFile,
                 tempFileName = tempFileName,
                 reservedBytes = 0L,
                 channel = channel,
             )
-            activeReservations[resKey] = reservation
 
             IntegrationResult.Success(
                 GenerationBoundedSink(
@@ -394,10 +429,10 @@ class GenerationScopedMediaCache internal constructor(
      * Acquires a trusted, owner-, epoch-, and generation-bound [TrustedMediaStagingLease] for
      * Rust `BoundedMediaDestination::StagedFile`.
      *
-     * Never accepts caller-supplied paths; allocates trusted staging/final paths strictly inside
-     * `noBackupFilesDir/.../gen_<generation>/`, reserves quota under a unique [ReservationKey],
-     * and validates `NOFOLLOW_LINKS`, actual length, and 64-byte magic/type header at publish
-     * time without buffering full originals in memory.
+     * Accounts for ALL physical files on disk (committed + active reserved + untracked/orphan/
+     * failed-delete files) and safely evicts oldest same-generation committed entries BEFORE
+     * granting the lease. Enforces `maxConcurrentActiveSinks` so zero-byte leases/FDs cannot be
+     * allocated unboundedly. Raw paths stay strictly `internal` to the trusted bridge layer.
      */
     fun acquireStagingLease(
         request: MediaStagingLeaseRequest,
@@ -422,8 +457,8 @@ class GenerationScopedMediaCache internal constructor(
             )
             if (epochCheck != null) return@withScopeAndCacheLock IntegrationResult.Failure(epochCheck)
 
-            // Enforce total staged budget before issuing lease.
-            if (totalActiveReservedBytesLocked() + reserveBytes > quota.maxTotalCacheBytes) {
+            // Hard cap on concurrent active leases/sinks (prevents zero-byte lease/FD exhaustion).
+            if (activeReservations.size >= quota.maxConcurrentActiveSinks) {
                 return@withScopeAndCacheLock IntegrationResult.Failure(
                     IntegrationErrorCode.QUOTA_EXCEEDED,
                 )
@@ -433,9 +468,24 @@ class GenerationScopedMediaCache internal constructor(
             val dirCheck = ensureSafeGenerationDirLocked(genDir)
             if (dirCheck != null) return@withScopeAndCacheLock IntegrationResult.Failure(dirCheck)
 
+            val targetFile = File(genDir, request.assetKey.safeStorageFileName)
+            // Safely reserve & evict BEFORE any native writes, accounting for ALL physical files
+            // (committed + active reserved + untracked/orphan/failed-delete staged files)!
+            val quotaError = enforceQuotasWithinGenerationLocked(
+                genDir = genDir,
+                incomingBytes = reserveBytes,
+                otherActiveStagedBytes = totalActiveReservedBytesLocked(),
+                excludingTargetName = targetFile.name,
+                activeGenerationReservationsCount = countActiveReservationsForGenerationLocked(
+                    request.generation,
+                ),
+            )
+            if (quotaError != null) {
+                return@withScopeAndCacheLock IntegrationResult.Failure(quotaError)
+            }
+
             val tempFileName = "$TEMP_PREFIX${UUID.randomUUID()}$TEMP_SUFFIX"
             val tempFile = File(genDir, tempFileName)
-            val targetFile = File(genDir, request.assetKey.safeStorageFileName)
 
             val resKey = ReservationKey(
                 ownerIncarnation = lease.incarnation,
@@ -443,13 +493,22 @@ class GenerationScopedMediaCache internal constructor(
                 generation = request.generation,
                 sinkId = sinkIdGenerator.getAndIncrement(),
             )
+            val cancelFlag = AtomicBoolean(false)
             activeReservations[resKey] = SinkReservation(
                 key = resKey,
                 tempFile = tempFile,
                 tempFileName = tempFileName,
                 reservedBytes = reserveBytes,
                 channel = null,
+                cancelled = cancelFlag,
             )
+
+            drainLock.lock()
+            try {
+                activeNativeWriterCount += 1
+            } finally {
+                drainLock.unlock()
+            }
 
             IntegrationResult.Success(
                 GenerationStagingLease(
@@ -458,11 +517,19 @@ class GenerationScopedMediaCache internal constructor(
                     genDir = genDir,
                     tempFile = tempFile,
                     targetFile = targetFile,
-                    maxEntryBytes = maxEntryBytes,
+                    reservedBytes = reserveBytes,
+                    cancelledFlag = cancelFlag,
                 ),
             )
         }
     }
+
+    /**
+     * Trusted internal accessor for the JNI/Rust `StagedFile` bridge to obtain the allocated
+     * `tempPath`/`finalPath` without exposing raw paths on the public interface.
+     */
+    internal fun trustedPathsFor(lease: TrustedMediaStagingLease): TrustedStagedPaths? =
+        (lease as? GenerationStagingLease)?.internalPaths
 
     /**
      * Sweeps orphan `.tmp.*.part` staging files in the active generation (excluding currently
@@ -541,8 +608,7 @@ class GenerationScopedMediaCache internal constructor(
                 )
             }
 
-            // Close all open staging descriptors and clear this incarnation's reservations.
-            closeAllActiveSinkChannelsLocked()
+            cancelAndCloseAllActiveSinksLocked()
             activeReservations.clear()
 
             try {
@@ -632,10 +698,9 @@ class GenerationScopedMediaCache internal constructor(
      * Epoch- and owner-incarnation-fenced presentation reader that:
      * 1. Validates owner authority, incarnation, epoch, generation, `NOFOLLOW_LINKS`, disk size,
      *    and leading magic signature BEFORE delivering a single byte to [consumer].
-     * 2. Releases `cacheLock` and `scopeLock` BEFORE invoking [consumer] (preventing any
-     *    `cacheLock -> lifecycleLock` lock-order inversion / deadlock).
-     * 3. Re-verifies owner authority and epoch on every chunk and after EOF to prevent stale UI
-     *    publication.
+     * 2. Releases `cacheLock` and `scopeLock` BEFORE invoking [consumer] (zero lock inversion).
+     * 3. Re-verifies owner authority and epoch before each chunk AND in a final presentation check
+     *    AFTER the last consumer callback so stale UI publication is never allowed.
      */
     override fun readVerifiedChunks(
         entry: PublishedMediaEntry,
@@ -653,8 +718,6 @@ class GenerationScopedMediaCache internal constructor(
             return IntegrationResult.Failure(IntegrationErrorCode.CONTENT_VALIDATION_FAILED)
         }
 
-        // Phase 1: Under scopeLock -> cacheLock, verify authority/incarnation/epoch/NOFOLLOW/size,
-        // open InputStream, read & validate leading magic signature BEFORE delivering any bytes.
         var openedStream: InputStream? = null
         var leaseRef: ScopeAuthorityLease? = null
         var initialChunk = ByteArray(0)
@@ -701,7 +764,6 @@ class GenerationScopedMediaCache internal constructor(
                     LinkOption.NOFOLLOW_LINKS,
                 )
                 try {
-                    // Read enough leading bytes to verify magic signature BEFORE any consumer call.
                     val probeTarget = minOf(
                         maxOf(chunkSize, MediaContentValidator.MAGIC_PROBE_BYTES).toLong(),
                         entry.actualLength,
@@ -722,7 +784,7 @@ class GenerationScopedMediaCache internal constructor(
                         return@withScopeAndCacheLock IntegrationErrorCode.CONTENT_VALIDATION_FAILED
                     }
 
-                    readerDrainLock.lock()
+                    drainLock.lock()
                     try {
                         if (cacheRevoked || !lease.isAuthoritative()) {
                             stream.close()
@@ -731,7 +793,7 @@ class GenerationScopedMediaCache internal constructor(
                         activeReaderCount += 1
                         activeReaderStreams.add(stream)
                     } finally {
-                        readerDrainLock.unlock()
+                        drainLock.unlock()
                     }
                     openedStream = stream
                     initialChunk = firstBuf
@@ -756,12 +818,10 @@ class GenerationScopedMediaCache internal constructor(
             return IntegrationResult.Failure(openError)
         }
 
-        // Phase 2: Stream validated chunks WITHOUT holding scopeLock or cacheLock!
         val stream = openedStream ?: return IntegrationResult.Failure(IntegrationErrorCode.IO_FAILED)
         val lease = leaseRef ?: return IntegrationResult.Failure(IntegrationErrorCode.OWNER_CONFLICT)
         try {
             var totalRead = initialLen.toLong()
-            // Deliver initial validated bytes in chunks of at most chunkSize.
             var offset = 0
             while (offset < initialLen) {
                 val liveErr = checkAuthorityAndActiveEpochLockFree(lease, expectedEpoch, entry.generation)
@@ -799,6 +859,7 @@ class GenerationScopedMediaCache internal constructor(
             if (totalRead != entry.actualLength) {
                 return IntegrationResult.Failure(IntegrationErrorCode.CONTENT_VALIDATION_FAILED)
             }
+            // Final presentation check AFTER last callback: reject stale UI publication!
             val finalErr = checkAuthorityAndActiveEpochLockFree(lease, expectedEpoch, entry.generation)
             if (finalErr != null) return IntegrationResult.Failure(finalErr)
 
@@ -812,16 +873,7 @@ class GenerationScopedMediaCache internal constructor(
             } catch (_: Throwable) {
                 // Best-effort close.
             }
-            readerDrainLock.lock()
-            try {
-                activeReaderStreams.remove(stream)
-                activeReaderCount = (activeReaderCount - 1).coerceAtLeast(0)
-                if (activeReaderCount == 0) {
-                    readersDrained.signalAll()
-                }
-            } finally {
-                readerDrainLock.unlock()
-            }
+            onReaderExited(stream)
         }
     }
 
@@ -846,6 +898,47 @@ class GenerationScopedMediaCache internal constructor(
     internal fun currentOwnerIncarnationForTest(): OwnerIncarnation =
         resolveAuthorityLease().incarnation
 
+    private fun onReaderExited(stream: InputStream) {
+        val callbacksToFire: List<() -> Unit>
+        drainLock.lock()
+        try {
+            activeReaderStreams.remove(stream)
+            activeReaderCount = (activeReaderCount - 1).coerceAtLeast(0)
+            callbacksToFire = collectDrainCallbacksIfIdleLocked()
+        } finally {
+            drainLock.unlock()
+        }
+        for (cb in callbacksToFire) {
+            cb()
+        }
+    }
+
+    private fun onNativeWriterExited() {
+        val callbacksToFire: List<() -> Unit>
+        drainLock.lock()
+        try {
+            activeNativeWriterCount = (activeNativeWriterCount - 1).coerceAtLeast(0)
+            callbacksToFire = collectDrainCallbacksIfIdleLocked()
+        } finally {
+            drainLock.unlock()
+        }
+        for (cb in callbacksToFire) {
+            cb()
+        }
+    }
+
+    private fun collectDrainCallbacksIfIdleLocked(): List<() -> Unit> {
+        if (activeReaderCount == 0 && activeNativeWriterCount == 0) {
+            allDrainedCondition.signalAll()
+            if (deferredDrainCallbacks.isNotEmpty()) {
+                val copy = ArrayList(deferredDrainCallbacks)
+                deferredDrainCallbacks.clear()
+                return copy
+            }
+        }
+        return emptyList()
+    }
+
     private inner class GenerationBoundedSink(
         private val request: MediaWriteRequest,
         private val reservationKey: ReservationKey,
@@ -861,239 +954,260 @@ class GenerationScopedMediaCache internal constructor(
         private var writtenBytes: Long = 0L
         private var finished: Boolean = false
 
-        override fun writeChunk(chunk: ByteArray): IntegrationResult<Unit> = synchronized(sinkLock) {
-            if (finished) {
-                return IntegrationResult.Failure(IntegrationErrorCode.INVALID_INPUT)
-            }
-            if (chunk.size > quota.maxChunkBytes) {
-                abortLocked()
-                return IntegrationResult.Failure(IntegrationErrorCode.CHUNK_LIMIT_EXCEEDED)
-            }
-            if (chunk.isEmpty()) {
-                val err = withScopeAndCacheLock { lease ->
-                    verifyAuthorityAndActiveEpochLocked(lease, request.epoch, request.generation)
-                        ?: if (!activeReservations.containsKey(reservationKey)) {
-                            IntegrationErrorCode.STALE_EPOCH
-                        } else {
-                            null
-                        }
+        override fun writeChunk(chunk: ByteArray): IntegrationResult<Unit> {
+            return synchronized(sinkLock) {
+                if (finished) {
+                    return@synchronized IntegrationResult.Failure(IntegrationErrorCode.INVALID_INPUT)
                 }
-                if (err != null) {
+                if (chunk.size > quota.maxChunkBytes) {
                     abortLocked()
-                    return IntegrationResult.Failure(err)
+                    return@synchronized IntegrationResult.Failure(
+                        IntegrationErrorCode.CHUNK_LIMIT_EXCEEDED,
+                    )
                 }
-                return IntegrationResult.Success(Unit)
-            }
-
-            val nextTotal = writtenBytes + chunk.size.toLong()
-            if (nextTotal > maxEntryBytes) {
-                abortLocked()
-                return IntegrationResult.Failure(IntegrationErrorCode.QUOTA_EXCEEDED)
-            }
-            if (request.expectedLength != null && nextTotal > request.expectedLength) {
-                abortLocked()
-                return IntegrationResult.Failure(IntegrationErrorCode.CONTENT_VALIDATION_FAILED)
-            }
-
-            // Atomically verify authority, registration, and total staged+committed quota budget.
-            val reserveError: IntegrationErrorCode? = withScopeAndCacheLock { lease ->
-                val authErr = verifyAuthorityAndActiveEpochLocked(
-                    lease = lease,
-                    expectedEpoch = request.epoch,
-                    expectedGeneration = request.generation,
-                )
-                if (authErr != null) return@withScopeAndCacheLock authErr
-
-                val res = activeReservations[reservationKey]
-                    ?: return@withScopeAndCacheLock IntegrationErrorCode.STALE_EPOCH
-
-                val totalReserved = totalActiveReservedBytesLocked()
-                val untrackedStagedOnDisk = computeUntrackedStagedBytesOnDiskLocked()
-                if (totalReserved + untrackedStagedOnDisk + chunk.size.toLong() > quota.maxTotalCacheBytes) {
-                    return@withScopeAndCacheLock IntegrationErrorCode.QUOTA_EXCEEDED
+                if (chunk.isEmpty()) {
+                    val err = withScopeAndCacheLock { lease ->
+                        verifyAuthorityAndActiveEpochLocked(lease, request.epoch, request.generation)
+                            ?: if (!activeReservations.containsKey(reservationKey)) {
+                                IntegrationErrorCode.STALE_EPOCH
+                            } else {
+                                null
+                            }
+                    }
+                    if (err != null) {
+                        abortLocked()
+                        return@synchronized IntegrationResult.Failure(err)
+                    }
+                    return@synchronized IntegrationResult.Success(Unit)
                 }
-                res.reservedBytes += chunk.size.toLong()
-                null
-            }
-            if (reserveError != null) {
-                abortLocked()
-                return IntegrationResult.Failure(reserveError)
-            }
 
-            if (headerProbeLen < headerProbe.size) {
-                val toCopy = minOf(chunk.size, headerProbe.size - headerProbeLen)
-                System.arraycopy(chunk, 0, headerProbe, headerProbeLen, toCopy)
-                headerProbeLen += toCopy
-                if (MediaContentValidator.isHtmlOrXmlErrorPayload(headerProbe, headerProbeLen)) {
+                val nextTotal = writtenBytes + chunk.size.toLong()
+                if (nextTotal > maxEntryBytes) {
                     abortLocked()
-                    return IntegrationResult.Failure(IntegrationErrorCode.CONTENT_VALIDATION_FAILED)
+                    return@synchronized IntegrationResult.Failure(IntegrationErrorCode.QUOTA_EXCEEDED)
                 }
-            }
-
-            val ch = channel
-            if (ch == null || !ch.isOpen) {
-                abortLocked()
-                return IntegrationResult.Failure(IntegrationErrorCode.STALE_EPOCH)
-            }
-
-            try {
-                val buf = ByteBuffer.wrap(chunk)
-                while (buf.hasRemaining()) {
-                    ch.write(buf)
-                }
-                writtenBytes = nextTotal
-            } catch (_: Throwable) {
-                abortLocked()
-                return IntegrationResult.Failure(IntegrationErrorCode.IO_FAILED)
-            }
-
-            IntegrationResult.Success(Unit)
-        }
-
-        override fun commit(): IntegrationResult<PublishedMediaEntry> = synchronized(sinkLock) {
-            if (finished) {
-                return IntegrationResult.Failure(IntegrationErrorCode.INVALID_INPUT)
-            }
-            if (writtenBytes <= 0L) {
-                abortLocked()
-                return IntegrationResult.Failure(IntegrationErrorCode.CONTENT_VALIDATION_FAILED)
-            }
-            if (request.expectedLength != null && writtenBytes != request.expectedLength) {
-                abortLocked()
-                return IntegrationResult.Failure(IntegrationErrorCode.CONTENT_VALIDATION_FAILED)
-            }
-
-            val detectedMagic = MediaContentValidator.validatePayloadHeader(
-                prefix = headerProbe,
-                length = headerProbeLen,
-                expectedKind = request.expectedKind,
-                declaredContentType = request.declaredContentType,
-            )
-            if (detectedMagic == null) {
-                abortLocked()
-                return IntegrationResult.Failure(IntegrationErrorCode.CONTENT_VALIDATION_FAILED)
-            }
-
-            val ch = channel
-            if (ch == null || !ch.isOpen) {
-                abortLocked()
-                return IntegrationResult.Failure(IntegrationErrorCode.STALE_EPOCH)
-            }
-
-            try {
-                ch.force(true)
-                ch.close()
-                channel = null
-            } catch (_: Throwable) {
-                abortLocked()
-                return IntegrationResult.Failure(IntegrationErrorCode.IO_FAILED)
-            }
-
-            return withScopeAndCacheLock { lease ->
-                val authErr = verifyAuthorityAndActiveEpochLocked(
-                    lease = lease,
-                    expectedEpoch = request.epoch,
-                    expectedGeneration = request.generation,
-                )
-                if (authErr != null) {
-                    cleanupOwnReservationOnFailureLocked(deleteTemp = false)
-                    return@withScopeAndCacheLock IntegrationResult.Failure(authErr)
-                }
-                if (!activeReservations.containsKey(reservationKey)) {
-                    cleanupOwnReservationOnFailureLocked(deleteTemp = false)
-                    return@withScopeAndCacheLock IntegrationResult.Failure(
-                        IntegrationErrorCode.STALE_EPOCH,
-                    )
-                }
-
-                if (fileOps.probeDirectoryNoFollow(cacheRootDir) != DirPresence.DIRECTORY ||
-                    fileOps.probeDirectoryNoFollow(genDir) != DirPresence.DIRECTORY
-                ) {
-                    cleanupOwnReservationOnFailureLocked(deleteTemp = true)
-                    return@withScopeAndCacheLock IntegrationResult.Failure(
-                        IntegrationErrorCode.SYMLINK_OR_NON_REGULAR_REJECTED,
-                    )
-                }
-
-                val onDiskSize = try {
-                    fileOps.regularFileSizeNoFollow(tempFile)
-                } catch (_: SymlinkOrNonRegularException) {
-                    cleanupOwnReservationOnFailureLocked(deleteTemp = true)
-                    return@withScopeAndCacheLock IntegrationResult.Failure(
-                        IntegrationErrorCode.SYMLINK_OR_NON_REGULAR_REJECTED,
-                    )
-                } catch (_: Throwable) {
-                    cleanupOwnReservationOnFailureLocked(deleteTemp = true)
-                    return@withScopeAndCacheLock IntegrationResult.Failure(
-                        IntegrationErrorCode.IO_FAILED,
-                    )
-                }
-
-                if (onDiskSize != writtenBytes) {
-                    cleanupOwnReservationOnFailureLocked(deleteTemp = true)
-                    return@withScopeAndCacheLock IntegrationResult.Failure(
+                if (request.expectedLength != null && nextTotal > request.expectedLength) {
+                    abortLocked()
+                    return@synchronized IntegrationResult.Failure(
                         IntegrationErrorCode.CONTENT_VALIDATION_FAILED,
                     )
                 }
 
-                val targetFile = File(genDir, request.assetKey.safeStorageFileName)
-                val targetPresence = try {
-                    fileOps.probeFileNoFollow(targetFile)
-                } catch (_: Throwable) {
-                    cleanupOwnReservationOnFailureLocked(deleteTemp = true)
-                    return@withScopeAndCacheLock IntegrationResult.Failure(
-                        IntegrationErrorCode.IO_FAILED,
+                val reserveError: IntegrationErrorCode? = withScopeAndCacheLock { lease ->
+                    val authErr = verifyAuthorityAndActiveEpochLocked(
+                        lease = lease,
+                        expectedEpoch = request.epoch,
+                        expectedGeneration = request.generation,
                     )
+                    if (authErr != null) return@withScopeAndCacheLock authErr
+
+                    val res = activeReservations[reservationKey]
+                        ?: return@withScopeAndCacheLock IntegrationErrorCode.STALE_EPOCH
+
+                    val totalReserved = totalActiveReservedBytesLocked()
+                    val untrackedStagedOnDisk = computeUntrackedStagedBytesOnDiskLocked()
+                    if (totalReserved + untrackedStagedOnDisk + chunk.size.toLong() > quota.maxTotalCacheBytes) {
+                        return@withScopeAndCacheLock IntegrationErrorCode.QUOTA_EXCEEDED
+                    }
+                    res.reservedBytes += chunk.size.toLong()
+                    null
                 }
-                if (targetPresence == FilePresence.NON_REGULAR_ENTRY) {
-                    cleanupOwnReservationOnFailureLocked(deleteTemp = true)
-                    return@withScopeAndCacheLock IntegrationResult.Failure(
-                        IntegrationErrorCode.SYMLINK_OR_NON_REGULAR_REJECTED,
-                    )
+                if (reserveError != null) {
+                    abortLocked()
+                    return@synchronized IntegrationResult.Failure(reserveError)
                 }
 
-                val otherActiveStagedBytes = totalActiveReservedBytesLocked(excluding = reservationKey)
-                val quotaError = enforceQuotasWithinGenerationLocked(
-                    genDir = genDir,
-                    incomingBytes = writtenBytes,
-                    otherActiveStagedBytes = otherActiveStagedBytes,
-                    excludingTargetName = targetFile.name,
-                )
-                if (quotaError != null) {
-                    cleanupOwnReservationOnFailureLocked(deleteTemp = true)
-                    return@withScopeAndCacheLock IntegrationResult.Failure(quotaError)
+                if (headerProbeLen < headerProbe.size) {
+                    val toCopy = minOf(chunk.size, headerProbe.size - headerProbeLen)
+                    System.arraycopy(chunk, 0, headerProbe, headerProbeLen, toCopy)
+                    headerProbeLen += toCopy
+                    if (MediaContentValidator.isHtmlOrXmlErrorPayload(headerProbe, headerProbeLen)) {
+                        abortLocked()
+                        return@synchronized IntegrationResult.Failure(
+                            IntegrationErrorCode.CONTENT_VALIDATION_FAILED,
+                        )
+                    }
                 }
 
-                tempFile.setReadable(true, true)
-                tempFile.setWritable(false, false)
+                val ch = channel
+                if (ch == null || !ch.isOpen) {
+                    abortLocked()
+                    return@synchronized IntegrationResult.Failure(IntegrationErrorCode.STALE_EPOCH)
+                }
 
                 try {
-                    fileOps.atomicPublishDurable(genDir, tempFile, targetFile)
+                    val buf = ByteBuffer.wrap(chunk)
+                    while (buf.hasRemaining()) {
+                        ch.write(buf)
+                    }
+                    writtenBytes = nextTotal
                 } catch (_: Throwable) {
-                    cleanupOwnReservationOnFailureLocked(deleteTemp = true)
-                    return@withScopeAndCacheLock IntegrationResult.Failure(
-                        IntegrationErrorCode.IO_FAILED,
-                    )
+                    abortLocked()
+                    return@synchronized IntegrationResult.Failure(IntegrationErrorCode.IO_FAILED)
                 }
 
-                activeReservations.remove(reservationKey)
-                finished = true
-                IntegrationResult.Success(
-                    PublishedMediaEntry(
-                        epoch = request.epoch,
-                        generation = request.generation,
-                        assetKey = request.assetKey,
-                        actualLength = writtenBytes,
-                        detectedMagic = detectedMagic,
-                        declaredContentType = request.declaredContentType,
-                        ownerIncarnation = lease.incarnation,
-                    ),
-                )
+                IntegrationResult.Success(Unit)
             }
         }
 
-        override fun abort() = synchronized(sinkLock) {
-            abortLocked()
+        override fun commit(): IntegrationResult<PublishedMediaEntry> {
+            return synchronized(sinkLock) {
+                if (finished) {
+                    return@synchronized IntegrationResult.Failure(IntegrationErrorCode.INVALID_INPUT)
+                }
+                if (writtenBytes <= 0L) {
+                    abortLocked()
+                    return@synchronized IntegrationResult.Failure(
+                        IntegrationErrorCode.CONTENT_VALIDATION_FAILED,
+                    )
+                }
+                if (request.expectedLength != null && writtenBytes != request.expectedLength) {
+                    abortLocked()
+                    return@synchronized IntegrationResult.Failure(
+                        IntegrationErrorCode.CONTENT_VALIDATION_FAILED,
+                    )
+                }
+
+                val detectedMagic = MediaContentValidator.validatePayloadHeader(
+                    prefix = headerProbe,
+                    length = headerProbeLen,
+                    expectedKind = request.expectedKind,
+                    declaredContentType = request.declaredContentType,
+                )
+                if (detectedMagic == null) {
+                    abortLocked()
+                    return@synchronized IntegrationResult.Failure(
+                        IntegrationErrorCode.CONTENT_VALIDATION_FAILED,
+                    )
+                }
+
+                val ch = channel
+                if (ch == null || !ch.isOpen) {
+                    abortLocked()
+                    return@synchronized IntegrationResult.Failure(IntegrationErrorCode.STALE_EPOCH)
+                }
+
+                try {
+                    ch.force(true)
+                    ch.close()
+                    channel = null
+                } catch (_: Throwable) {
+                    abortLocked()
+                    return@synchronized IntegrationResult.Failure(IntegrationErrorCode.IO_FAILED)
+                }
+
+                withScopeAndCacheLock { lease ->
+                    val authErr = verifyAuthorityAndActiveEpochLocked(
+                        lease = lease,
+                        expectedEpoch = request.epoch,
+                        expectedGeneration = request.generation,
+                    )
+                    if (authErr != null) {
+                        cleanupOwnReservationOnFailureLocked(deleteTemp = false)
+                        return@withScopeAndCacheLock IntegrationResult.Failure(authErr)
+                    }
+                    if (!activeReservations.containsKey(reservationKey)) {
+                        cleanupOwnReservationOnFailureLocked(deleteTemp = false)
+                        return@withScopeAndCacheLock IntegrationResult.Failure(
+                            IntegrationErrorCode.STALE_EPOCH,
+                        )
+                    }
+
+                    if (fileOps.probeDirectoryNoFollow(cacheRootDir) != DirPresence.DIRECTORY ||
+                        fileOps.probeDirectoryNoFollow(genDir) != DirPresence.DIRECTORY
+                    ) {
+                        cleanupOwnReservationOnFailureLocked(deleteTemp = true)
+                        return@withScopeAndCacheLock IntegrationResult.Failure(
+                            IntegrationErrorCode.SYMLINK_OR_NON_REGULAR_REJECTED,
+                        )
+                    }
+
+                    val onDiskSize = try {
+                        fileOps.regularFileSizeNoFollow(tempFile)
+                    } catch (_: SymlinkOrNonRegularException) {
+                        cleanupOwnReservationOnFailureLocked(deleteTemp = true)
+                        return@withScopeAndCacheLock IntegrationResult.Failure(
+                            IntegrationErrorCode.SYMLINK_OR_NON_REGULAR_REJECTED,
+                        )
+                    } catch (_: Throwable) {
+                        cleanupOwnReservationOnFailureLocked(deleteTemp = true)
+                        return@withScopeAndCacheLock IntegrationResult.Failure(
+                            IntegrationErrorCode.IO_FAILED,
+                        )
+                    }
+
+                    if (onDiskSize != writtenBytes) {
+                        cleanupOwnReservationOnFailureLocked(deleteTemp = true)
+                        return@withScopeAndCacheLock IntegrationResult.Failure(
+                            IntegrationErrorCode.CONTENT_VALIDATION_FAILED,
+                        )
+                    }
+
+                    val targetFile = File(genDir, request.assetKey.safeStorageFileName)
+                    val targetPresence = try {
+                        fileOps.probeFileNoFollow(targetFile)
+                    } catch (_: Throwable) {
+                        cleanupOwnReservationOnFailureLocked(deleteTemp = true)
+                        return@withScopeAndCacheLock IntegrationResult.Failure(
+                            IntegrationErrorCode.IO_FAILED,
+                        )
+                    }
+                    if (targetPresence == FilePresence.NON_REGULAR_ENTRY) {
+                        cleanupOwnReservationOnFailureLocked(deleteTemp = true)
+                        return@withScopeAndCacheLock IntegrationResult.Failure(
+                            IntegrationErrorCode.SYMLINK_OR_NON_REGULAR_REJECTED,
+                        )
+                    }
+
+                    val otherActiveStagedBytes = totalActiveReservedBytesLocked(excluding = reservationKey)
+                    val quotaError = enforceQuotasWithinGenerationLocked(
+                        genDir = genDir,
+                        incomingBytes = writtenBytes,
+                        otherActiveStagedBytes = otherActiveStagedBytes,
+                        excludingTargetName = targetFile.name,
+                        activeGenerationReservationsCount = countActiveReservationsForGenerationLocked(
+                            request.generation,
+                            excluding = reservationKey,
+                        ),
+                    )
+                    if (quotaError != null) {
+                        cleanupOwnReservationOnFailureLocked(deleteTemp = true)
+                        return@withScopeAndCacheLock IntegrationResult.Failure(quotaError)
+                    }
+
+                    tempFile.setReadable(true, true)
+                    tempFile.setWritable(false, false)
+
+                    try {
+                        fileOps.atomicPublishDurable(genDir, tempFile, targetFile)
+                    } catch (_: Throwable) {
+                        cleanupOwnReservationOnFailureLocked(deleteTemp = true)
+                        return@withScopeAndCacheLock IntegrationResult.Failure(
+                            IntegrationErrorCode.IO_FAILED,
+                        )
+                    }
+
+                    activeReservations.remove(reservationKey)
+                    finished = true
+                    IntegrationResult.Success(
+                        PublishedMediaEntry(
+                            epoch = request.epoch,
+                            generation = request.generation,
+                            assetKey = request.assetKey,
+                            actualLength = writtenBytes,
+                            detectedMagic = detectedMagic,
+                            declaredContentType = request.declaredContentType,
+                            ownerIncarnation = lease.incarnation,
+                        ),
+                    )
+                }
+            }
+        }
+
+        override fun abort() {
+            synchronized(sinkLock) {
+                abortLocked()
+            }
         }
 
         private fun abortLocked() {
@@ -1107,8 +1221,6 @@ class GenerationScopedMediaCache internal constructor(
                 channel = null
             }
             withScopeAndCacheLock { lease ->
-                // Idempotent release ONLY of our own registered reservation; never touch
-                // another owner's or newer session's files or quota!
                 val removed = activeReservations.remove(reservationKey)
                 if (removed != null && isAuthorityValid(lease)) {
                     fileOps.deleteBestEffortNoFollow(tempFile)
@@ -1131,221 +1243,300 @@ class GenerationScopedMediaCache internal constructor(
         private val genDir: File,
         private val tempFile: File,
         private val targetFile: File,
-        private val maxEntryBytes: Long,
+        override val reservedBytes: Long,
+        private val cancelledFlag: AtomicBoolean,
     ) : TrustedMediaStagingLease {
 
         private val leaseLock = Any()
+        private var prepared: Boolean = false
         private var finished: Boolean = false
+        private var writerCountReleased: Boolean = false
 
-        override val paths: TrustedStagedPaths = TrustedStagedPaths(
+        internal val internalPaths: TrustedStagedPaths = TrustedStagedPaths(
             tempPath = tempFile.toPath(),
             finalPath = targetFile.toPath(),
         )
 
-        override fun validateAndPublish(
-            publishUnderRustPermit: ((Path, Path) -> Boolean)?,
-        ): IntegrationResult<PublishedMediaEntry> = synchronized(leaseLock) {
-            if (finished) {
-                return IntegrationResult.Failure(IntegrationErrorCode.INVALID_INPUT)
-            }
+        override fun isCancelled(): Boolean = cancelledFlag.get() || cacheRevoked
 
-            return withScopeAndCacheLock { lease ->
-                val authErr = verifyAuthorityAndActiveEpochLocked(
-                    lease = lease,
-                    expectedEpoch = request.epoch,
-                    expectedGeneration = request.generation,
-                )
-                if (authErr != null) {
-                    finishAndReleaseLocked(deleteTemp = false)
-                    return@withScopeAndCacheLock IntegrationResult.Failure(authErr)
-                }
-                if (!activeReservations.containsKey(reservationKey)) {
-                    finishAndReleaseLocked(deleteTemp = false)
-                    return@withScopeAndCacheLock IntegrationResult.Failure(
-                        IntegrationErrorCode.STALE_EPOCH,
-                    )
+        override fun prepareForRustPublish(): IntegrationResult<PreparedRustPublishToken> {
+            return synchronized(leaseLock) {
+                if (finished || prepared) {
+                    return@synchronized IntegrationResult.Failure(IntegrationErrorCode.INVALID_INPUT)
                 }
 
-                if (fileOps.probeDirectoryNoFollow(cacheRootDir) != DirPresence.DIRECTORY ||
-                    fileOps.probeDirectoryNoFollow(genDir) != DirPresence.DIRECTORY
-                ) {
-                    finishAndReleaseLocked(deleteTemp = true)
-                    return@withScopeAndCacheLock IntegrationResult.Failure(
-                        IntegrationErrorCode.SYMLINK_OR_NON_REGULAR_REJECTED,
+                withScopeAndCacheLock { lease ->
+                    val authErr = verifyAuthorityAndActiveEpochLocked(
+                        lease = lease,
+                        expectedEpoch = request.epoch,
+                        expectedGeneration = request.generation,
                     )
-                }
-
-                val actualSize = try {
-                    fileOps.regularFileSizeNoFollow(tempFile)
-                } catch (_: SymlinkOrNonRegularException) {
-                    finishAndReleaseLocked(deleteTemp = true)
-                    return@withScopeAndCacheLock IntegrationResult.Failure(
-                        IntegrationErrorCode.SYMLINK_OR_NON_REGULAR_REJECTED,
-                    )
-                } catch (_: Throwable) {
-                    finishAndReleaseLocked(deleteTemp = true)
-                    return@withScopeAndCacheLock IntegrationResult.Failure(
-                        IntegrationErrorCode.IO_FAILED,
-                    )
-                }
-
-                if (actualSize <= 0L || actualSize > maxEntryBytes) {
-                    finishAndReleaseLocked(deleteTemp = true)
-                    return@withScopeAndCacheLock IntegrationResult.Failure(
-                        if (actualSize > maxEntryBytes) {
-                            IntegrationErrorCode.QUOTA_EXCEEDED
-                        } else {
-                            IntegrationErrorCode.CONTENT_VALIDATION_FAILED
-                        },
-                    )
-                }
-                if (request.expectedLength != null && actualSize != request.expectedLength) {
-                    finishAndReleaseLocked(deleteTemp = true)
-                    return@withScopeAndCacheLock IntegrationResult.Failure(
-                        IntegrationErrorCode.CONTENT_VALIDATION_FAILED,
-                    )
-                }
-
-                // Read ONLY the leading 64 bytes (zero full-file buffering of originals).
-                val headerProbe = ByteArray(MediaContentValidator.MAGIC_PROBE_BYTES)
-                val headerLen = try {
-                    Files.newInputStream(
-                        tempFile.toPath(),
-                        StandardOpenOption.READ,
-                        LinkOption.NOFOLLOW_LINKS,
-                    ).use { input ->
-                        var filled = 0
-                        while (filled < headerProbe.size) {
-                            val n = input.read(headerProbe, filled, headerProbe.size - filled)
-                            if (n < 0) break
-                            if (n > 0) filled += n
-                        }
-                        filled
+                    if (authErr != null) {
+                        finishAndReleaseLocked(deleteTemp = false, deleteTarget = false)
+                        return@withScopeAndCacheLock IntegrationResult.Failure(authErr)
                     }
-                } catch (_: Throwable) {
-                    finishAndReleaseLocked(deleteTemp = true)
-                    return@withScopeAndCacheLock IntegrationResult.Failure(
-                        IntegrationErrorCode.IO_FAILED,
-                    )
-                }
-
-                val detectedMagic = MediaContentValidator.validatePayloadHeader(
-                    prefix = headerProbe,
-                    length = headerLen,
-                    expectedKind = request.expectedKind,
-                    declaredContentType = request.declaredContentType,
-                )
-                if (detectedMagic == null) {
-                    finishAndReleaseLocked(deleteTemp = true)
-                    return@withScopeAndCacheLock IntegrationResult.Failure(
-                        IntegrationErrorCode.CONTENT_VALIDATION_FAILED,
-                    )
-                }
-
-                val targetPresence = try {
-                    fileOps.probeFileNoFollow(targetFile)
-                } catch (_: Throwable) {
-                    finishAndReleaseLocked(deleteTemp = true)
-                    return@withScopeAndCacheLock IntegrationResult.Failure(
-                        IntegrationErrorCode.IO_FAILED,
-                    )
-                }
-                if (targetPresence == FilePresence.NON_REGULAR_ENTRY) {
-                    finishAndReleaseLocked(deleteTemp = true)
-                    return@withScopeAndCacheLock IntegrationResult.Failure(
-                        IntegrationErrorCode.SYMLINK_OR_NON_REGULAR_REJECTED,
-                    )
-                }
-
-                val otherActiveStagedBytes = totalActiveReservedBytesLocked(excluding = reservationKey)
-                val quotaError = enforceQuotasWithinGenerationLocked(
-                    genDir = genDir,
-                    incomingBytes = actualSize,
-                    otherActiveStagedBytes = otherActiveStagedBytes,
-                    excludingTargetName = targetFile.name,
-                )
-                if (quotaError != null) {
-                    finishAndReleaseLocked(deleteTemp = true)
-                    return@withScopeAndCacheLock IntegrationResult.Failure(quotaError)
-                }
-
-                tempFile.setReadable(true, true)
-                tempFile.setWritable(false, false)
-
-                try {
-                    if (publishUnderRustPermit != null) {
-                        val ok = publishUnderRustPermit(tempFile.toPath(), targetFile.toPath())
-                        if (!ok) {
-                            finishAndReleaseLocked(deleteTemp = true)
-                            return@withScopeAndCacheLock IntegrationResult.Failure(
-                                IntegrationErrorCode.IO_FAILED,
-                            )
-                        }
-                        fileOps.fsyncDirectoryNoFollow(genDir)
-                    } else {
-                        fileOps.atomicPublishDurable(genDir, tempFile, targetFile)
+                    if (isCancelled() || !activeReservations.containsKey(reservationKey)) {
+                        finishAndReleaseLocked(deleteTemp = false, deleteTarget = false)
+                        return@withScopeAndCacheLock IntegrationResult.Failure(
+                            IntegrationErrorCode.STALE_EPOCH,
+                        )
                     }
-                    // Verify published target is a regular file with exact size.
-                    val publishedSize = fileOps.regularFileSizeNoFollow(targetFile)
-                    if (publishedSize != actualSize) {
-                        finishAndReleaseLocked(deleteTemp = true)
+
+                    if (fileOps.probeDirectoryNoFollow(cacheRootDir) != DirPresence.DIRECTORY ||
+                        fileOps.probeDirectoryNoFollow(genDir) != DirPresence.DIRECTORY
+                    ) {
+                        finishAndReleaseLocked(deleteTemp = true, deleteTarget = false)
+                        return@withScopeAndCacheLock IntegrationResult.Failure(
+                            IntegrationErrorCode.SYMLINK_OR_NON_REGULAR_REJECTED,
+                        )
+                    }
+
+                    val actualSize = try {
+                        fileOps.regularFileSizeNoFollow(tempFile)
+                    } catch (_: SymlinkOrNonRegularException) {
+                        finishAndReleaseLocked(deleteTemp = true, deleteTarget = false)
+                        return@withScopeAndCacheLock IntegrationResult.Failure(
+                            IntegrationErrorCode.SYMLINK_OR_NON_REGULAR_REJECTED,
+                        )
+                    } catch (_: Throwable) {
+                        finishAndReleaseLocked(deleteTemp = true, deleteTarget = false)
+                        return@withScopeAndCacheLock IntegrationResult.Failure(
+                            IntegrationErrorCode.IO_FAILED,
+                        )
+                    }
+
+                    // Native stream MUST NOT exceed its remaining reserved budget!
+                    if (actualSize <= 0L || actualSize > reservedBytes) {
+                        finishAndReleaseLocked(deleteTemp = true, deleteTarget = false)
+                        return@withScopeAndCacheLock IntegrationResult.Failure(
+                            if (actualSize > reservedBytes) {
+                                IntegrationErrorCode.QUOTA_EXCEEDED
+                            } else {
+                                IntegrationErrorCode.CONTENT_VALIDATION_FAILED
+                            },
+                        )
+                    }
+                    if (request.expectedLength != null && actualSize != request.expectedLength) {
+                        finishAndReleaseLocked(deleteTemp = true, deleteTarget = false)
                         return@withScopeAndCacheLock IntegrationResult.Failure(
                             IntegrationErrorCode.CONTENT_VALIDATION_FAILED,
                         )
                     }
-                } catch (_: SymlinkOrNonRegularException) {
-                    finishAndReleaseLocked(deleteTemp = true)
-                    return@withScopeAndCacheLock IntegrationResult.Failure(
-                        IntegrationErrorCode.SYMLINK_OR_NON_REGULAR_REJECTED,
-                    )
-                } catch (_: Throwable) {
-                    finishAndReleaseLocked(deleteTemp = true)
-                    return@withScopeAndCacheLock IntegrationResult.Failure(
-                        IntegrationErrorCode.IO_FAILED,
-                    )
-                }
 
-                activeReservations.remove(reservationKey)
-                finished = true
-                IntegrationResult.Success(
-                    PublishedMediaEntry(
-                        epoch = request.epoch,
-                        generation = request.generation,
-                        assetKey = request.assetKey,
-                        actualLength = actualSize,
-                        detectedMagic = detectedMagic,
+                    // Read ONLY the leading 64 bytes (zero full-file buffering of originals).
+                    val detectedMagic = validateLeading64BytesNoFollow(
+                        file = tempFile,
+                        expectedKind = request.expectedKind,
                         declaredContentType = request.declaredContentType,
-                        ownerIncarnation = lease.incarnation,
-                    ),
-                )
-            }
-        }
+                    )
+                    if (detectedMagic == null) {
+                        finishAndReleaseLocked(deleteTemp = true, deleteTarget = false)
+                        return@withScopeAndCacheLock IntegrationResult.Failure(
+                            IntegrationErrorCode.CONTENT_VALIDATION_FAILED,
+                        )
+                    }
 
-        override fun abort() = synchronized(leaseLock) {
-            if (finished) return
-            finished = true
-            withScopeAndCacheLock { lease ->
-                val removed = activeReservations.remove(reservationKey)
-                if (removed != null && isAuthorityValid(lease)) {
-                    fileOps.deleteBestEffortNoFollow(tempFile)
+                    val targetPresence = try {
+                        fileOps.probeFileNoFollow(targetFile)
+                    } catch (_: Throwable) {
+                        finishAndReleaseLocked(deleteTemp = true, deleteTarget = false)
+                        return@withScopeAndCacheLock IntegrationResult.Failure(
+                            IntegrationErrorCode.IO_FAILED,
+                        )
+                    }
+                    if (targetPresence == FilePresence.NON_REGULAR_ENTRY) {
+                        finishAndReleaseLocked(deleteTemp = true, deleteTarget = false)
+                        return@withScopeAndCacheLock IntegrationResult.Failure(
+                            IntegrationErrorCode.SYMLINK_OR_NON_REGULAR_REJECTED,
+                        )
+                    }
+
+                    val otherActiveStagedBytes = totalActiveReservedBytesLocked(excluding = reservationKey)
+                    val quotaError = enforceQuotasWithinGenerationLocked(
+                        genDir = genDir,
+                        incomingBytes = actualSize,
+                        otherActiveStagedBytes = otherActiveStagedBytes,
+                        excludingTargetName = targetFile.name,
+                        activeGenerationReservationsCount = countActiveReservationsForGenerationLocked(
+                            request.generation,
+                            excluding = reservationKey,
+                        ),
+                    )
+                    if (quotaError != null) {
+                        finishAndReleaseLocked(deleteTemp = true, deleteTarget = false)
+                        return@withScopeAndCacheLock IntegrationResult.Failure(quotaError)
+                    }
+
+                    tempFile.setReadable(true, true)
+                    tempFile.setWritable(false, false)
+                    prepared = true
+                    // Locks are released cleanly BEFORE Rust executes rename under PublishPermit!
+                    IntegrationResult.Success(
+                        PreparedRustPublishToken(
+                            expectedActualSize = actualSize,
+                            detectedMagic = detectedMagic,
+                        ),
+                    )
                 }
             }
         }
 
-        private fun finishAndReleaseLocked(deleteTemp: Boolean) {
+        override fun confirmRustPublished(
+            token: PreparedRustPublishToken,
+        ): IntegrationResult<PublishedMediaEntry> {
+            return synchronized(leaseLock) {
+                if (finished || !prepared) {
+                    return@synchronized IntegrationResult.Failure(IntegrationErrorCode.INVALID_INPUT)
+                }
+
+                withScopeAndCacheLock { lease ->
+                    val authErr = verifyAuthorityAndActiveEpochLocked(
+                        lease = lease,
+                        expectedEpoch = request.epoch,
+                        expectedGeneration = request.generation,
+                    )
+                    if (authErr != null) {
+                        finishAndReleaseLocked(deleteTemp = false, deleteTarget = false)
+                        return@withScopeAndCacheLock IntegrationResult.Failure(authErr)
+                    }
+                    if (isCancelled() || !activeReservations.containsKey(reservationKey)) {
+                        finishAndReleaseLocked(deleteTemp = false, deleteTarget = false)
+                        return@withScopeAndCacheLock IntegrationResult.Failure(
+                            IntegrationErrorCode.STALE_EPOCH,
+                        )
+                    }
+
+                    try {
+                        // Post-rename durability fsync + verification of published artifact.
+                        fileOps.fsyncDirectoryNoFollow(genDir)
+                        val publishedSize = fileOps.regularFileSizeNoFollow(targetFile)
+                        if (publishedSize != token.expectedActualSize) {
+                            // Quarantine/delete unverified artifact on mismatch!
+                            finishAndReleaseLocked(deleteTemp = true, deleteTarget = true)
+                            return@withScopeAndCacheLock IntegrationResult.Failure(
+                                IntegrationErrorCode.CONTENT_VALIDATION_FAILED,
+                            )
+                        }
+                        val publishedMagic = validateLeading64BytesNoFollow(
+                            file = targetFile,
+                            expectedKind = request.expectedKind,
+                            declaredContentType = request.declaredContentType,
+                        )
+                        if (publishedMagic != token.detectedMagic) {
+                            finishAndReleaseLocked(deleteTemp = true, deleteTarget = true)
+                            return@withScopeAndCacheLock IntegrationResult.Failure(
+                                IntegrationErrorCode.CONTENT_VALIDATION_FAILED,
+                            )
+                        }
+                    } catch (_: SymlinkOrNonRegularException) {
+                        finishAndReleaseLocked(deleteTemp = true, deleteTarget = true)
+                        return@withScopeAndCacheLock IntegrationResult.Failure(
+                            IntegrationErrorCode.SYMLINK_OR_NON_REGULAR_REJECTED,
+                        )
+                    } catch (_: Throwable) {
+                        // Failed post-rename durability (e.g. dir fsync failed) => delete/quarantine unverified artifact!
+                        finishAndReleaseLocked(deleteTemp = true, deleteTarget = true)
+                        return@withScopeAndCacheLock IntegrationResult.Failure(
+                            IntegrationErrorCode.IO_FAILED,
+                        )
+                    }
+
+                    activeReservations.remove(reservationKey)
+                    finished = true
+                    releaseNativeWriterCountOnce()
+                    IntegrationResult.Success(
+                        PublishedMediaEntry(
+                            epoch = request.epoch,
+                            generation = request.generation,
+                            assetKey = request.assetKey,
+                            actualLength = token.expectedActualSize,
+                            detectedMagic = token.detectedMagic,
+                            declaredContentType = request.declaredContentType,
+                            ownerIncarnation = lease.incarnation,
+                        ),
+                    )
+                }
+            }
+        }
+
+        override fun abort() {
+            synchronized(leaseLock) {
+                if (finished) return
+                finished = true
+                withScopeAndCacheLock { lease ->
+                    val removed = activeReservations.remove(reservationKey)
+                    if (removed != null && isAuthorityValid(lease)) {
+                        fileOps.deleteBestEffortNoFollow(tempFile)
+                    }
+                }
+                releaseNativeWriterCountOnce()
+            }
+        }
+
+        private fun finishAndReleaseLocked(deleteTemp: Boolean, deleteTarget: Boolean) {
             finished = true
             val removed = activeReservations.remove(reservationKey)
-            if (deleteTemp && removed != null) {
-                fileOps.deleteBestEffortNoFollow(tempFile)
+            if (removed != null) {
+                if (deleteTemp) {
+                    fileOps.deleteBestEffortNoFollow(tempFile)
+                }
+                if (deleteTarget) {
+                    fileOps.deleteBestEffortNoFollow(targetFile)
+                    try {
+                        fileOps.fsyncDirectoryNoFollow(genDir)
+                    } catch (_: Throwable) {
+                        // Best-effort fsync after quarantining unverified artifact.
+                    }
+                }
+            }
+            releaseNativeWriterCountOnce()
+        }
+
+        private fun releaseNativeWriterCountOnce() {
+            if (!writerCountReleased) {
+                writerCountReleased = true
+                onNativeWriterExited()
             }
         }
+    }
+
+    private fun validateLeading64BytesNoFollow(
+        file: File,
+        expectedKind: MediaExpectedKind,
+        declaredContentType: MediaContentType?,
+    ): MediaMagicKind? {
+        val headerProbe = ByteArray(MediaContentValidator.MAGIC_PROBE_BYTES)
+        val headerLen = try {
+            Files.newInputStream(
+                file.toPath(),
+                StandardOpenOption.READ,
+                LinkOption.NOFOLLOW_LINKS,
+            ).use { input ->
+                var filled = 0
+                while (filled < headerProbe.size) {
+                    val n = input.read(headerProbe, filled, headerProbe.size - filled)
+                    if (n < 0) break
+                    if (n > 0) filled += n
+                }
+                filled
+            }
+        } catch (_: Throwable) {
+            return null
+        }
+        return MediaContentValidator.validatePayloadHeader(
+            prefix = headerProbe,
+            length = headerLen,
+            expectedKind = expectedKind,
+            declaredContentType = declaredContentType,
+        )
     }
 
     private fun verifyAuthorityAndActiveEpochLocked(
         lease: ScopeAuthorityLease,
         expectedEpoch: LifecycleEpoch,
         expectedGeneration: AccountGeneration,
-    ): IntegrationErrorCode? = checkAuthorityAndActiveEpochLockFree(lease, expectedEpoch, expectedGeneration)
+    ): IntegrationErrorCode? =
+        checkAuthorityAndActiveEpochLockFree(lease, expectedEpoch, expectedGeneration)
 
     private fun checkAuthorityAndActiveEpochLockFree(
         lease: ScopeAuthorityLease,
@@ -1378,8 +1569,22 @@ class GenerationScopedMediaCache internal constructor(
         return sum
     }
 
-    private fun closeAllActiveSinkChannelsLocked() {
+    private fun countActiveReservationsForGenerationLocked(
+        generation: AccountGeneration,
+        excluding: ReservationKey? = null,
+    ): Int {
+        var count = 0
+        for ((key, _) in activeReservations) {
+            if (key != excluding && key.generation == generation) {
+                count += 1
+            }
+        }
+        return count
+    }
+
+    private fun cancelAndCloseAllActiveSinksLocked() {
         for (res in activeReservations.values) {
+            res.cancelled.set(true)
             try {
                 res.channel?.close()
             } catch (_: Throwable) {
@@ -1451,6 +1656,7 @@ class GenerationScopedMediaCache internal constructor(
         incomingBytes: Long,
         otherActiveStagedBytes: Long,
         excludingTargetName: String,
+        activeGenerationReservationsCount: Int = 0,
     ): IntegrationErrorCode? {
         if (incomingBytes > quota.maxGenerationTotalBytes ||
             incomingBytes + otherActiveStagedBytes > quota.maxTotalCacheBytes
@@ -1488,7 +1694,7 @@ class GenerationScopedMediaCache internal constructor(
 
             var idx = 0
             while (genBytes + incomingBytes > quota.maxGenerationTotalBytes ||
-                genCount + 1 > quota.maxGenerationFileCount ||
+                genCount + activeGenerationReservationsCount + 1 > quota.maxGenerationFileCount ||
                 otherGenBytes + genBytes + otherActiveStagedBytes + untrackedStaged + incomingBytes > quota.maxTotalCacheBytes
             ) {
                 if (idx >= committedInGen.size) {

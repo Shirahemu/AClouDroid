@@ -12,6 +12,9 @@ import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
 
 /**
@@ -71,6 +74,12 @@ private class ActiveSessionBinding(
     }
 }
 
+private data class AuthorizedSignInAttempt(
+    val id: SignInAttemptId,
+    val ownerIncarnation: OwnerIncarnation,
+    val readyEpoch: LifecycleEpoch,
+)
+
 /**
  * Single-owner, serialized cold-start & session lifecycle coordinator.
  *
@@ -82,16 +91,16 @@ private class ActiveSessionBinding(
  * 2. **Gate closed on cold start & no restore**: starts in [LifecycleGateState.CLOSED_COLD_START]
  *    and opens ([LifecycleGateState.READY_FOR_SIGN_IN]) ONLY after confirmed durable deletion of
  *    session ciphertext, Keystore key, and ALL registered [PrivateCacheNamespaceCleaner]s.
- * 3. **Strict serialization**: startup cleanup, logout, retry cleanup, sign-in commit, and
- *    active-session cookie refresh all serialize under `lifecycleLock` (strict lock order:
- *    `lifecycleLock -> authority.scopeLock -> cacheLock`).
- * 4. **Active-session atomic update**: [updateActiveSession] allows cookie refresh / authenticated
- *    request persistence on the exact same authoritative `(ownerIncarnation, generation, region,
- *    dsid, clientId)` binding without changing the UI epoch or replacing the session. Proven
- *    no-commit (`WRITE_FAILED`) leaves the active session intact; `COMMIT_UNCERTAIN` immediately
- *    invalidates the active session and enters `CLEANUP_PENDING`.
- * 5. **Authority revocation & drain before ownership release**: [close] revokes this owner's
- *    [ScopeAuthorityLease] and drains/cancels all attached caches BEFORE releasing the scope slot.
+ * 3. **Explicit sign-in authorization**: native `saveAtomic` in `READY_FOR_SIGN_IN` requires an
+ *    explicit [authorizeSignInAttempt] bound to `(ownerIncarnation, readyEpoch)`, preventing a
+ *    late native cookie-refresh callback after logout from being accepted as a new sign-in.
+ * 4. **Strict lock-safe quarantine**: durable marker writes and destructive cache cleanup run
+ *    STRICTLY inside `fileOps.withProcessLock(lockFile)`; if OS process lock acquisition fails,
+ *    only in-memory invalidation (`CLEANUP_PENDING`) occurs with zero un-locked destructive fallback.
+ * 5. **Non-blocking `close()` & gated ownership handoff**: revokes authority and signals cache
+ *    cancellation under `lifecycleLock`, releases `lifecycleLock`, drains active readers and
+ *    native writers OUTSIDE `lifecycleLock`, and releases the scope slot ONLY when all caches
+ *    have fully drained.
  */
 class ColdStartSessionCoordinator internal constructor(
     private val sessionBridge: KeystoreSessionBridge,
@@ -100,11 +109,14 @@ class ColdStartSessionCoordinator internal constructor(
     private val lockFile: File,
     private val fileOps: FileStorageOps,
     private val authorityLease: ScopeAuthorityLease,
+    private val closeDrainTimeoutMillis: Long = DEFAULT_CLOSE_DRAIN_TIMEOUT_MILLIS,
 ) : EpochLivenessOracle, AutoCloseable {
 
     private val lifecycleLock = ReentrantLock()
     private val coordinatorMarkerFile = File(stateDir, COORDINATOR_CLEANUP_MARKER_NAME)
+    private val signInAttemptCounter = AtomicLong(1L)
     private var activeBinding: ActiveSessionBinding? = null
+    private var authorizedSignInAttempt: AuthorizedSignInAttempt? = null
 
     val ownerIncarnation: OwnerIncarnation
         get() = authorityLease.incarnation
@@ -125,6 +137,45 @@ class ColdStartSessionCoordinator internal constructor(
     override fun currentSnapshot(): LifecycleGateSnapshot = snapshot
 
     /**
+     * Authorizes a single explicit fresh sign-in attempt on the current `(ownerIncarnation, readyEpoch)`.
+     *
+     * Consumed on commit and automatically cleared on logout, cleanup, quarantine, or close so a
+     * late native refresh callback after logout can NEVER be mistaken for a new sign-in.
+     */
+    fun authorizeSignInAttempt(
+        expectedEpoch: LifecycleEpoch? = null,
+    ): IntegrationResult<SignInAttemptId> {
+        lifecycleLock.lock()
+        try {
+            if (!isAuthoritativeOwnerLocked()) {
+                return IntegrationResult.Failure(IntegrationErrorCode.OWNER_CONFLICT)
+            }
+            if (snapshot.state != LifecycleGateState.READY_FOR_SIGN_IN) {
+                return IntegrationResult.Failure(
+                    when (snapshot.state) {
+                        LifecycleGateState.CLOSED_COLD_START -> IntegrationErrorCode.GATE_CLOSED
+                        LifecycleGateState.CLEANUP_PENDING -> IntegrationErrorCode.CLEANUP_PENDING
+                        LifecycleGateState.ACTIVE_SESSION -> IntegrationErrorCode.GENERATION_MISMATCH
+                        LifecycleGateState.READY_FOR_SIGN_IN -> IntegrationErrorCode.GATE_CLOSED
+                    },
+                )
+            }
+            if (expectedEpoch != null && expectedEpoch != snapshot.epoch) {
+                return IntegrationResult.Failure(IntegrationErrorCode.STALE_EPOCH)
+            }
+            val attemptId = SignInAttemptId(signInAttemptCounter.getAndIncrement())
+            authorizedSignInAttempt = AuthorizedSignInAttempt(
+                id = attemptId,
+                ownerIncarnation = authorityLease.incarnation,
+                readyEpoch = snapshot.epoch,
+            )
+            return IntegrationResult.Success(attemptId)
+        } finally {
+            lifecycleLock.unlock()
+        }
+    }
+
+    /**
      * Returns `Success(true)` ONLY when the gate is open ([LifecycleGateState.READY_FOR_SIGN_IN])
      * and durable on-disk checks confirm zero pending markers and zero leftover cache artifacts.
      */
@@ -143,20 +194,20 @@ class ColdStartSessionCoordinator internal constructor(
                     when (clean) {
                         is IntegrationResult.Success -> {
                             if (!clean.value) {
-                                transitionToCleanupPendingLocked(advanceEpoch = false)
+                                invalidateInMemoryToCleanupPendingLocked(advanceEpoch = false)
                                 IntegrationResult.Success(false)
                             } else {
                                 IntegrationResult.Success(true)
                             }
                         }
                         is IntegrationResult.Failure -> {
-                            transitionToCleanupPendingLocked(advanceEpoch = false)
+                            invalidateInMemoryToCleanupPendingLocked(advanceEpoch = false)
                             clean
                         }
                     }
                 }
             } catch (_: Throwable) {
-                transitionToCleanupPendingLocked(advanceEpoch = false)
+                invalidateInMemoryToCleanupPendingLocked(advanceEpoch = false)
                 IntegrationResult.Failure(IntegrationErrorCode.SESSION_READ_FAILED)
             }
         } finally {
@@ -212,6 +263,7 @@ class ColdStartSessionCoordinator internal constructor(
                 generation = generation,
                 cookieHeaderUtf8 = cookieHeaderUtf8,
                 clientId = clientId,
+                requireArmedAttempt = false,
             )
         } finally {
             lifecycleLock.unlock()
@@ -223,11 +275,12 @@ class ColdStartSessionCoordinator internal constructor(
      * same authoritative `(ownerIncarnation, generation, region, dsid, clientId)` binding WITHOUT
      * changing the UI epoch or replacing the session.
      *
-     * - Stale epoch or any binding mismatch (generation, region, DSID, clientId, or owner
-     *   incarnation) is rejected fail-closed without modifying persisted state or UI epoch.
+     * - Stale epoch or any binding mismatch is rejected fail-closed without modifying persisted
+     *   state or UI epoch.
      * - Proven no-commit (`WRITE_FAILED`) preserves the prior committed record and active session.
-     * - Uncertain commit (`COMMIT_UNCERTAIN`) immediately invalidates the active session, advances
-     *   epoch, and enters fail-closed `CLEANUP_PENDING`.
+     * - Pending coordinator/store marker, marker probe failure, or `COMMIT_UNCERTAIN` immediately
+     *   invalidates the active session, advances epoch, enters `CLEANUP_PENDING`, and returns
+     *   [IntegrationErrorCode.SESSION_COMMIT_UNCERTAIN].
      */
     fun updateActiveSession(
         regionWireCode: Byte,
@@ -259,11 +312,14 @@ class ColdStartSessionCoordinator internal constructor(
     }
 
     /**
-     * Serialized JNI-boundary save entrypoint that dispatches atomically under `lifecycleLock`:
-     * - `READY_FOR_SIGN_IN` -> initial sign-in commit ([commitSignInLocked]).
-     * - `ACTIVE_SESSION` -> active cookie refresh update ([updateActiveSessionLocked]) on the
-     *   same authoritative binding without changing UI epoch.
-     * - `CLOSED_COLD_START` / `CLEANUP_PENDING` -> fail-closed rejection.
+     * Serialized JNI-boundary save entrypoint deciding the exact [NativeSaveOutcome] atomically
+     * under `lifecycleLock` (zero post-lock racy snapshot inspection):
+     * - `READY_FOR_SIGN_IN`: requires an armed [authorizeSignInAttempt] bound to this exact
+     *   `(ownerIncarnation, readyEpoch)` so a late native refresh after logout CANNOT sign in.
+     * - `ACTIVE_SESSION`: runs [updateActiveSessionLocked]; distinguishes proven no-commit with
+     *   unchanged active session ([NativeSaveOutcome.PROVEN_NO_COMMIT_UNCHANGED]) from any
+     *   invalidation/quarantine ([NativeSaveOutcome.QUARANTINED_UNCERTAIN]).
+     * - `CLOSED_COLD_START` / `CLEANUP_PENDING`: proven no-commit unchanged.
      */
     internal fun saveSessionFromNativeBoundary(
         regionWireCode: Byte,
@@ -271,35 +327,64 @@ class ColdStartSessionCoordinator internal constructor(
         generation: Long,
         cookieHeaderUtf8: ByteArray,
         clientId: String,
-    ): IntegrationResult<ActiveSessionToken> {
+    ): NativeSaveOutcome {
         if (generation < 0L) {
-            return IntegrationResult.Failure(IntegrationErrorCode.INVALID_INPUT)
+            return NativeSaveOutcome.PROVEN_NO_COMMIT_UNCHANGED
         }
         lifecycleLock.lock()
         try {
             if (!isAuthoritativeOwnerLocked()) {
-                return IntegrationResult.Failure(IntegrationErrorCode.OWNER_CONFLICT)
+                return NativeSaveOutcome.QUARANTINED_UNCERTAIN
             }
             return when (snapshot.state) {
-                LifecycleGateState.READY_FOR_SIGN_IN -> commitSignInLocked(
-                    regionWireCode = regionWireCode,
-                    dsidUtf8 = dsidUtf8,
-                    generation = generation,
-                    cookieHeaderUtf8 = cookieHeaderUtf8,
-                    clientId = clientId,
-                )
-                LifecycleGateState.ACTIVE_SESSION -> updateActiveSessionLocked(
-                    regionWireCode = regionWireCode,
-                    dsidUtf8 = dsidUtf8,
-                    generation = generation,
-                    cookieHeaderUtf8 = cookieHeaderUtf8,
-                    clientId = clientId,
-                    expectedEpoch = null,
-                )
-                LifecycleGateState.CLOSED_COLD_START ->
-                    IntegrationResult.Failure(IntegrationErrorCode.GATE_CLOSED)
-                LifecycleGateState.CLEANUP_PENDING ->
-                    IntegrationResult.Failure(IntegrationErrorCode.CLEANUP_PENDING)
+                LifecycleGateState.READY_FOR_SIGN_IN -> {
+                    when (
+                        val res = commitSignInLocked(
+                            regionWireCode = regionWireCode,
+                            dsidUtf8 = dsidUtf8,
+                            generation = generation,
+                            cookieHeaderUtf8 = cookieHeaderUtf8,
+                            clientId = clientId,
+                            requireArmedAttempt = true,
+                        )
+                    ) {
+                        is IntegrationResult.Success -> NativeSaveOutcome.COMMITTED
+                        is IntegrationResult.Failure -> when (res.error) {
+                            IntegrationErrorCode.SESSION_WRITE_FAILED,
+                            IntegrationErrorCode.INVALID_INPUT,
+                            IntegrationErrorCode.GATE_CLOSED,
+                            IntegrationErrorCode.GENERATION_MISMATCH,
+                            IntegrationErrorCode.STALE_EPOCH,
+                            -> NativeSaveOutcome.PROVEN_NO_COMMIT_UNCHANGED
+                            else -> NativeSaveOutcome.QUARANTINED_UNCERTAIN
+                        }
+                    }
+                }
+                LifecycleGateState.ACTIVE_SESSION -> {
+                    when (
+                        val res = updateActiveSessionLocked(
+                            regionWireCode = regionWireCode,
+                            dsidUtf8 = dsidUtf8,
+                            generation = generation,
+                            cookieHeaderUtf8 = cookieHeaderUtf8,
+                            clientId = clientId,
+                            expectedEpoch = null,
+                        )
+                    ) {
+                        is IntegrationResult.Success -> NativeSaveOutcome.COMMITTED
+                        is IntegrationResult.Failure -> when (res.error) {
+                            IntegrationErrorCode.SESSION_WRITE_FAILED,
+                            IntegrationErrorCode.INVALID_INPUT,
+                            IntegrationErrorCode.GENERATION_MISMATCH,
+                            IntegrationErrorCode.STALE_EPOCH,
+                            -> NativeSaveOutcome.PROVEN_NO_COMMIT_UNCHANGED
+                            else -> NativeSaveOutcome.QUARANTINED_UNCERTAIN
+                        }
+                    }
+                }
+                LifecycleGateState.CLOSED_COLD_START,
+                LifecycleGateState.CLEANUP_PENDING,
+                -> NativeSaveOutcome.PROVEN_NO_COMMIT_UNCHANGED
             }
         } finally {
             lifecycleLock.unlock()
@@ -307,12 +392,9 @@ class ColdStartSessionCoordinator internal constructor(
     }
 
     /**
-     * Serialized logout that immediately invalidates the active epoch/generation/binding, enters
-     * [LifecycleGateState.CLEANUP_PENDING], and durably deletes session ciphertext, Keystore key,
-     * and ALL registered private cache namespaces.
-     *
-     * When [expectedEpoch] is provided and does not match the current epoch, this call is a
-     * pure no-op returning [IntegrationErrorCode.STALE_EPOCH].
+     * Serialized logout that immediately invalidates the active epoch/generation/binding and any
+     * armed sign-in attempt, enters [LifecycleGateState.CLEANUP_PENDING], and durably deletes
+     * session ciphertext, Keystore key, and ALL registered private cache namespaces.
      */
     fun logout(expectedEpoch: LifecycleEpoch? = null): IntegrationResult<LifecycleEpoch> {
         lifecycleLock.lock()
@@ -323,7 +405,7 @@ class ColdStartSessionCoordinator internal constructor(
             if (expectedEpoch != null && expectedEpoch != snapshot.epoch) {
                 return IntegrationResult.Failure(IntegrationErrorCode.STALE_EPOCH)
             }
-            transitionToCleanupPendingLocked(advanceEpoch = true)
+            invalidateInMemoryToCleanupPendingLocked(advanceEpoch = true)
             return executeSerializedCleanupLocked(advanceEpochBeforeCleanup = false)
         } finally {
             lifecycleLock.unlock()
@@ -332,12 +414,6 @@ class ColdStartSessionCoordinator internal constructor(
 
     /**
      * Retries durable cleanup when the gate is closed or in [LifecycleGateState.CLEANUP_PENDING].
-     *
-     * Prohibits stale cleanup of a new account:
-     * - If [expectedEpoch] is provided and does not match the current epoch -> pure no-op
-     *   returning [IntegrationErrorCode.STALE_EPOCH].
-     * - If an [LifecycleGateState.ACTIVE_SESSION] is currently active -> pure no-op returning
-     *   [IntegrationErrorCode.STALE_EPOCH].
      */
     fun retryCleanup(expectedEpoch: LifecycleEpoch? = null): IntegrationResult<LifecycleEpoch> {
         lifecycleLock.lock()
@@ -358,48 +434,88 @@ class ColdStartSessionCoordinator internal constructor(
     }
 
     /**
-     * Revokes this owner's authority, drains/cancels all attached caches (closing open staging
-     * descriptors and invalidating in-flight reads), and ONLY THEN releases the single-owner
-     * scope slot so a subsequent owner incarnation may claim the scope safely.
+     * Non-blocking authority revocation under `lifecycleLock`, followed by drain OUTSIDE
+     * `lifecycleLock` so reentrant consumer callbacks never deadlock.
+     *
+     * Releases the single-owner scope slot ONLY once every attached cache has completely drained
+     * all active readers and native writers; if any reader/writer is still running after
+     * [closeDrainTimeoutMillis], handoff stays blocked (`OWNER_CONFLICT`) until the last active
+     * reader/writer exits and triggers the deferred release hook.
      */
     override fun close() {
+        val shouldDrain: Boolean
         lifecycleLock.lock()
         try {
             if (closed) return
             closed = true
+            shouldDrain = true
             clearActiveBindingLocked()
+            authorizedSignInAttempt = null
             snapshot = LifecycleGateSnapshot(
                 state = LifecycleGateState.CLOSED_COLD_START,
                 epoch = LifecycleEpoch(snapshot.epoch.value + 1L),
                 activeGeneration = null,
                 ownerIncarnation = authorityLease.incarnation,
             )
-            // Step 1: Revoke owner authority BEFORE releasing scope ownership.
+            // Phase 1 (non-blocking under lifecycleLock): revoke authority and cancel all caches.
             SingleOwnerScopeRegistry.revokeAuthority(authorityLease)
-            // Step 2: Drain/cancel all active sinks, staging leases, and reads on attached caches.
             for (cleaner in cacheCleaners) {
                 try {
-                    cleaner.revokeAuthorityAndDrain()
+                    cleaner.beginRevokeAuthorityNonBlocking()
                 } catch (_: Throwable) {
-                    // Best-effort drain; authority is already revoked.
+                    // Best-effort non-blocking cancel; authority is already revoked.
                 }
             }
-            // Step 3: Release single-owner slot only after authority revocation & drain complete.
-            SingleOwnerScopeRegistry.releaseOwnerSlot(authorityLease)
         } finally {
             lifecycleLock.unlock()
+        }
+
+        if (!shouldDrain) return
+
+        // Phase 2 (OUTSIDE lifecycleLock): drain all readers & native writers before handoff!
+        if (cacheCleaners.isEmpty()) {
+            SingleOwnerScopeRegistry.releaseOwnerSlot(authorityLease)
+            return
+        }
+
+        val pendingCleaners = AtomicInteger(cacheCleaners.size)
+        val released = AtomicBoolean(false)
+        val releaseOnce: () -> Unit = {
+            if (released.compareAndSet(false, true)) {
+                SingleOwnerScopeRegistry.releaseOwnerSlot(authorityLease)
+            }
+        }
+
+        for (cleaner in cacheCleaners) {
+            val drainedNow = try {
+                cleaner.awaitDrainedOutsideLifecycleLock(
+                    timeoutMillis = closeDrainTimeoutMillis,
+                    onLaterDrained = {
+                        if (pendingCleaners.decrementAndGet() == 0) {
+                            releaseOnce()
+                        }
+                    },
+                )
+            } catch (_: Throwable) {
+                false
+            }
+            if (drainedNow) {
+                if (pendingCleaners.decrementAndGet() == 0) {
+                    releaseOnce()
+                }
+            }
         }
     }
 
     /**
-     * Enters fail-closed `CLEANUP_PENDING` quarantine when an unexpected `Throwable` occurs on
-     * the native JNI save boundary.
+     * Enters in-memory `CLEANUP_PENDING` quarantine when an unexpected `Throwable` occurs on
+     * the native JNI save boundary. Never runs destructive disk ops outside OS process lock.
      */
     internal fun markUncertainFromNativeBoundary() {
         lifecycleLock.lock()
         try {
             if (isAuthoritativeOwnerLocked()) {
-                enterUncertainCommitQuarantineLocked()
+                invalidateInMemoryToCleanupPendingLocked(advanceEpoch = true)
             }
         } finally {
             lifecycleLock.unlock()
@@ -416,18 +532,27 @@ class ColdStartSessionCoordinator internal constructor(
             if (!isAuthoritativeOwnerLocked()) {
                 return IntegrationResult.Failure(IntegrationErrorCode.OWNER_CONFLICT)
             }
-            transitionToCleanupPendingLocked(advanceEpoch = true)
+            invalidateInMemoryToCleanupPendingLocked(advanceEpoch = true)
+            var durablyMarked = false
             return try {
                 fileOps.withProcessLock(lockFile) {
                     armCoordinatorMarkerDurableLocked()
                     when (sessionBridge.markCleanupPending()) {
-                        is SessionStoreResult.Success -> IntegrationResult.Success(Unit)
+                        is SessionStoreResult.Success -> {
+                            durablyMarked = true
+                            IntegrationResult.Success(Unit)
+                        }
                         is SessionStoreResult.Failure ->
                             IntegrationResult.Failure(IntegrationErrorCode.CLEANUP_FAILED)
                     }
                 }
             } catch (_: Throwable) {
-                IntegrationResult.Failure(IntegrationErrorCode.CLEANUP_FAILED)
+                if (durablyMarked) {
+                    IntegrationResult.Success(Unit)
+                } else {
+                    // Process lock failed or I/O error: stay in-memory CLEANUP_PENDING without un-locked ops.
+                    IntegrationResult.Failure(IntegrationErrorCode.CLEANUP_FAILED)
+                }
             }
         } finally {
             lifecycleLock.unlock()
@@ -440,6 +565,7 @@ class ColdStartSessionCoordinator internal constructor(
         generation: Long,
         cookieHeaderUtf8: ByteArray,
         clientId: String,
+        requireArmedAttempt: Boolean,
     ): IntegrationResult<ActiveSessionToken> {
         when (snapshot.state) {
             LifecycleGateState.CLOSED_COLD_START ->
@@ -451,19 +577,31 @@ class ColdStartSessionCoordinator internal constructor(
             LifecycleGateState.READY_FOR_SIGN_IN -> Unit
         }
 
+        if (requireArmedAttempt) {
+            val armed = authorizedSignInAttempt
+            if (armed == null ||
+                armed.ownerIncarnation != authorityLease.incarnation ||
+                armed.readyEpoch != snapshot.epoch
+            ) {
+                return IntegrationResult.Failure(IntegrationErrorCode.STALE_EPOCH)
+            }
+        }
+
+        var commitDurablyConfirmed = false
+        var committedToken: ActiveSessionToken? = null
         return try {
             fileOps.withProcessLock(lockFile) {
                 val clean = verifyAllCleanOnDiskLocked()
                 when (clean) {
                     is IntegrationResult.Failure -> {
-                        transitionToCleanupPendingLocked(advanceEpoch = true)
+                        enterUncertainCommitQuarantineUnderProcessLockLocked()
                         return@withProcessLock IntegrationResult.Failure(
-                            IntegrationErrorCode.CLEANUP_PENDING,
+                            IntegrationErrorCode.SESSION_COMMIT_UNCERTAIN,
                         )
                     }
                     is IntegrationResult.Success -> {
                         if (!clean.value) {
-                            transitionToCleanupPendingLocked(advanceEpoch = true)
+                            invalidateInMemoryToCleanupPendingLocked(advanceEpoch = true)
                             return@withProcessLock IntegrationResult.Failure(
                                 IntegrationErrorCode.CLEANUP_PENDING,
                             )
@@ -481,6 +619,7 @@ class ColdStartSessionCoordinator internal constructor(
                     is SessionStoreResult.Success -> {
                         val nextEpoch = LifecycleEpoch(snapshot.epoch.value + 1L)
                         val gen = AccountGeneration(generation)
+                        authorizedSignInAttempt = null
                         clearActiveBindingLocked()
                         activeBinding = ActiveSessionBinding.create(
                             ownerIncarnation = authorityLease.incarnation,
@@ -495,9 +634,10 @@ class ColdStartSessionCoordinator internal constructor(
                             activeGeneration = gen,
                             ownerIncarnation = authorityLease.incarnation,
                         )
-                        IntegrationResult.Success(
-                            ActiveSessionToken(nextEpoch, gen, authorityLease.incarnation),
-                        )
+                        val token = ActiveSessionToken(nextEpoch, gen, authorityLease.incarnation)
+                        committedToken = token
+                        commitDurablyConfirmed = true
+                        IntegrationResult.Success(token)
                     }
                     is SessionStoreResult.Failure -> {
                         when (saved.error) {
@@ -508,7 +648,7 @@ class ColdStartSessionCoordinator internal constructor(
                             SessionStoreError.CLEANUP_FAILED,
                             SessionStoreError.READ_FAILED,
                             -> {
-                                enterUncertainCommitQuarantineLocked()
+                                enterUncertainCommitQuarantineUnderProcessLockLocked()
                                 IntegrationResult.Failure(
                                     IntegrationErrorCode.SESSION_COMMIT_UNCERTAIN,
                                 )
@@ -518,8 +658,14 @@ class ColdStartSessionCoordinator internal constructor(
                 }
             }
         } catch (_: Throwable) {
-            enterUncertainCommitQuarantineLocked()
-            IntegrationResult.Failure(IntegrationErrorCode.SESSION_COMMIT_UNCERTAIN)
+            if (commitDurablyConfirmed && committedToken != null) {
+                IntegrationResult.Success(committedToken!!)
+            } else {
+                // Outside OS process lock (e.g. lock acquisition failed): in-memory invalidation ONLY,
+                // zero destructive disk/cache ops outside OS lock!
+                invalidateInMemoryToCleanupPendingLocked(advanceEpoch = true)
+                IntegrationResult.Failure(IntegrationErrorCode.SESSION_COMMIT_UNCERTAIN)
+            }
         }
     }
 
@@ -559,35 +705,38 @@ class ColdStartSessionCoordinator internal constructor(
             return IntegrationResult.Failure(IntegrationErrorCode.GENERATION_MISMATCH)
         }
 
+        var updateDurablyConfirmed = false
+        var confirmedToken: ActiveSessionToken? = null
         return try {
             fileOps.withProcessLock(lockFile) {
-                // Verify no pending cleanup/revocation marker appeared on disk.
+                // Any pending coordinator/store marker or marker read error invalidates the active
+                // session and enters CLEANUP_PENDING -> MUST return SESSION_COMMIT_UNCERTAIN (never WRITE_FAILED!).
                 val markerPresent = try {
                     isCoordinatorMarkerPresentLocked()
                 } catch (_: Throwable) {
-                    enterUncertainCommitQuarantineLocked()
+                    enterUncertainCommitQuarantineUnderProcessLockLocked()
                     return@withProcessLock IntegrationResult.Failure(
-                        IntegrationErrorCode.CLEANUP_PENDING,
+                        IntegrationErrorCode.SESSION_COMMIT_UNCERTAIN,
                     )
                 }
                 if (markerPresent) {
-                    transitionToCleanupPendingLocked(advanceEpoch = true)
+                    enterUncertainCommitQuarantineUnderProcessLockLocked()
                     return@withProcessLock IntegrationResult.Failure(
-                        IntegrationErrorCode.CLEANUP_PENDING,
+                        IntegrationErrorCode.SESSION_COMMIT_UNCERTAIN,
                     )
                 }
                 when (val storePending = sessionBridge.isCleanupPending()) {
                     is SessionStoreResult.Failure -> {
-                        enterUncertainCommitQuarantineLocked()
+                        enterUncertainCommitQuarantineUnderProcessLockLocked()
                         return@withProcessLock IntegrationResult.Failure(
-                            IntegrationErrorCode.CLEANUP_PENDING,
+                            IntegrationErrorCode.SESSION_COMMIT_UNCERTAIN,
                         )
                     }
                     is SessionStoreResult.Success -> {
                         if (storePending.value) {
-                            transitionToCleanupPendingLocked(advanceEpoch = true)
+                            enterUncertainCommitQuarantineUnderProcessLockLocked()
                             return@withProcessLock IntegrationResult.Failure(
-                                IntegrationErrorCode.CLEANUP_PENDING,
+                                IntegrationErrorCode.SESSION_COMMIT_UNCERTAIN,
                             )
                         }
                     }
@@ -601,27 +750,26 @@ class ColdStartSessionCoordinator internal constructor(
                     clientId = clientId,
                 )) {
                     is SessionStoreResult.Success -> {
-                        // Active cookie refresh succeeded: keep UI epoch and active session binding UNCHANGED.
-                        IntegrationResult.Success(
-                            ActiveSessionToken(
-                                epoch = snapshot.epoch,
-                                generation = binding.generation,
-                                ownerIncarnation = authorityLease.incarnation,
-                            ),
+                        val token = ActiveSessionToken(
+                            epoch = snapshot.epoch,
+                            generation = binding.generation,
+                            ownerIncarnation = authorityLease.incarnation,
                         )
+                        confirmedToken = token
+                        updateDurablyConfirmed = true
+                        IntegrationResult.Success(token)
                     }
                     is SessionStoreResult.Failure -> {
                         when (saved.error) {
                             SessionStoreError.WRITE_FAILED -> {
-                                // Proven no-commit: prior committed cookies and active session stay intact.
+                                // Proven no-commit: prior committed cookies & active session stay intact.
                                 IntegrationResult.Failure(IntegrationErrorCode.SESSION_WRITE_FAILED)
                             }
                             SessionStoreError.COMMIT_UNCERTAIN,
                             SessionStoreError.CLEANUP_FAILED,
                             SessionStoreError.READ_FAILED,
                             -> {
-                                // Uncertain durability: invalidate active session & enter CleanupPending.
-                                enterUncertainCommitQuarantineLocked()
+                                enterUncertainCommitQuarantineUnderProcessLockLocked()
                                 IntegrationResult.Failure(
                                     IntegrationErrorCode.SESSION_COMMIT_UNCERTAIN,
                                 )
@@ -631,8 +779,13 @@ class ColdStartSessionCoordinator internal constructor(
                 }
             }
         } catch (_: Throwable) {
-            enterUncertainCommitQuarantineLocked()
-            IntegrationResult.Failure(IntegrationErrorCode.SESSION_COMMIT_UNCERTAIN)
+            if (updateDurablyConfirmed && confirmedToken != null) {
+                IntegrationResult.Success(confirmedToken!!)
+            } else {
+                // Outside OS process lock: in-memory invalidation ONLY, no un-locked destructive ops!
+                invalidateInMemoryToCleanupPendingLocked(advanceEpoch = true)
+                IntegrationResult.Failure(IntegrationErrorCode.SESSION_COMMIT_UNCERTAIN)
+            }
         }
     }
 
@@ -643,7 +796,7 @@ class ColdStartSessionCoordinator internal constructor(
             return IntegrationResult.Failure(IntegrationErrorCode.OWNER_CONFLICT)
         }
         if (advanceEpochBeforeCleanup || snapshot.state != LifecycleGateState.CLEANUP_PENDING) {
-            transitionToCleanupPendingLocked(advanceEpoch = advanceEpochBeforeCleanup)
+            invalidateInMemoryToCleanupPendingLocked(advanceEpoch = advanceEpochBeforeCleanup)
         }
 
         var cleanupDurablyConfirmed = false
@@ -661,7 +814,7 @@ class ColdStartSessionCoordinator internal constructor(
                 // Step 2: Mark session store cleanup pending.
                 val marked = sessionBridge.markCleanupPending()
                 if (marked is SessionStoreResult.Failure) {
-                    bestEffortDeleteAllCachesLocked()
+                    bestEffortDeleteAllCachesUnderProcessLockLocked()
                     return@withProcessLock IntegrationResult.Failure(
                         IntegrationErrorCode.CLEANUP_FAILED,
                     )
@@ -713,6 +866,7 @@ class ColdStartSessionCoordinator internal constructor(
                 cleanupDurablyConfirmed = true
 
                 val readyEpoch = LifecycleEpoch(snapshot.epoch.value + 1L)
+                authorizedSignInAttempt = null
                 snapshot = LifecycleGateSnapshot(
                     state = LifecycleGateState.READY_FOR_SIGN_IN,
                     epoch = readyEpoch,
@@ -725,7 +879,8 @@ class ColdStartSessionCoordinator internal constructor(
             if (cleanupDurablyConfirmed) {
                 IntegrationResult.Success(snapshot.epoch)
             } else {
-                transitionToCleanupPendingLocked(advanceEpoch = false)
+                // Outside OS process lock: in-memory invalidation ONLY, zero un-locked disk ops!
+                invalidateInMemoryToCleanupPendingLocked(advanceEpoch = false)
                 IntegrationResult.Failure(IntegrationErrorCode.CLEANUP_FAILED)
             }
         }
@@ -739,23 +894,13 @@ class ColdStartSessionCoordinator internal constructor(
         activeBinding = null
     }
 
-    private fun enterUncertainCommitQuarantineLocked() {
-        transitionToCleanupPendingLocked(advanceEpoch = true)
-        try {
-            fileOps.writeQuarantineMarkerBestEffort(
-                dir = stateDir,
-                targetFile = coordinatorMarkerFile,
-                tempFile = createCoordinatorTempFile(),
-                bytes = COORDINATOR_MARKER_PAYLOAD,
-            )
-        } catch (_: Throwable) {
-            // In-process CLEANUP_PENDING state still blocks sign-in.
-        }
-        bestEffortDeleteAllCachesLocked()
-    }
-
-    private fun transitionToCleanupPendingLocked(advanceEpoch: Boolean) {
+    /**
+     * In-memory invalidation ONLY (safe to call even when OS process lock could not be acquired).
+     * Never performs durable marker writes or destructive cache deletions.
+     */
+    private fun invalidateInMemoryToCleanupPendingLocked(advanceEpoch: Boolean) {
         clearActiveBindingLocked()
+        authorizedSignInAttempt = null
         val nextEpoch = if (advanceEpoch) {
             LifecycleEpoch(snapshot.epoch.value + 1L)
         } else {
@@ -767,6 +912,25 @@ class ColdStartSessionCoordinator internal constructor(
             activeGeneration = null,
             ownerIncarnation = authorityLease.incarnation,
         )
+    }
+
+    /**
+     * Durable quarantine executed STRICTLY while holding BOTH `lifecycleLock` AND the OS
+     * `FileLock` inside `fileOps.withProcessLock(lockFile)`.
+     */
+    private fun enterUncertainCommitQuarantineUnderProcessLockLocked() {
+        invalidateInMemoryToCleanupPendingLocked(advanceEpoch = true)
+        try {
+            fileOps.writeQuarantineMarkerBestEffort(
+                dir = stateDir,
+                targetFile = coordinatorMarkerFile,
+                tempFile = createCoordinatorTempFile(),
+                bytes = COORDINATOR_MARKER_PAYLOAD,
+            )
+        } catch (_: Throwable) {
+            // In-memory CLEANUP_PENDING state still blocks sign-in.
+        }
+        bestEffortDeleteAllCachesUnderProcessLockLocked()
     }
 
     private fun verifyAllCleanOnDiskLocked(): IntegrationResult<Boolean> {
@@ -820,7 +984,7 @@ class ColdStartSessionCoordinator internal constructor(
         )
     }
 
-    private fun bestEffortDeleteAllCachesLocked() {
+    private fun bestEffortDeleteAllCachesUnderProcessLockLocked() {
         for (cleaner in cacheCleaners) {
             try {
                 cleaner.deleteAllNamespacesDurable()
@@ -834,6 +998,7 @@ class ColdStartSessionCoordinator internal constructor(
         File(stateDir, ".tmp.${UUID.randomUUID()}.coord")
 
     companion object {
+        internal const val DEFAULT_CLOSE_DRAIN_TIMEOUT_MILLIS: Long = 2_000L
         internal const val ROOT_SUBDIR: String = "acloudroid_lifecycle_coordinator"
         internal const val COORDINATOR_CLEANUP_MARKER_NAME: String = "coordinator.cleanup.pending"
         private val COORDINATOR_MARKER_PAYLOAD: ByteArray =
@@ -877,6 +1042,7 @@ class ColdStartSessionCoordinator internal constructor(
             lockFile: File,
             fileOps: FileStorageOps = PosixFileStorageOps(),
             storeScope: String = AndroidKeystoreSessionStore.DEFAULT_SCOPE,
+            closeDrainTimeoutMillis: Long = DEFAULT_CLOSE_DRAIN_TIMEOUT_MILLIS,
         ): IntegrationResult<ColdStartSessionCoordinator> {
             val ownerKey = SingleOwnerScopeRegistry.canonicalScopeKey(stateDir, storeScope)
             val incarnation = SingleOwnerScopeRegistry.nextIncarnation()
@@ -890,6 +1056,7 @@ class ColdStartSessionCoordinator internal constructor(
                     lockFile = lockFile,
                     fileOps = fileOps,
                     authorityLease = lease,
+                    closeDrainTimeoutMillis = closeDrainTimeoutMillis,
                 ),
             )
         }

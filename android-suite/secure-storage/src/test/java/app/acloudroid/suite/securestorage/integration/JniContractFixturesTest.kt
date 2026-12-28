@@ -116,6 +116,7 @@ class JniContractFixturesTest {
                     }
                     assertEquals(NativeCallbackStatus.OK, callback.completeCleanup())
                 }
+                assertTrue(coordinator.authorizeSignInAttempt().isSuccess)
 
                 val dsid = "100001-fixture".toByteArray(Charsets.UTF_8)
                 val cookie = "X-APPLE-WEBAUTH-TOKEN=\"SYNTH_FIXTURE\"".toByteArray(Charsets.UTF_8)
