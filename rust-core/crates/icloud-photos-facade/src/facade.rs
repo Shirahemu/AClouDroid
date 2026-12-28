@@ -246,38 +246,64 @@ where
     ///   `begin_sign_in()` immediately invalidates this attempt so a late `SessionSeed` can
     ///   never resurrect a logged-out session or overwrite a newer login.
     /// - Failure or cancellation clears ONLY this attempt, never a newer attempt.
+    /// - **External `CancellationToken` commit-point semantics (JNI/UI contract):** cancelling
+    ///   `cancel` strictly before the pre-commit check inside `establish_seed_for_attempt`
+    ///   blocks `SessionHandle::establish` and returns `Err(FacadeError::Cancelled)`. Once the
+    ///   irreversible synchronous commit has started under `session_transition_lock`, a
+    ///   resulting `Ok(SignInOutcome::Authenticated(_))` represents a committed active session
+    ///   that the UI/JNI layer must consume (never treat as cancelled without calling `logout()`).
     pub async fn begin_sign_in(
         &self,
         apple_id: &str,
         password: SecretPassword,
         cancel: CancellationToken,
     ) -> Result<SignInOutcome, FacadeError> {
-        let (attempt_id, attempt_cancel) = {
-            let _transition_guard = self
-                .session_transition_lock
-                .lock()
-                .map_err(|_| FacadeError::Cancelled)?;
-            if cancel.is_cancelled() {
-                return Err(FacadeError::Cancelled);
-            }
-            if self.session.summary().state == SessionStateKind::CleanupPending {
-                return Err(FacadeError::CleanupPending);
-            }
-            self.auth_state
-                .lock()
-                .map_err(|_| FacadeError::Cancelled)?
-                .begin_new()
-        };
+        let (attempt_id, attempt_cancel) = self.register_auth_attempt(&cancel)?;
+        self.begin_sign_in_registered(attempt_id, attempt_cancel, apple_id, password, cancel)
+            .await
+    }
 
-        let mut flow_guard = self.auth_flow.lock().await;
-        if let Some(mut prev) = flow_guard.take() {
-            prev.flow.cancel();
+    fn register_auth_attempt(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<(u64, CancellationToken), FacadeError> {
+        let _transition_guard = self
+            .session_transition_lock
+            .lock()
+            .map_err(|_| FacadeError::Cancelled)?;
+        if cancel.is_cancelled() {
+            return Err(FacadeError::Cancelled);
         }
+        if self.session.summary().state == SessionStateKind::CleanupPending {
+            return Err(FacadeError::CleanupPending);
+        }
+        Ok(self
+            .auth_state
+            .lock()
+            .map_err(|_| FacadeError::Cancelled)?
+            .begin_new())
+    }
 
-        // Re-check attempt validity after acquiring `auth_flow` lock.
+    async fn begin_sign_in_registered(
+        &self,
+        attempt_id: u64,
+        attempt_cancel: CancellationToken,
+        apple_id: &str,
+        password: SecretPassword,
+        cancel: CancellationToken,
+    ) -> Result<SignInOutcome, FacadeError> {
+        let mut flow_guard = self.auth_flow.lock().await;
+
+        // Check caller cancellation and attempt currency BEFORE taking or mutating any
+        // existing `PendingAuthFlow`, so a stale attempt that registered earlier and resumed
+        // after a newer attempt published its 2FA flow can never cancel the newer flow.
         if cancel.is_cancelled() || !self.is_attempt_current(attempt_id, &attempt_cancel) {
             self.clear_attempt_if_matching(attempt_id);
             return Err(FacadeError::Cancelled);
+        }
+
+        if let Some(mut prev) = flow_guard.take() {
+            prev.flow.cancel();
         }
 
         let mut flow = WebAuthFlow::new(Arc::clone(&self.auth_client));
@@ -396,6 +422,11 @@ where
     /// `session_transition_lock` across `SessionHandle::establish`, preventing any late 2FA
     /// completion from committing after `logout()`, `cancel_sign_in()`, `switch_account_with_seed()`,
     /// or a newer `begin_sign_in()`.
+    ///
+    /// **External `CancellationToken` commit-point semantics (JNI/UI contract):** cancelling
+    /// `cancel` before the pre-commit check blocks `SessionHandle::establish`; once the
+    /// synchronous commit has started, a returned `Ok(SignInOutcome::Authenticated(_))` must be
+    /// consumed by UI/JNI as an active session (never treated as cancelled without `logout()`).
     pub async fn verify_second_factor(
         &self,
         attempt_id: AuthAttemptId,
@@ -1391,5 +1422,207 @@ fn project_album_assets_page(
         deleted_ids: page.deleted_ids,
         continuation_marker: page.continuation_marker,
         has_more: page.has_more,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+
+    use bytes::Bytes;
+    use icloud_auth::{AuthHeaderSnapshot, AuthHttpFuture, AuthHttpResponse};
+    use icloud_photos::{BoxFuture, MediaRequest, MediaStreamResponse};
+    use icloud_policy::RequestScope;
+    use icloud_session::{InMemorySessionStore, SessionHttpFuture, SessionHttpResponse};
+    use icloud_transport::{AuthEndpoint, AuthRequest, Request, SecretValue, TransportError};
+
+    use super::*;
+
+    struct ScriptedAuth {
+        auth_responses: Mutex<VecDeque<Result<AuthHttpResponse, TransportError>>>,
+        session_responses: Mutex<VecDeque<Result<SessionHttpResponse, TransportError>>>,
+    }
+
+    impl AuthHttpClient for ScriptedAuth {
+        fn send_auth<'a>(&'a self, _request: AuthRequest) -> AuthHttpFuture<'a> {
+            let next = self
+                .auth_responses
+                .lock()
+                .ok()
+                .and_then(|mut q| q.pop_front())
+                .unwrap_or(Err(TransportError::ProtocolError));
+            Box::pin(async move { next })
+        }
+
+        fn send_session<'a>(&'a self, _request: Request) -> SessionHttpFuture<'a> {
+            let next = self
+                .session_responses
+                .lock()
+                .ok()
+                .and_then(|mut q| q.pop_front())
+                .unwrap_or(Err(TransportError::ProtocolError));
+            Box::pin(async move { next })
+        }
+    }
+
+    struct UnusedSessionClient;
+    impl SessionHttpClient for UnusedSessionClient {
+        fn send<'a>(&'a self, _request: Request) -> SessionHttpFuture<'a> {
+            Box::pin(async move { Err(TransportError::ProtocolError) })
+        }
+    }
+
+    struct UnusedMediaClient;
+    impl MediaHttpClient for UnusedMediaClient {
+        fn send_cookie_free_media(
+            &self,
+            _req: MediaRequest,
+        ) -> BoxFuture<'_, Result<MediaStreamResponse, PhotosError>> {
+            Box::pin(async move { Err(PhotosError::Cancelled) })
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_pre_registered_begin_attempt_does_not_clobber_newer_pending_2fa_flow()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let auth_client = Arc::new(ScriptedAuth {
+            auth_responses: Mutex::new(
+                vec![
+                    // Attempt B begin(): SignInInit -> SignInComplete(409) -> AuthOptions -> TriggerTrustedDevicePush
+                    Ok(AuthHttpResponse {
+                        status: 200,
+                        final_scope: RequestScope::Auth,
+                        auth_headers: AuthHeaderSnapshot::default(),
+                        body: Bytes::from_static(
+                            br#"{"iteration":100,"salt":"MDEyMzQ1Njc4OWFiY2RlZg==","protocol":"s2k","b":"EtaH","c":"c-b"}"#,
+                        ),
+                    }),
+                    Ok(AuthHttpResponse {
+                        status: 409,
+                        final_scope: RequestScope::Auth,
+                        auth_headers: AuthHeaderSnapshot {
+                            scnt: Some(SecretValue::new("scnt-b")?),
+                            apple_id_session_id: Some(SecretValue::new("sid-b")?),
+                            ..AuthHeaderSnapshot::default()
+                        },
+                        body: Bytes::from_static(br#"{"authType":"hsa2"}"#),
+                    }),
+                    Ok(AuthHttpResponse {
+                        status: 200,
+                        final_scope: RequestScope::Auth,
+                        auth_headers: AuthHeaderSnapshot::default(),
+                        body: Bytes::from_static(
+                            br#"{"phoneNumberVerification":{"trustedPhoneNumbers":[]},"trustedDeviceCount":1}"#,
+                        ),
+                    }),
+                    Ok(AuthHttpResponse {
+                        status: 202,
+                        final_scope: RequestScope::Auth,
+                        auth_headers: AuthHeaderSnapshot::default(),
+                        body: Bytes::new(),
+                    }),
+                    // Attempt B verify_second_factor(): VerifyTrustedDeviceCode -> TrustBrowser
+                    Ok(AuthHttpResponse {
+                        status: 204,
+                        final_scope: RequestScope::Auth,
+                        auth_headers: AuthHeaderSnapshot::default(),
+                        body: Bytes::new(),
+                    }),
+                    Ok(AuthHttpResponse {
+                        status: 204,
+                        final_scope: RequestScope::Auth,
+                        auth_headers: AuthHeaderSnapshot {
+                            apple_session_token: Some(SecretValue::new("ds-sess-b")?),
+                            apple_twosv_trust_token: Some(SecretValue::new("trust-b")?),
+                            ..AuthHeaderSnapshot::default()
+                        },
+                        body: Bytes::new(),
+                    }),
+                ]
+                .into(),
+            ),
+            session_responses: Mutex::new(
+                vec![Ok(SessionHttpResponse {
+                    status: 200,
+                    final_scope: RequestScope::Session(Region::Global),
+                    content_type: Some("application/json".to_owned()),
+                    retry_after_secs: None,
+                    set_cookies: vec![
+                        SecretValue::new(
+                            "X-APPLE-WEBAUTH-TOKEN=tok-b; Domain=.icloud.com; Path=/; Secure",
+                        )?,
+                        SecretValue::new(
+                            "X-APPLE-WEBAUTH-HSA-TRUST=hsa-b; Domain=.icloud.com; Path=/; Secure",
+                        )?,
+                        SecretValue::new(
+                            "X-APPLE-WEBAUTH-PCS-CloudKit=pcs-b; Domain=.icloud.com; Path=/; Secure",
+                        )?,
+                    ],
+                    body: Bytes::from_static(
+                        br#"{"dsInfo":{"dsid":"9990502","hsaVersion":2},"webservices":{"ckdatabasews":{"url":"https://p42-ckdatabasews.icloud.com:443"}}}"#,
+                    ),
+                })]
+                .into(),
+            ),
+        });
+
+        let store = Arc::new(InMemorySessionStore::new());
+        let session = SessionHandle::new(Region::Global, Arc::new(UnusedSessionClient), store)?;
+        let facade = AccountPhotosFacade::from_parts(
+            Region::Global,
+            auth_client,
+            session,
+            Arc::new(UnusedMediaClient),
+            FacadeLimits::default(),
+        )?;
+
+        // 1. Attempt A registers and pauses BEFORE acquiring `auth_flow.lock().await`.
+        let cancel_a = CancellationToken::new();
+        let (attempt_a_id, attempt_a_cancel) = facade.register_auth_attempt(&cancel_a)?;
+
+        // 2. Attempt B registers a newer attempt and publishes its `PendingAuthFlow`.
+        let outcome_b = facade
+            .begin_sign_in(
+                "user-b@icloud.com",
+                SecretPassword::new("pw-b")?,
+                CancellationToken::new(),
+            )
+            .await?;
+        let attempt_b_id = match outcome_b {
+            SignInOutcome::SecondFactorRequired { attempt_id, .. } => attempt_id,
+            other => {
+                return Err(format!("expected SecondFactorRequired for B, got {other:?}").into());
+            }
+        };
+        assert_ne!(attempt_a_id, attempt_b_id.as_u64());
+
+        // 3. Stale Attempt A resumes and acquires `auth_flow.lock().await`:
+        //    MUST fail closed with Cancelled WITHOUT taking or cancelling Attempt B's flow!
+        let stale_res = facade
+            .begin_sign_in_registered(
+                attempt_a_id,
+                attempt_a_cancel,
+                "user-a@icloud.com",
+                SecretPassword::new("pw-a")?,
+                cancel_a,
+            )
+            .await;
+        assert_eq!(stale_res, Err(FacadeError::Cancelled));
+
+        // 4. Attempt B's pending 2FA flow MUST still be intact and able to verify & establish!
+        let verified_b = facade
+            .verify_second_factor(
+                attempt_b_id,
+                "123456",
+                VerificationMethod::TrustedDevice,
+                CancellationToken::new(),
+            )
+            .await?;
+        assert!(matches!(verified_b, SignInOutcome::Authenticated(_)));
+        assert_eq!(facade.status().summary.state, SessionStateKind::Active);
+        assert_eq!(facade.status().summary.generation, 1);
+
+        let _ = AuthEndpoint::SignInInit;
+        Ok(())
     }
 }
