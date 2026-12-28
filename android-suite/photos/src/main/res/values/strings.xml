@@ -1,0 +1,200 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Complete English fallback strings for the independent AClouDroid Photos app.
+  All keys use the photos_ prefix to avoid collisions with :design (suite_design_).
+  No CJK literals, raw exception names, or real account identifiers belong here.
+-->
+<resources>
+    <!-- App identity -->
+    <string name="photos_app_name">AClouDroid Photos</string>
+    <string name="photos_shell_subtitle_disconnected">Disconnected shell</string>
+    <string name="photos_shell_subtitle_offline">Offline cached view</string>
+    <string name="photos_shell_subtitle_debug_fixture">Synthetic local fixture</string>
+
+    <!-- Top-level destinations -->
+    <string name="photos_nav_gallery">Gallery</string>
+    <string name="photos_nav_gallery_cd">Gallery library</string>
+    <string name="photos_nav_albums">Albums</string>
+    <string name="photos_nav_albums_cd">Photo albums</string>
+    <string name="photos_nav_account">Account</string>
+    <string name="photos_nav_account_cd">Account and privacy settings</string>
+
+    <!-- Common actions -->
+    <string name="photos_action_refresh">Refresh</string>
+    <string name="photos_action_cancel">Cancel</string>
+    <string name="photos_action_retry">Try again</string>
+    <string name="photos_action_close">Close</string>
+    <string name="photos_action_back">Navigate back</string>
+    <string name="photos_action_open_account">Open account</string>
+    <string name="photos_action_clear_selection">Clear selection</string>
+    <string name="photos_action_toggle_selection">Select items</string>
+    <string name="photos_action_export_saf">Export copy</string>
+    <string name="photos_action_previous_item">Previous item</string>
+    <string name="photos_action_next_item">Next item</string>
+    <string name="photos_action_toggle_info">Media details</string>
+    <string name="photos_action_zoom_toggle">Toggle zoom</string>
+
+    <!-- Gallery filters and status -->
+    <string name="photos_filter_all">All</string>
+    <string name="photos_filter_photos">Photos</string>
+    <string name="photos_filter_videos">Videos</string>
+    <string name="photos_filter_cached">Cached</string>
+    <plurals name="photos_selected_count">
+        <item quantity="one">%1$d selected</item>
+        <item quantity="other">%1$d selected</item>
+    </plurals>
+    <plurals name="photos_album_item_count">
+        <item quantity="one">%1$d item</item>
+        <item quantity="other">%1$d items</item>
+    </plurals>
+
+    <!-- Gallery and Albums states -->
+    <string name="photos_loading_gallery_title">Loading gallery</string>
+    <string name="photos_loading_gallery_message">Preparing library items from the active source. You can cancel at any time.</string>
+    <string name="photos_loading_albums_title">Loading albums</string>
+    <string name="photos_loading_albums_message">Preparing album list from the active source. You can cancel at any time.</string>
+    <string name="photos_disconnected_gallery_title">Photos service not connected</string>
+    <string name="photos_disconnected_gallery_message">This standalone release shell has no live Photos service connected yet. Sign-in and synchronization will arrive after the audited native backend is integrated.</string>
+    <string name="photos_disconnected_albums_title">No albums available</string>
+    <string name="photos_disconnected_albums_message">Albums appear once an account and audited Photos backend are connected.</string>
+    <string name="photos_empty_gallery_title">No media items</string>
+    <string name="photos_empty_gallery_message">No items match the current view or filter.</string>
+    <string name="photos_empty_albums_title">No albums found</string>
+    <string name="photos_empty_albums_message">Create or sync albums once connected, or clear active filters.</string>
+    <string name="photos_empty_album_detail_title">This album is empty</string>
+    <string name="photos_empty_album_detail_message">No media items are stored in this album.</string>
+    <string name="photos_offline_gallery_title">Offline mode</string>
+    <string name="photos_offline_gallery_message">Network access is unavailable. Only media already stored in the read-only sandbox cache can be viewed or exported.</string>
+    <string name="photos_offline_albums_title">Albums unavailable offline</string>
+    <string name="photos_offline_albums_message">Reconnect to refresh album collections or browse cached items in Gallery.</string>
+    <string name="photos_cancelled_banner">Operation cancelled.</string>
+    <string name="photos_album_system_badge">Collection</string>
+    <string name="photos_album_user_badge">Album</string>
+    <string name="photos_album_cover_cd">Cover for album %1$s</string>
+
+    <!-- Media viewer & SAF export -->
+    <string name="photos_viewer_title">Media viewer</string>
+    <string name="photos_viewer_position">%1$d of %2$d</string>
+    <string name="photos_viewer_video_badge">Video preview</string>
+    <string name="photos_viewer_photo_badge">Photo</string>
+    <string name="photos_viewer_cached_badge">In read-only cache</string>
+    <string name="photos_viewer_not_cached_badge">Not cached locally</string>
+    <string name="photos_viewer_zoomed_in">Zoomed in</string>
+    <string name="photos_viewer_fit_screen">Fit to screen</string>
+    <string name="photos_viewer_metadata_heading">Details</string>
+    <string name="photos_viewer_meta_filename">File name</string>
+    <string name="photos_viewer_meta_captured">Captured</string>
+    <string name="photos_viewer_meta_dimensions">Dimensions</string>
+    <string name="photos_viewer_meta_media_type">Type</string>
+    <string name="photos_viewer_meta_cache_state">Sandbox cache</string>
+    <string name="photos_viewer_meta_dimensions_value">%1$d × %2$d</string>
+    <string name="photos_viewer_export_description">Save a cached local copy to a location you choose with Android Storage Access Framework (no live remote streaming or broad storage permission). Cancelling or interrupting mid-write may leave an empty or partial file at the chosen location.</string>
+    <string name="photos_export_in_progress">Exporting cached copy…</string>
+    <string name="photos_export_success">Exported cached copy via system picker.</string>
+    <string name="photos_export_cancelled">Export cancelled. If a partial file was created at the chosen location, you may remove it.</string>
+    <string name="photos_export_not_cached">This item is not in the local read-only cache yet.</string>
+    <string name="photos_export_failed">Could not complete exporting the cached copy. A partial file may remain at the chosen location.</string>
+    <string name="photos_tile_cached_label">Cached</string>
+    <string name="photos_tile_remote_placeholder_label">Not cached</string>
+
+    <!-- Account, Consent, Region, Auth, 2FA, Logout -->
+    <string name="photos_account_section_connection">Connection</string>
+    <string name="photos_account_section_consent">Privacy and scope consent</string>
+    <string name="photos_account_section_region">Service region</string>
+    <string name="photos_account_section_signin">Account sign-in</string>
+    <string name="photos_account_section_appearance">Appearance</string>
+    <string name="photos_account_section_cache">Read-only sandbox cache</string>
+    <string name="photos_account_section_debug_fixtures">Debug fixture controls</string>
+
+    <string name="photos_account_release_unavailable_reason">Live Photos sign-in is disabled in this shell build until the audited native service is connected in a follow-up release.</string>
+    <string name="photos_account_attention_two_factor">Two-factor verification is required to complete sign-in.</string>
+    <string name="photos_account_signed_in_sync_summary">Connected to synthetic local fixture source (no network traffic).</string>
+
+    <string name="photos_consent_switch_title">Allow Photos app sandbox scope</string>
+    <string name="photos_consent_switch_summary">Confirm that this standalone Photos app may keep a local read-only media cache inside its private sandbox. No broad storage access, backup, or analytics are enabled.</string>
+    <string name="photos_consent_required_note">Consent must be granted before starting sign-in.</string>
+
+    <string name="photos_region_global_label">Global (icloud.com)</string>
+    <string name="photos_region_global_summary">Standard international Apple service endpoints.</string>
+    <string name="photos_region_china_label">China Mainland (icloud.com.cn)</string>
+    <string name="photos_region_china_summary">Regional mainland China endpoints.</string>
+    <string name="photos_region_short_global">Global</string>
+    <string name="photos_region_short_china">China Mainland</string>
+
+    <string name="photos_auth_account_label">Account identifier</string>
+    <string name="photos_auth_password_label">Password</string>
+    <string name="photos_auth_password_toggle_show">Show password</string>
+    <string name="photos_auth_password_toggle_hide">Hide password</string>
+    <string name="photos_auth_submit">Sign in</string>
+    <string name="photos_auth_loading_title">Checking session</string>
+    <string name="photos_auth_loading_message">Validating sign-in request. Credentials are kept in memory only.</string>
+    <string name="photos_auth_release_notice">Sign-in is intentionally disabled in release builds until the native Rust backend is integrated. No fake login is permitted.</string>
+
+    <string name="photos_2fa_title">Two-factor verification</string>
+    <string name="photos_2fa_message">Enter the 6-digit verification code to finish connecting.</string>
+    <string name="photos_2fa_code_label">6-digit verification code</string>
+    <string name="photos_2fa_submit">Verify code</string>
+    <string name="photos_2fa_cancel">Cancel verification</string>
+    <string name="photos_2fa_loading_title">Verifying code</string>
+    <string name="photos_2fa_loading_message">Submitting verification challenge.</string>
+
+    <string name="photos_logout_action">Sign out</string>
+    <string name="photos_logout_loading_title">Signing out</string>
+    <string name="photos_logout_loading_message">Clearing session state and removing sandbox cache files. Sign-in is paused until teardown completes.</string>
+    <string name="photos_cleanup_pending_title">Cleanup required before sign-in</string>
+    <string name="photos_cleanup_pending_message">Session access is disabled, but some local sandbox cache files could not be removed. Retry cleanup before signing in again.</string>
+    <string name="photos_cleanup_startup_uncertain_message">Cold start does not auto-restore sessions, and previous session storage could not be verified. Sign-in and data access stay blocked until cleanup is confirmed.</string>
+    <string name="photos_cleanup_startup_failed_message">Cold start found previous session artifacts or cache files that could not be cleared. Retry cleanup before starting a new explicit sign-in.</string>
+    <string name="photos_cleanup_retry_action">Retry cleanup</string>
+    <string name="photos_logout_dialog_title">Sign out of Photos?</string>
+    <string name="photos_logout_dialog_message">Your in-memory session state will be cleared and any cached media thumbnails in this app sandbox will be removed.</string>
+    <string name="photos_logout_dialog_impact">Files you explicitly exported to other folders will not be affected.</string>
+    <string name="photos_logout_dialog_confirm">Sign out</string>
+
+    <!-- Appearance settings -->
+    <string name="photos_theme_mode_label">Theme</string>
+    <string name="photos_theme_mode_system">System default</string>
+    <string name="photos_theme_mode_light">Light</string>
+    <string name="photos_theme_mode_dark">Dark</string>
+    <string name="photos_dynamic_color_title">Dynamic color (Material You)</string>
+    <string name="photos_dynamic_color_summary">Use wallpaper-derived colors on Android 12 and newer.</string>
+    <string name="photos_high_contrast_title">High contrast palette</string>
+    <string name="photos_high_contrast_summary">Use static WCAG AAA contrast colors instead of dynamic wallpaper colors.</string>
+
+    <!-- Sandbox cache management -->
+    <string name="photos_cache_status_title">Cached media files</string>
+    <plurals name="photos_cache_status_summary">
+        <item quantity="one">%1$d read-only file (%2$s)</item>
+        <item quantity="other">%1$d read-only files (%2$s)</item>
+    </plurals>
+    <string name="photos_cache_clear_action">Clear sandbox cache</string>
+    <string name="photos_cache_clear_dialog_title">Clear sandbox cache?</string>
+    <string name="photos_cache_clear_dialog_message">All read-only cached thumbnails and media copies inside this app will be deleted.</string>
+    <string name="photos_cache_clear_dialog_impact">Exported files saved via the system picker are not affected.</string>
+    <string name="photos_cache_cleared_message">Sandbox cache cleared.</string>
+    <string name="photos_size_bytes">%1$d B</string>
+    <string name="photos_size_kilobytes">%1$d KB</string>
+    <string name="photos_size_megabytes">%1$.1f MB</string>
+
+    <!-- Debug-only fixture controls (visible only in debug builds) -->
+    <string name="photos_debug_fixture_notice">Debug build only: switch synthetic local scenarios without network access. Release builds never include fixtures.</string>
+    <string name="photos_debug_scenario_normal">Normal fixture</string>
+    <string name="photos_debug_scenario_empty">Empty fixture</string>
+    <string name="photos_debug_scenario_error">Error fixture</string>
+    <string name="photos_debug_scenario_offline">Offline fixture</string>
+    <string name="photos_debug_scenario_slow">Slow load (test cancel)</string>
+    <string name="photos_debug_hint_auth">Debug fixture sign-in accepts any non-blank synthetic identifier and password, then prompts for 6-digit code 123456.</string>
+
+    <!-- Sanitized domain errors (never raw exceptions or server payloads) -->
+    <string name="photos_error_backend_unavailable">The native Photos service is not connected in this shell build yet.</string>
+    <string name="photos_error_consent_required">Please grant privacy and sandbox scope consent before signing in.</string>
+    <string name="photos_error_invalid_credentials">Enter both an account identifier and a password to continue.</string>
+    <string name="photos_error_invalid_two_factor">Enter a valid 6-digit verification code and try again.</string>
+    <string name="photos_error_network_offline">No network connection is available right now.</string>
+    <string name="photos_error_load_failed">Could not load your media library. Please try again.</string>
+    <string name="photos_error_export_failed">Could not export the selected item.</string>
+    <string name="photos_error_cancelled">The operation was cancelled.</string>
+    <string name="photos_error_logout_in_progress">Sign-out is still finishing. Please wait before signing in again.</string>
+    <string name="photos_error_cleanup_failed">Could not finish clearing previous session artifacts or sandbox cache files. Retry cleanup to continue.</string>
+    <string name="photos_error_startup_storage_uncertain">Previous session storage state is uncertain. Retry cleanup to confirm a clean state before signing in.</string>
+</resources>
