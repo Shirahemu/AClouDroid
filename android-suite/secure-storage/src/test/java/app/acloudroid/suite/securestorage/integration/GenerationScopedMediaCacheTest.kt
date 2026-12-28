@@ -408,6 +408,7 @@ class GenerationScopedMediaCacheTest {
             actualLength = 64L,
             detectedMagic = MediaMagicKind.PNG,
             declaredContentType = MediaContentType.IMAGE_PNG,
+            ownerIncarnation = cache.currentOwnerIncarnationForTest(),
         )
         assertEquals(
             IntegrationResult.Failure(IntegrationErrorCode.SYMLINK_OR_NON_REGULAR_REJECTED),

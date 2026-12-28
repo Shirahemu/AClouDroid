@@ -139,7 +139,7 @@ class KeystoreNativeCallbackAdapter(
                 ?: return NativeCallbackStatus.WRITE_FAILED
 
             return when (
-                val res = coordinator.commitSignIn(
+                val res = coordinator.saveSessionFromNativeBoundary(
                     regionWireCode = regionWire,
                     dsidUtf8 = dsid,
                     generation = generation,

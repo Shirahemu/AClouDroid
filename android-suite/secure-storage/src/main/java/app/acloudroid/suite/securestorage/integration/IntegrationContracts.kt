@@ -96,12 +96,27 @@ enum class LifecycleGateState {
 }
 
 /**
+ * Non-reusable, process-wide monotonic owner incarnation identifier.
+ *
+ * Prevents a closed owner (or stale handle/entry from an earlier owner) from ever reading,
+ * writing, aborting, or deleting files belonging to a newer owner over the same scope — even
+ * if the newer owner reuses the same generation number and asset key.
+ */
+@JvmInline
+value class OwnerIncarnation(val value: Long) {
+    init {
+        require(value > 0L) { "OwnerIncarnation must be positive" }
+    }
+}
+
+/**
  * Immutable snapshot of the coordinator gate state for non-mutating inspection and fencing.
  */
 data class LifecycleGateSnapshot(
     val state: LifecycleGateState,
     val epoch: LifecycleEpoch,
     val activeGeneration: AccountGeneration?,
+    val ownerIncarnation: OwnerIncarnation = OwnerIncarnation(1L),
 )
 
 /**
@@ -110,6 +125,7 @@ data class LifecycleGateSnapshot(
 data class ActiveSessionToken(
     val epoch: LifecycleEpoch,
     val generation: AccountGeneration,
+    val ownerIncarnation: OwnerIncarnation = OwnerIncarnation(1L),
 )
 
 /**
@@ -167,6 +183,12 @@ interface PrivateCacheNamespaceCleaner {
      * remains under this namespace. Fails closed on I/O errors or non-regular/symlink entries.
      */
     fun hasAnyArtifacts(): IntegrationResult<Boolean>
+
+    /**
+     * Revokes this cache's owner authority and drains/cancels any active sinks, staging leases,
+     * and in-flight reads BEFORE ownership is transferred to a new owner on coordinator close.
+     */
+    fun revokeAuthorityAndDrain() {}
 }
 
 /**
@@ -370,10 +392,67 @@ data class MediaWriteRequest(
 )
 
 /**
+ * Parameters for acquiring a trusted, owner- and generation-bound staging lease for Rust
+ * `BoundedMediaDestination::StagedFile`.
+ *
+ * UI and JNI callers NEVER supply raw filesystem paths; the cache allocates trusted paths
+ * strictly inside `noBackupFilesDir/.../gen_<generation>/` and accounts for [reservedMaxBytes]
+ * in the shared quota budget.
+ */
+data class MediaStagingLeaseRequest(
+    val epoch: LifecycleEpoch,
+    val generation: AccountGeneration,
+    val assetKey: TrustedMediaAssetKey,
+    val expectedKind: MediaExpectedKind,
+    val declaredContentType: MediaContentType? = null,
+    val expectedLength: Long? = null,
+    val maxBytesOverride: Long? = null,
+)
+
+/**
+ * Trusted staging paths allocated inside the active generation's private no-backup namespace.
+ *
+ * Intended strictly for the trusted JNI/Rust `StagedFile` bridge — never exposed to UI.
+ */
+class TrustedStagedPaths internal constructor(
+    val tempPath: java.nio.file.Path,
+    val finalPath: java.nio.file.Path,
+) {
+    override fun toString(): String = "TrustedStagedPaths([REDACTED])"
+}
+
+/**
+ * Owner-, epoch-, and generation-bound staging lease for Rust `BoundedMediaDestination::StagedFile`.
+ *
+ * Enforces quota reservation, `NOFOLLOW_LINKS`, header magic/type/actual-length validation
+ * (without buffering full originals in memory), Rust publish-permit handoff, and idempotent
+ * release of only its own registered reservation.
+ */
+interface TrustedMediaStagingLease : AutoCloseable {
+    val paths: TrustedStagedPaths
+
+    /**
+     * Validates the staged temp file on disk (size, `NOFOLLOW_LINKS`, 64-byte magic/type header),
+     * enforces quotas, executes [publishUnderRustPermit] (or default atomic publish), fsyncs the
+     * generation directory, and returns the bound [PublishedMediaEntry].
+     */
+    fun validateAndPublish(
+        publishUnderRustPermit: ((tempPath: java.nio.file.Path, finalPath: java.nio.file.Path) -> Boolean)? = null,
+    ): IntegrationResult<PublishedMediaEntry>
+
+    fun abort()
+
+    override fun close() {
+        abort()
+    }
+}
+
+/**
  * Opaque handle for an atomically published private media cache entry.
  *
  * Intentionally does NOT expose raw filesystem paths, `File` handles, SAF URIs, or native FDs.
- * Presentation consumers must read bytes through [MediaPresentationReader] with the live epoch.
+ * Bound to [ownerIncarnation], [epoch], and [generation] so a handle from an older owner or
+ * session can never be presented under a newer owner or session.
  */
 data class PublishedMediaEntry(
     val epoch: LifecycleEpoch,
@@ -382,6 +461,7 @@ data class PublishedMediaEntry(
     val actualLength: Long,
     val detectedMagic: MediaMagicKind,
     val declaredContentType: MediaContentType?,
+    val ownerIncarnation: OwnerIncarnation = OwnerIncarnation(1L),
 )
 
 /**

@@ -9,22 +9,103 @@ import app.acloudroid.suite.securestorage.SessionStoreResult
 import app.acloudroid.suite.securestorage.StoredSessionRecord
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.ReentrantLock
 
 /**
- * Process-wide single-owner registry ensuring only one active owner exists per canonical
- * storage scope within the app process.
+ * Shared canonical authority state for a storage scope across successive owner incarnations.
+ *
+ * Every owner incarnation over the same canonical scope shares one [scopeLock] and one
+ * [activeIncarnationId] slot, so revoking an old owner's authority before releasing ownership
+ * immediately blocks all late reads, writes, aborts, and unscoped cleanups from that old owner.
+ */
+internal class CanonicalScopeAuthority {
+    val scopeLock: ReentrantLock = ReentrantLock()
+    @Volatile var activeIncarnationId: Long = 0L
+}
+
+/**
+ * Per-owner authority lease tied to a non-reusable [OwnerIncarnation].
+ */
+internal class ScopeAuthorityLease(
+    val scopeKey: String,
+    val authority: CanonicalScopeAuthority,
+    val incarnation: OwnerIncarnation,
+    val ownerToken: Any,
+) {
+    @Volatile var revoked: Boolean = false
+
+    fun isAuthoritative(): Boolean =
+        !revoked && authority.activeIncarnationId == incarnation.value
+
+    fun revokeLocked() {
+        revoked = true
+        if (authority.activeIncarnationId == incarnation.value) {
+            authority.activeIncarnationId = 0L
+        }
+    }
+}
+
+/**
+ * Process-wide single-owner registry ensuring only one active owner incarnation exists per
+ * canonical storage scope within the app process, with a shared [CanonicalScopeAuthority]
+ * lock boundary across incarnations.
  */
 internal object SingleOwnerScopeRegistry {
+    private val incarnationCounter = AtomicLong(1L)
+    private val epochCounter = AtomicLong(1L)
+    private val authorities = ConcurrentHashMap<String, CanonicalScopeAuthority>()
     private val owners = ConcurrentHashMap<String, Any>()
+
+    fun nextIncarnation(): OwnerIncarnation = OwnerIncarnation(incarnationCounter.getAndIncrement())
+
+    fun nextInitialEpoch(): LifecycleEpoch = LifecycleEpoch(epochCounter.getAndIncrement() * 1000L)
 
     fun canonicalScopeKey(rootDir: File, scope: String): String =
         "${CanonicalScopeRegistry.canonicalKey(rootDir)}|$scope"
 
-    fun tryAcquire(key: String, owner: Any): Boolean =
-        owners.putIfAbsent(key, owner) == null
+    fun authorityFor(scopeKey: String): CanonicalScopeAuthority =
+        authorities.computeIfAbsent(scopeKey) { CanonicalScopeAuthority() }
 
-    fun release(key: String, owner: Any) {
-        owners.remove(key, owner)
+    fun tryAcquire(
+        key: String,
+        incarnation: OwnerIncarnation,
+    ): ScopeAuthorityLease? {
+        val authority = authorityFor(key)
+        authority.scopeLock.lock()
+        try {
+            val token = Any()
+            if (owners.putIfAbsent(key, token) != null) {
+                return null
+            }
+            authority.activeIncarnationId = incarnation.value
+            return ScopeAuthorityLease(key, authority, incarnation, token)
+        } finally {
+            authority.scopeLock.unlock()
+        }
+    }
+
+    /**
+     * Revokes authority BEFORE releasing the scope slot so no late operation from the closing
+     * owner can observe authority while or after a new owner claims the scope.
+     */
+    fun revokeAuthority(lease: ScopeAuthorityLease) {
+        lease.authority.scopeLock.lock()
+        try {
+            lease.revokeLocked()
+        } finally {
+            lease.authority.scopeLock.unlock()
+        }
+    }
+
+    fun releaseOwnerSlot(lease: ScopeAuthorityLease) {
+        lease.authority.scopeLock.lock()
+        try {
+            lease.revokeLocked()
+            owners.remove(lease.scopeKey, lease.ownerToken)
+        } finally {
+            lease.authority.scopeLock.unlock()
+        }
     }
 
     internal fun isOwned(key: String): Boolean = owners.containsKey(key)
