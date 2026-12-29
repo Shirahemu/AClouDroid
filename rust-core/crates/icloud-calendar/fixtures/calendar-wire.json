@@ -1,0 +1,81 @@
+{
+  "Event": [
+    {
+      "guid": "EV-ONE",
+      "pGuid": "CAL-STUDIO",
+      "title": "Studio open days",
+      "allDay": true,
+      "tz": null,
+      "startDate": [
+        20270314,
+        2027,
+        3,
+        14,
+        0,
+        0,
+        0
+      ],
+      "endDate": [
+        20270315,
+        2027,
+        3,
+        15,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "guid": "EV-TWO",
+      "pGuid": "CAL-STUDIO",
+      "title": "Blueprint sketch",
+      "allDay": false,
+      "tz": "UTC",
+      "startDateTZOffset": "+00:00",
+      "duration": 60,
+      "startDate": [
+        20270314,
+        2027,
+        3,
+        14,
+        6,
+        30,
+        390
+      ],
+      "endDate": [
+        20270314,
+        2027,
+        3,
+        14,
+        7,
+        30,
+        990
+      ]
+    },
+    {
+      "guid": "EV-THREE",
+      "pGuid": "CAL-STUDIO",
+      "title": "Night shift review",
+      "allDay": false,
+      "tz": "UTC",
+      "startDate": [
+        20270315,
+        2027,
+        3,
+        15,
+        3,
+        0,
+        180
+      ],
+      "endDate": [
+        20270315,
+        2027,
+        3,
+        15,
+        5,
+        0,
+        1140
+      ]
+    }
+  ]
+}
