@@ -265,7 +265,7 @@ for app in photos drive notes calendar contacts reminders; do
   ./gradlew -p android-suite --no-daemon --max-workers=1 ":$app:connectedOfflineDebugAndroidTest"
 done
 # Also run actual shared secure-storage and JNI module debug tests/lint/assemble + instrumentation on emulator.
-# Audit exact outputs for eight? NO: six apps x four flavors = 24 variant APKs.
+# Audit exact outputs for all six apps x four flavors = 24 variant APKs.
 # Use apksigner verify --verbose --print-certs, pinned zipalign -c -P 16 -v 4, ELF checks.
 ```
 
