@@ -1,18 +1,22 @@
 <resources>
     <string name="app_name">AClouDroid Reminders</string>
-    <string name="offline">Offline preview · Sample reminders only. No Apple Account connection.</string>
-    <string name="unavailable">Sample reminders are unavailable. No network connection was attempted.</string>
+    <string name="offline">Offline sample · Read only. No Apple Account connection.</string>
+    <string name="disconnected">Connection not enabled.</string>
+    <string name="unavailable">The sample could not be opened. No network connection was attempted.</string>
+    <string name="loading">Opening sample…</string>
+    <string name="cleanup">Clearing session…</string>
+    <string name="cleanup_pending">Cleanup is pending. Sign-in remains blocked.</string>
+    <string name="retry_cleanup">Retry cleanup</string>
+    <string name="open_sample">Open offline sample</string>
+    <string name="cancel">Cancel</string>
+    <string name="logout">Close sample session</string>
+    <string name="back">Back to reminders</string>
+    <string name="recurrence_unsupported">Repeating reminder. Recurrence details are not supported.</string>
     <string name="search">Search reminder titles</string>
     <string name="empty">No reminders match these filters.</string>
     <string name="all_groups">All groups</string><string name="all_lists">All lists</string>
     <string name="any_status">Any status</string><string name="open">Open</string>
     <string name="completed">Completed</string>
     <string name="no_due">No due date</string><string name="all_day">All day · %1$s</string>
-    <string name="due_at">Due · %1$s</string><string name="breadcrumb">%1$s / %2$s</string>
-    <string name="group_studio">Studio</string><string name="group_workshop">Workshop</string>
-    <string name="list_desk">Desk</string><string name="list_supplies">Supplies</string>
-    <string name="list_schedule">Schedule</string>
-    <string name="item_plant">Water the sample plant</string><string name="item_label">Label the sample boxes</string>
-    <string name="item_shift_one">Check the early shift</string><string name="item_shift_two">Check the late shift</string>
-    <string name="item_notebook">Choose a sketchbook</string>
+    <string name="due_at">Due · %1$s</string>
 </resources>

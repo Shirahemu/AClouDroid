@@ -1,15 +1,9 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:tools="http://schemas.android.com/tools">
-    <uses-permission android:name="android.permission.INTERNET" tools:node="remove"/>
-    <permission android:name="${applicationId}.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION" tools:node="remove"/>
-    <uses-permission android:name="${applicationId}.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION" tools:node="remove"/>
+   >
     <application android:allowBackup="false" android:fullBackupContent="@xml/reminders_backup"
         android:dataExtractionRules="@xml/reminders_extraction" android:usesCleartextTraffic="false"
         android:label="@string/app_name" android:supportsRtl="true"
         android:icon="@drawable/reminders_icon" android:theme="@android:style/Theme.Material.Light.NoActionBar">
-        <!-- Removal markers name dependency classes, not components implemented by this APK. -->
-        <provider tools:ignore="MissingClass,Instantiatable" android:name="androidx.startup.InitializationProvider" android:authorities="${applicationId}.androidx-startup" tools:node="remove"/>
-        <receiver tools:ignore="MissingClass,Instantiatable" android:name="androidx.profileinstaller.ProfileInstallReceiver" tools:node="remove"/>
         <activity android:name=".MainActivity" android:exported="true" android:windowSoftInputMode="adjustResize">
             <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
         </activity>
