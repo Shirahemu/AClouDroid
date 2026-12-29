@@ -41,6 +41,8 @@ jobs:
             id=$(apkanalyzer manifest application-id "$apk")
             case "$apk" in */live/*) test "$id" = app.acloudroid.suite.contacts.live;; *) test "$id" = app.acloudroid.suite.contacts;; esac
             if apkanalyzer manifest permissions "$apk" | grep -E '(^|[.])(INTERNET|ACCESS_NETWORK_STATE|(READ|WRITE)_CONTACTS|GET_ACCOUNTS|READ_PROFILE)$'; then exit 1; fi
+            apkanalyzer manifest print "$apk" > "$RUNNER_TEMP/contacts-manifest.xml"
+            python3 android-suite/contacts/check_apk_manifest.py "$RUNNER_TEMP/contacts-manifest.xml"
             unzip -Z1 "$apk" > "$RUNNER_TEMP/contacts-files"
             case "$apk" in */offline/debug/*) grep -Fxq assets/contacts.tsv "$RUNNER_TEMP/contacts-files";; *) ! grep -Fxq assets/contacts.tsv "$RUNNER_TEMP/contacts-files" || exit 1;; esac
             case "$apk" in */debug/*) "$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --verbose "$apk";; esac

@@ -71,6 +71,10 @@ android {
     }
 }
 
+configurations.configureEach {
+    exclude(group = "androidx.profileinstaller", module = "profileinstaller")
+}
+
 dependencies {
     implementation(project(":design"))
     implementation(libs.androidx.core.ktx)
