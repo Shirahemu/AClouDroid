@@ -1,0 +1,130 @@
+{
+  "handshakeOk": {
+    "schemaVersion": 1,
+    "ok": true,
+    "committed": false,
+    "cancelledAfterCommit": false,
+    "data": {
+      "abiMajor": 1,
+      "abiMinor": 0,
+      "dtoSchemaVersion": 1,
+      "maxDtoBytes": 1048576,
+      "maxSecretBytes": 16384,
+      "maxConcurrentOps": 32,
+      "compatible": true
+    }
+  },
+  "sessionStatusActive": {
+    "schemaVersion": 1,
+    "ok": true,
+    "committed": false,
+    "cancelledAfterCommit": false,
+    "data": {
+      "ownerId": 7,
+      "summary": {
+        "state": "ACTIVE",
+        "region": "GLOBAL",
+        "generation": 2,
+        "hasAuthToken": true,
+        "hasHsaTrust": true,
+        "hasCloudKitPcs": true,
+        "hasCkDatabaseEndpoint": true,
+        "hasDriveEndpoint": true,
+        "hasDocsEndpoint": false,
+        "hasCalendarEndpoint": false,
+        "hasContactsEndpoint": false,
+        "hasPhotosUploadEndpoint": false
+      },
+      "authInProgress": false
+    }
+  },
+  "signInTwoFactorRequired": {
+    "schemaVersion": 1,
+    "ok": true,
+    "committed": false,
+    "cancelledAfterCommit": false,
+    "data": {
+      "kind": "SECOND_FACTOR_REQUIRED",
+      "attempt": {
+        "ownerId": 7,
+        "attemptId": 3,
+        "sessionGeneration": 0
+      },
+      "challenge": {
+        "smsOnly": false,
+        "trustedPhones": [
+          {
+            "id": 1,
+            "maskedNumber": "•••• 42",
+            "pushMode": "sms"
+          }
+        ]
+      }
+    }
+  },
+  "signInRecoveryRequired": {
+    "schemaVersion": 1,
+    "ok": true,
+    "committed": false,
+    "cancelledAfterCommit": false,
+    "data": {
+      "kind": "RECOVERY_REQUIRED",
+      "reason": "HASHCASH_CHALLENGE"
+    }
+  },
+  "photoPageWithOpaqueHandle": {
+    "schemaVersion": 1,
+    "ok": true,
+    "committed": false,
+    "cancelledAfterCommit": false,
+    "data": {
+      "ownerId": 7,
+      "generation": 2,
+      "photos": [
+        {
+          "id": "syn-asset-1",
+          "masterId": "syn-master-1",
+          "filename": "IMG_0001.JPG",
+          "assetDateMs": 1700000000000,
+          "addedDateMs": 1700000001000,
+          "isFavorite": true,
+          "isHidden": false,
+          "isDeleted": false,
+          "mediaType": "IMAGE",
+          "master": {
+            "itemType": "public.jpeg",
+            "width": 1920,
+            "height": 1080,
+            "sizeBytes": 123456,
+            "thumbHandle": {
+              "ownerId": 7,
+              "generation": 2,
+              "tokenId": 11,
+              "variant": "THUMBNAIL"
+            }
+          },
+          "facesMetadata": "ABSENT",
+          "locationMetadata": "DEFERRED_UNPARSED"
+        }
+      ],
+      "deletedIds": [],
+      "hasMore": false
+    }
+  },
+  "rateLimitedError": {
+    "schemaVersion": 1,
+    "ok": false,
+    "committed": false,
+    "cancelledAfterCommit": false,
+    "error": {
+      "code": "RATE_LIMITED",
+      "protocolCode": "RATE_LIMITED",
+      "message": "Too many requests. Please try again later.",
+      "shouldRefreshMediaHandles": false,
+      "shouldResetCursor": false,
+      "isRetryable": true,
+      "httpStatus": 429,
+      "retryAfterSecs": 60
+    }
+  }
+}

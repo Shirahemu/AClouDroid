@@ -25,8 +25,9 @@ import java.nio.file.StandardCopyOption
  *   `false` if any file remains.
  * - [openReadOnlyBytes] bounds reads to [maxEntryBytes].
  *
- * Note: Future live backend integration will introduce generation-isolated cache directories and
- * streaming export; this shell stores bounded local fixtures/thumbnails only.
+ * Note: First APK is strictly read-only with zero SAF/export. Future live backend integration
+ * will introduce generation-isolated cache directories; this shell stores bounded local
+ * fixtures/thumbnails only.
  */
 class PhotosSandboxCache internal constructor(
     private val cacheRootDir: File,
@@ -121,6 +122,25 @@ class PhotosSandboxCache internal constructor(
     @Synchronized
     fun contains(cacheKey: String): Boolean = getReadOnlyFile(cacheKey) != null
 
+    /**
+     * Validates that a cached entry is confined within [cacheRootDir], marked read-only,
+     * non-empty and within [maxEntryBytes], and starts with a recognized image container signature
+     * (PNG, JPEG, GIF, or WebP) so corrupted or truncated error payloads fail closed.
+     */
+    @Synchronized
+    fun validateCachedImage(cacheKey: String): Boolean {
+        val file = getReadOnlyFile(cacheKey) ?: return false
+        if (file.canWrite()) return false
+        val len = file.length()
+        if (len < 12L || len > maxEntryBytes) return false
+        val header = ByteArray(12)
+        val read = runCatching {
+            FileInputStream(file).use { it.read(header) }
+        }.getOrDefault(-1)
+        if (read < 12) return false
+        return hasValidImageMagic(header)
+    }
+
     @Synchronized
     fun stats(): PhotosCacheStats {
         if (!cacheRootDir.isDirectory) return PhotosCacheStats()
@@ -203,8 +223,6 @@ class PhotosSandboxCache internal constructor(
         internal const val TEMP_PREFIX: String = ".tmp_"
 
         private val SAFE_KEY_REGEX = Regex("^[A-Za-z0-9._-]{1,120}$")
-        private val UNSAFE_EXPORT_CHARS = Regex("[^A-Za-z0-9._ -]")
-        private val REPEATED_DOTS = Regex("\\.{2,}")
 
         private val DEFAULT_ATOMIC_MOVE: (Path, Path) -> Unit = { source, target ->
             Files.move(
@@ -227,40 +245,28 @@ class PhotosSandboxCache internal constructor(
             return SAFE_KEY_REGEX.matches(cacheKey)
         }
 
-        /**
-         * Produces a safe filename suggestion for Android Storage Access Framework
-         * (`ActivityResultContracts.CreateDocument`), removing path separators and control characters.
-         */
-        fun sanitizeExportFilename(rawName: String, fallbackExtension: String = "png"): String {
-            val safeExt = fallbackExtension.filter { it.isLetterOrDigit() }.ifEmpty { "bin" }
-            val normalized = rawName
-                .replace('/', '_')
-                .replace('\\', '_')
-                .replace(REPEATED_DOTS, "_")
-                .replace(UNSAFE_EXPORT_CHARS, "_")
-                .trim()
-                .trim('.')
-                .trim()
-
-            if (!normalized.any { it.isLetterOrDigit() }) {
-                return "photo_export.$safeExt"
-            }
-
-            val bounded = normalized.take(80).trimEnd('.', ' ')
-            if (!bounded.any { it.isLetterOrDigit() }) {
-                return "photo_export.$safeExt"
-            }
-
-            val lastDot = bounded.lastIndexOf('.')
-            val hasValidExtension = lastDot > 0 &&
-                lastDot < bounded.lastIndex &&
-                bounded.substring(lastDot + 1).all { it.isLetterOrDigit() }
-
-            return if (hasValidExtension) {
-                bounded
-            } else {
-                "${bounded.trimEnd('.')}.$safeExt"
-            }
+        internal fun hasValidImageMagic(header: ByteArray): Boolean {
+            if (header.size < 12) return false
+            val isPng = header[0] == 0x89.toByte() &&
+                header[1] == 0x50.toByte() &&
+                header[2] == 0x4E.toByte() &&
+                header[3] == 0x47.toByte()
+            val isJpeg = header[0] == 0xFF.toByte() &&
+                header[1] == 0xD8.toByte() &&
+                header[2] == 0xFF.toByte()
+            val isGif = header[0] == 0x47.toByte() &&
+                header[1] == 0x49.toByte() &&
+                header[2] == 0x46.toByte() &&
+                header[3] == 0x38.toByte()
+            val isWebp = header[0] == 0x52.toByte() &&
+                header[1] == 0x49.toByte() &&
+                header[2] == 0x46.toByte() &&
+                header[3] == 0x46.toByte() &&
+                header[8] == 0x57.toByte() &&
+                header[9] == 0x45.toByte() &&
+                header[10] == 0x42.toByte() &&
+                header[11] == 0x50.toByte()
+            return isPng || isJpeg || isGif || isWebp
         }
     }
 }

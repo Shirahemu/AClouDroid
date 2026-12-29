@@ -5,7 +5,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -20,15 +19,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
-import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.OfflinePin
 import androidx.compose.material.icons.rounded.Photo
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.ZoomIn
 import androidx.compose.material.icons.rounded.ZoomOut
-import androidx.compose.material3.Button
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -71,7 +67,6 @@ fun MediaViewerScreen(
     onNext: () -> Unit,
     onToggleMetadata: () -> Unit,
     onToggleZoom: () -> Unit,
-    onExportSaf: (PhotosMediaItem) -> Unit,
     snackbarHost: @Composable () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -113,10 +108,8 @@ fun MediaViewerScreen(
         bottomBar = {
             ViewerBottomControls(
                 viewer = viewer,
-                item = item,
                 onPrevious = onPrevious,
                 onNext = onNext,
-                onExportSaf = { onExportSaf(item) },
             )
         },
     ) { innerPadding ->
@@ -261,10 +254,8 @@ private fun ViewerBadgeChip(
 @Composable
 private fun ViewerBottomControls(
     viewer: PhotosViewerState,
-    item: PhotosMediaItem,
     onPrevious: () -> Unit,
     onNext: () -> Unit,
-    onExportSaf: () -> Unit,
 ) {
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainer,
@@ -304,26 +295,12 @@ private fun ViewerBottomControls(
                 }
             }
 
-            Button(
-                onClick = onExportSaf,
-                enabled = item.isCachedLocally && !viewer.isExporting,
-                modifier = Modifier
-                    .sizeIn(minHeight = SuiteSpacing.minTouchTarget)
-                    .testTag("photos_viewer_export_button"),
-            ) {
-                if (viewer.isExporting) {
-                    CircularProgressIndicator(
-                        strokeWidth = 2.dp,
-                        modifier = Modifier.sizeIn(maxWidth = 18.dp, maxHeight = 18.dp),
-                    )
-                    Spacer(modifier = Modifier.width(SuiteSpacing.xs))
-                    Text(text = stringResource(R.string.photos_export_in_progress))
-                } else {
-                    Icon(imageVector = Icons.Rounded.Download, contentDescription = null)
-                    Spacer(modifier = Modifier.width(SuiteSpacing.xs))
-                    Text(text = stringResource(R.string.photos_action_export_saf))
-                }
-            }
+            Text(
+                text = stringResource(R.string.photos_viewer_readonly_badge),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.testTag("photos_viewer_readonly_badge"),
+            )
         }
     }
 }
@@ -386,7 +363,7 @@ private fun ViewerMetadataPanel(
                 ),
             )
             Text(
-                text = stringResource(R.string.photos_viewer_export_description),
+                text = stringResource(R.string.photos_viewer_readonly_description),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(horizontal = SuiteSpacing.md, vertical = SuiteSpacing.xs),
