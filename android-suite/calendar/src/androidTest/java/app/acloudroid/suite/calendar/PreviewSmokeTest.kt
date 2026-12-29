@@ -23,4 +23,12 @@ class PreviewSmokeTest {
         ui.onNodeWithText("No account is connected.").assertExists()
         ui.onNodeWithText("Blueprint sketch").assertDoesNotExist()
     }
+    @Test fun recreationDoesNotRestoreSessionOrCalendar() {
+        ui.onNodeWithText("Open sample calendar").performClick()
+        ui.waitUntil(15_000) { ui.onAllNodesWithText("Blueprint sketch").fetchSemanticsNodes().isNotEmpty() }
+        ui.activityRule.scenario.recreate()
+        ui.onNodeWithText("No account is connected.").assertExists()
+        ui.onNodeWithText("Blueprint sketch").assertDoesNotExist()
+        ui.onNodeWithText("Open sample calendar").assertExists()
+    }
 }
