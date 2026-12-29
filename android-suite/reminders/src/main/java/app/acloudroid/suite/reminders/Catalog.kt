@@ -6,7 +6,6 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
 import java.util.Locale
-import org.json.JSONObject
 
 internal sealed interface Due {
     data object None : Due
@@ -20,35 +19,6 @@ internal data class Entry(val id:String, val title:String, val list:String, val 
 internal data class Catalog(val lists:List<ReminderList>, val entries:List<Entry>)
 internal enum class Status { ALL, OPEN, COMPLETED }
 
-internal fun decodeCatalog(bytes:ByteArray):Catalog {
-    require(bytes.size in 1..524288)
-    val root=JSONObject(bytes.toString(Charsets.UTF_8))
-    fun JSONObject.optionalString(key:String):String?= if (isNull(key)) null else getString(key)
-    val lists=root.getJSONArray("lists")
-    val tasks=root.getJSONArray("tasks")
-    require(lists.length()+tasks.length()<=400)
-    val list=List(lists.length()){i->
-        val obj=lists.getJSONObject(i)
-        ReminderList(obj.getString("id"),obj.getString("name"),obj.getBoolean("isGroup"),obj.optionalString("parentId"))
-    }
-    val entries=List(tasks.length()){i->
-        val obj=tasks.getJSONObject(i)
-        val due=obj.getJSONObject("due")
-        Entry(obj.getString("id"),obj.getString("title"),obj.getString("listId"),
-            when(obj.getString("status")){"open"->false;"completed"->true;else->error("status")},
-            when(due.getString("kind")){
-                "none"->Due.None
-                "allDay"->Due.AllDay(LocalDate.ofEpochDay(due.getLong("epochDay")))
-                "instant"->Due.Timed(Instant.ofEpochMilli(due.getLong("epochMillis")),due.optionalString("zone"))
-                else->error("deadline")
-            },obj.optionalString("notes"),obj.getBoolean("recurrenceUnsupported"),
-            if(obj.isNull("completedAtMillis"))null else Instant.ofEpochMilli(obj.getLong("completedAtMillis")),
-            if(obj.isNull("priority"))null else obj.getLong("priority"))
-    }
-    require(list.map{it.id}.distinct().size==list.size && entries.map{it.id}.distinct().size==entries.size)
-    require(entries.all{e->list.any{it.id==e.list&&!it.group}})
-    return Catalog(list,entries)
-}
 internal fun Catalog.select(group:String?, list:String?, status:Status, query:String):List<Entry>{
     fun inGroup(id:String):Boolean {
         if(group==null)return true
