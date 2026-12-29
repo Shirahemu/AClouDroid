@@ -61,7 +61,7 @@ android {
 
     sourceSets {
         listOf("offlineDebug", "offlineRelease", "liveDebug", "liveRelease").forEach { variant ->
-            maybeCreate(variant).jniLibs.srcDir(layout.buildDirectory.dir("generated/contacts-jni/$variant"))
+            maybeCreate(variant).jniLibs.srcDir("build/generated/contacts-jni/$variant")
         }
     }
 
