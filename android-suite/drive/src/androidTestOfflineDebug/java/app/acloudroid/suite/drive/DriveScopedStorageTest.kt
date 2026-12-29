@@ -20,6 +20,8 @@ class DriveScopedStorageTest {
         assertTrue(ScopedSecureStorage.create(ctx,SecureService.PHOTOS, SessionRegion.GLOBAL) is IntegrationResult.Failure)
         val storage = ScopedSecureStorage.create(ctx, SecureService.DRIVE, SessionRegion.GLOBAL).getOrNull()!!
         storage.use { owner ->
+            assertTrue(ScopedSecureStorage.create(ctx,SecureService.DRIVE, SessionRegion.MAINLAND_CHINA) is IntegrationResult.Failure)
+            assertArrayEquals(byteArrayOf(NativeCallbackStatus.LOAD_TAG_READ_FAILED),owner.nativeCallback.load())
             assertTrue(owner.coordinator.runColdStartCleanup().isSuccess)
             val a = owner.coordinator.authorizeSignInAttempt().getOrNull()!!
             val b = owner.coordinator.authorizeSignInAttempt().getOrNull()!!
