@@ -1,0 +1,72 @@
+name: Contacts preview checks
+on:
+  pull_request:
+    paths:
+      - 'android-suite/contacts/**'
+      - 'rust-core/crates/icloud-contacts/**'
+      - '.github/workflows/contacts-preview.yml'
+permissions:
+  contents: read
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407
+        with:
+          cmdline-tools-version: '17093898'
+          packages: platform-tools
+          log-accepted-android-sdk-licenses: false
+      - run: sdkmanager 'platforms;android-37.0' 'build-tools;36.0.0' 'build-tools;37.0.0'
+      - run: cargo test --locked -p icloud-contacts
+        working-directory: rust-core
+      - run: >-
+          ./gradlew -p android-suite --no-daemon --max-workers=1
+          :contacts:testOfflineDebugUnitTest :contacts:lintOfflineDebug
+          :contacts:assembleOfflineDebug :contacts:assembleOfflineRelease
+          :contacts:assembleLiveDebug :contacts:assembleLiveRelease
+          :contacts:assembleOfflineDebugAndroidTest
+      - name: Check packaged fixture separation, permissions, application ID and debug signature
+        run: |
+          set -euo pipefail
+          test "$(find android-suite/contacts/build/outputs/apk/{offline,live} -name '*.apk' | wc -l)" -eq 4
+          for apk in $(find android-suite/contacts/build/outputs/apk/{offline,live} -name '*.apk'); do
+            id=$(apkanalyzer manifest application-id "$apk")
+            case "$apk" in */live/*) test "$id" = app.acloudroid.suite.contacts.live;; *) test "$id" = app.acloudroid.suite.contacts;; esac
+            if apkanalyzer manifest permissions "$apk" | grep -E '(^|[.])(INTERNET|ACCESS_NETWORK_STATE|(READ|WRITE)_CONTACTS|GET_ACCOUNTS|READ_PROFILE)$'; then exit 1; fi
+            unzip -Z1 "$apk" > "$RUNNER_TEMP/contacts-files"
+            case "$apk" in */offline/debug/*) grep -Fxq assets/contacts.tsv "$RUNNER_TEMP/contacts-files";; *) ! grep -Fxq assets/contacts.tsv "$RUNNER_TEMP/contacts-files" || exit 1;; esac
+            case "$apk" in */debug/*) "$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --verbose "$apk";; esac
+            sha256sum "$apk"
+          done
+      - name: Retain synthetic offline preview and hash for reviewer
+        run: |
+          mkdir -p "$RUNNER_TEMP/contacts-preview"
+          cp android-suite/contacts/build/outputs/apk/offline/debug/*.apk "$RUNNER_TEMP/contacts-preview/"
+          cd "$RUNNER_TEMP/contacts-preview"
+          sha256sum *.apk > SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: contacts-offline-debug
+          path: ${{ runner.temp }}/contacts-preview/
+          retention-days: 7
+      - name: Install and exercise preview on an empty x86_64 emulator (no account)
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          sdkmanager 'emulator' 'system-images;android-35;google_apis;x86_64'
+          echo no | avdmanager create avd -n contacts_smoke -k 'system-images;android-35;google_apis;x86_64'
+          sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          "$ANDROID_HOME/emulator/emulator" -avd contacts_smoke -no-window -no-audio -no-boot-anim -no-snapshot -wipe-data > "$RUNNER_TEMP/contacts-emulator.log" 2>&1 &
+          trap 'adb emu kill || true' EXIT
+          adb wait-for-device
+          until [ "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1 ]; do sleep 2; done
+          adb shell input keyevent 82
+          ./gradlew -p android-suite --no-daemon :contacts:connectedOfflineDebugAndroidTest
