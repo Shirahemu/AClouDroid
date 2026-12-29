@@ -1,0 +1,9 @@
+<resources>
+    <string name="app_name">AClouDroid Contacts</string>
+    <string name="title">Contacts</string>
+    <string name="preview">Offline preview · fictional contacts</string>
+    <string name="disconnected">Disconnected. This build cannot access iCloud or your address book.</string>
+    <string name="search">Search contacts</string>
+    <string name="empty">No matching contacts</string>
+    <string name="back">Back to contacts</string>
+</resources>

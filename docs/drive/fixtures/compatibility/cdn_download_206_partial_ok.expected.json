@@ -1,0 +1,13 @@
+{
+  "schema_version": "1.0.0",
+  "case_id": "cdn_download_206_partial_ok",
+  "status": "ok",
+  "http_status": 206,
+  "download_transfer": {
+    "bytes_written": 1024,
+    "resumed": true,
+    "staging_committed": true,
+    "etag": "\"synth-etag-200\"",
+    "content_type": "application/pdf"
+  }
+}

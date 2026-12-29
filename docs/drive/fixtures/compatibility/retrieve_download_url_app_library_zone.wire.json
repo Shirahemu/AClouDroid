@@ -1,0 +1,32 @@
+{
+  "schema_version": "1.0.0",
+  "case_id": "retrieve_download_url_app_library_zone",
+  "operation": "retrieve_download_url",
+  "region": "Global",
+  "credential_scope": "Session(Global)",
+  "request": {
+    "method": "GET",
+    "url": "https://p101-docws.icloud.com/ws/com.apple.Keynote/download/by_id?document_id=SYNTH-DECK-0001",
+    "headers": {
+      "User-Agent": "AClouDroid-Synthetic-Test/1.0",
+      "Accept": "*/*",
+      "Origin": "https://www.icloud.com",
+      "Referer": "https://www.icloud.com/",
+      "Cookie": "SYNTH_SESSION_COOKIE=synthetic-redacted-placeholder"
+    }
+  },
+  "response": {
+    "http_status": 200,
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "body": {
+      "document_id": "SYNTH-DECK-0001",
+      "item_id": "CKH_SYNTH_DECK_0001",
+      "owner_dsid": 1,
+      "data_token": {
+        "url": "https://cvws.icloud-content.com/B/SYNTHETIC_DECK_0001/deck.pdf?o=SYNTH_FAKE_SIG"
+      }
+    }
+  }
+}

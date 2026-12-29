@@ -1,0 +1,14 @@
+{
+  "schema_version": "1.0.0",
+  "case_id": "session_validate_drive_global",
+  "status": "ok",
+  "http_status": 200,
+  "session_endpoints": {
+    "scope": {
+      "service": "drive",
+      "region": "Global"
+    },
+    "drive_url": "https://p101-drivews.icloud.com",
+    "docs_url": "https://p101-docws.icloud.com"
+  }
+}

@@ -1,0 +1,76 @@
+name: Notes offline verification
+on:
+  pull_request:
+    paths:
+      - 'android-suite/notes/**'
+      - 'rust-core/crates/icloud-notes/**'
+      - '.github/workflows/notes-offline.yml'
+permissions:
+  contents: read
+jobs:
+  notes:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
+        with:
+          cmdline-tools-version: '17093898'
+          packages: platform-tools
+          log-accepted-android-sdk-licenses: false
+      - name: Install pinned Android SDK packages
+        run: sdkmanager 'platforms;android-37.0' 'build-tools;36.0.0' 'build-tools;37.0.0'
+      - name: Verify Rust projection and packaged sample
+        run: |
+          cd rust-core
+          cargo test --locked -p icloud-notes
+          cargo run --locked -q -p icloud-notes --bin notes-fixture | diff - ../android-suite/notes/src/main/res/raw/notes_sample.tsv
+      - name: Build read-only app and tests
+        run: |
+          ./gradlew -p android-suite --no-daemon :notes:testDebugUnitTest :notes:lintDebug :notes:assembleDebug :notes:assembleRelease :notes:assembleDebugAndroidTest
+      - name: Surface all lint findings on build failure
+        if: failure()
+        run: find android-suite/notes/build -name 'lint-results-*.txt' -exec cat {} ';'
+      - name: Verify final APK metadata and signature
+        run: |
+          set -euo pipefail
+          apk=android-suite/notes/build/outputs/apk/debug/notes-debug.apk
+          tool="$ANDROID_HOME/build-tools/37.0.0"
+          "$tool/apksigner" verify --verbose --print-certs "$apk"
+          "$tool/aapt" dump badging "$apk" | grep -F "package: name='app.acloudroid.suite.notes'"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" manifest print "$apk" > "$RUNNER_TEMP/notes-manifest.xml"
+          cat "$RUNNER_TEMP/notes-manifest.xml"
+          python3 android-suite/notes/verify_manifest.py "$RUNNER_TEMP/notes-manifest.xml"
+          cd "$(dirname "$apk")"
+          sha256sum notes-debug.apk | tee notes-debug.apk.sha256
+      - name: Store installable offline preview
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: notes-offline-debug
+          path: android-suite/notes/build/outputs/apk/debug/notes-debug.apk*
+          if-no-files-found: error
+      - name: Exercise launcher on a clean signed-out x86_64 emulator
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          # Ephemeral single-tenant runner: grant KVM access only to this job's uid.
+          if [[ -e /dev/kvm && ! -w /dev/kvm ]]; then
+            sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          fi
+          sdkmanager "emulator" "system-images;android-35;default;x86_64"
+          echo no | avdmanager create avd --name notes-ci --package "system-images;android-35;default;x86_64"
+          "$ANDROID_HOME/emulator/emulator" @notes-ci -no-window -no-audio -no-boot-anim -no-snapshot -accel on -gpu software > "$RUNNER_TEMP/notes-emulator.log" 2>&1 &
+          emulator_pid=$!
+          trap 'rc=$?; if [[ $rc != 0 ]]; then tail -100 "$RUNNER_TEMP/notes-emulator.log"; fi; kill "$emulator_pid" 2>/dev/null || true' EXIT
+          sleep 6
+          kill -0 "$emulator_pid"
+          timeout 420 bash -c 'adb wait-for-device; until [[ "$(adb shell getprop sys.boot_completed | tr -d "\r")" == "1" ]]; do sleep 2; done'
+          adb shell svc wifi disable
+          adb shell svc data disable
+          adb shell input keyevent 82
+          ./gradlew -p android-suite :notes:connectedDebugAndroidTest --no-daemon

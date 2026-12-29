@@ -1,0 +1,54 @@
+{
+  "schema_version": "1.0.0",
+  "case_id": "list_folder_invalid_size_overflow",
+  "operation": "list_folder",
+  "region": "Global",
+  "credential_scope": "Session(Global)",
+  "request": {
+    "method": "POST",
+    "url": "https://p101-drivews.icloud.com/retrieveItemDetailsInFolders",
+    "headers": {
+      "User-Agent": "AClouDroid-Synthetic-Test/1.0",
+      "Accept": "*/*",
+      "Content-Type": "application/json",
+      "Origin": "https://www.icloud.com",
+      "Referer": "https://www.icloud.com/",
+      "Cookie": "SYNTH_SESSION_COOKIE=synthetic-redacted-placeholder"
+    },
+    "body": [
+      {
+        "drivewsid": "FOLDER::com.apple.CloudDocs::SYNTH-BADSIZE-0001",
+        "partialData": false,
+        "includeHierarchy": false
+      }
+    ]
+  },
+  "response": {
+    "http_status": 200,
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "body": [
+      {
+        "drivewsid": "FOLDER::com.apple.CloudDocs::SYNTH-BADSIZE-0001",
+        "type": "FOLDER",
+        "items": [
+          {
+            "drivewsid": "FILE::com.apple.CloudDocs::SYNTH-NEG-0001",
+            "parentId": "FOLDER::com.apple.CloudDocs::SYNTH-BADSIZE-0001",
+            "name": "neg.bin",
+            "type": "FILE",
+            "size": -42
+          },
+          {
+            "drivewsid": "FILE::com.apple.CloudDocs::SYNTH-OVF-0002",
+            "parentId": "FOLDER::com.apple.CloudDocs::SYNTH-BADSIZE-0001",
+            "name": "ovf.bin",
+            "type": "FILE",
+            "size": 99999999999999999999999
+          }
+        ]
+      }
+    ]
+  }
+}

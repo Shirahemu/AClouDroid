@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "description": "Cross-language Rust/Kotlin JNI SessionStore boundary fixtures (PR #8#issuecomment-8145230447 & PR #9)",
+  "load_frame_vectors": [
+    { "name": "none_valid", "hex": "00", "expected": "NONE" },
+    { "name": "record_reserved_disallowed_no_restore", "hex": "01", "expected": "READ_FAILED" },
+    { "name": "record_truncated_corrupt", "hex": "010001", "expected": "READ_FAILED" },
+    { "name": "read_failed_valid", "hex": "02", "expected": "READ_FAILED" },
+    { "name": "empty_frame", "hex": "", "expected": "READ_FAILED" },
+    { "name": "none_trailing_byte", "hex": "0000", "expected": "READ_FAILED" },
+    { "name": "read_failed_trailing_byte", "hex": "0200", "expected": "READ_FAILED" },
+    { "name": "unknown_tag_03", "hex": "03", "expected": "READ_FAILED" },
+    { "name": "unknown_tag_ff", "hex": "ff", "expected": "READ_FAILED" }
+  ],
+  "client_id_vectors": [
+    { "name": "empty_0", "hex": "", "accepted": false },
+    { "name": "min_1_upper", "hex": "5a", "accepted": true },
+    { "name": "exact_64_mixed_verbatim", "ascii": "Aa09_-Bb18_-Cc27_-Dd36_-Ee45_-Ff54_-Gg63_-Hh72_-Ii81_-Jj90_-Kk12", "accepted": true },
+    { "name": "over_65_no_truncation", "ascii": "Aa09_-Bb18_-Cc27_-Dd36_-Ee45_-Ff54_-Gg63_-Hh72_-Ii81_-Jj90_-Kk12X", "accepted": false },
+    { "name": "leading_space_no_trim", "hex": "20616263", "accepted": false },
+    { "name": "trailing_space_no_trim", "hex": "61626320", "accepted": false },
+    { "name": "leading_tab", "hex": "09616263", "accepted": false },
+    { "name": "trailing_newline", "hex": "6162630a", "accepted": false },
+    { "name": "dot_disallowed", "hex": "612e62", "accepted": false },
+    { "name": "slash_disallowed", "hex": "612f62", "accepted": false },
+    { "name": "nul_disallowed", "hex": "610062", "accepted": false },
+    { "name": "utf8_non_ascii_disallowed", "hex": "69645fc3a9", "accepted": false },
+    { "name": "high_bit_0x80_disallowed", "hex": "80", "accepted": false }
+  ],
+  "zeroize_paths": [
+    "OK",
+    "EARLY_REJECT_BAD_REGION",
+    "EARLY_REJECT_BAD_CLIENT_ID",
+    "EARLY_REJECT_GATE_CLOSED",
+    "COMMIT_UNCERTAIN",
+    "THROWABLE",
+    "REENTRY"
+  ]
+}

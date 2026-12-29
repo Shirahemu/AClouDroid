@@ -1,0 +1,11 @@
+<resources>
+    <string name="app_name">AClouDroid Notes</string>
+    <string name="heading">Notes</string>
+    <string name="offline">Offline sample · Read only</string>
+    <string name="search">Search notes</string>
+    <string name="all_folders">All folders</string>
+    <string name="folder_label">Folder: %1$s</string>
+    <string name="back">Back to notes</string>
+    <string name="no_results">No matching notes</string>
+    <string name="unavailable">Sample unavailable. Cloud access is disabled.</string>
+</resources>

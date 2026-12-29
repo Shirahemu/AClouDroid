@@ -6,6 +6,7 @@ import app.acloudroid.suite.photos.data.PhotosAuthStepResult
 import app.acloudroid.suite.photos.data.PhotosBackendGateway
 import app.acloudroid.suite.photos.data.PhotosLibraryLoadResult
 import app.acloudroid.suite.photos.model.PhotosAlbum
+import app.acloudroid.suite.photos.model.PhotosAuthAttemptHandle
 import app.acloudroid.suite.photos.model.PhotosCleanupOutcome
 import app.acloudroid.suite.photos.model.PhotosCleanupReason
 import app.acloudroid.suite.photos.model.PhotosDebugScenario
@@ -22,38 +23,56 @@ import app.acloudroid.suite.photos.model.PhotosStartupStorageState
 import app.acloudroid.suite.photos.model.PhotosStatusBanner
 import app.acloudroid.suite.photos.model.PhotosUiState
 import app.acloudroid.suite.photos.model.PhotosViewerState
-import app.acloudroid.suite.photos.storage.PhotosExportOutcome
 import app.acloudroid.suite.photos.storage.PhotosSandboxCache
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Pure Kotlin state machine coordinating Photos navigation, consent, region, auth/2FA,
- * fail-closed logout with explicit teardown/cleanup states, cancellable library loading,
+ * fail-closed cold-start verification and logout teardown, cancellable read-only library loading,
  * album browsing, media viewing, and sandbox cache stats.
  *
- * Concurrency & isolation invariants:
- * - Every session lifecycle transition advances [sessionEpoch] and every async operation carries a
- *   monotonic operation ID.
- * - Late completions, progress updates, errors, and cancellations from stale epochs/operations are
- *   strictly ignored and never overwrite a newer session or teardown state.
- * - Sign-in is blocked while [PhotosSessionState.LoggingOut] or [PhotosSessionState.CleanupPending]
- *   is active.
+ * Concurrency, isolation & off-UI invariants:
+ * - All blocking filesystem, storage-probe, and cleanup operations execute exclusively on
+ *   [ioDispatcher] (never on the UI/Main thread).
+ * - Cold start begins in fail-closed [PhotosSessionState.Initializing] and verifies storage/cache
+ *   cleanliness off-UI without ever auto-restoring a session.
+ * - Every session lifecycle transition advances [sessionEpoch], every 2FA challenge carries an
+ *   opaque [PhotosAuthAttemptHandle] (`owner + attempt + generation`), and every authenticated
+ *   session/library operation is bound to its `(ownerId, generation)`.
+ * - Commit-point cancellation semantics: if an auth operation crosses the irreversible commit
+ *   point and returns [PhotosAuthStepResult.Authenticated] after UI cancellation, the controller
+ *   executes generation-scoped post-commit `signOut(generation)` + cleanup rather than leaving an
+ *   orphaned active backend session.
+ * - [PhotosAuthStepResult.CommitUncertain] and [PhotosLibraryLoadResult.CommitUncertain] fail
+ *   closed into [PhotosSessionState.CleanupPending] until verified cleanup succeeds.
+ * - Sign-in is blocked while [PhotosSessionState.Initializing], [PhotosSessionState.LoggingOut],
+ *   or [PhotosSessionState.CleanupPending] is active.
  * - Credentials and 2FA codes are never stored in [PhotosUiState] or saved instance state.
+ * - First APK scope: strictly read-only, zero SAF/export, zero cloud mutations, zero telemetry.
  */
 class PhotosAppController(
     private val scope: CoroutineScope,
     private val backend: PhotosBackendGateway,
     private val cache: PhotosSandboxCache,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
     private val _uiState = MutableStateFlow(
-        evaluateColdStartState(backend = backend, cache = cache),
+        PhotosUiState(
+            session = PhotosSessionState.Initializing,
+            library = PhotosLibraryState.Disconnected,
+            isDebugFixtureBackend = backend.isDebugFixtureBackend,
+        ),
     )
     val uiState: StateFlow<PhotosUiState> = _uiState.asStateFlow()
 
@@ -62,13 +81,50 @@ class PhotosAppController(
     private var nextOpId: Long = 0L
     private var activeAuthOpId: Long = 0L
     private var activeLoadOpId: Long = 0L
-    private var activeExportOpId: Long = 0L
     private var activeLogoutOpId: Long = 0L
+    private var activeCleanupOpId: Long = 0L
 
     private var activeLoadJob: Job? = null
     private var activeAuthJob: Job? = null
-    private var activeExportJob: Job? = null
     private var activeLogoutJob: Job? = null
+    private var activeCleanupJob: Job? = null
+
+    init {
+        runColdStartVerification()
+    }
+
+    private fun runColdStartVerification() {
+        val (epoch, cleanupOpId) = synchronized(stateLock) {
+            val opId = ++nextOpId
+            activeCleanupOpId = opId
+            sessionEpoch to opId
+        }
+
+        val job = scope.launch {
+            val evaluated = withContext(ioDispatcher) {
+                evaluateColdStartOnIo(backend = backend, cache = cache)
+            }
+            synchronized(stateLock) {
+                if (epoch != sessionEpoch || cleanupOpId != activeCleanupOpId) return@launch
+                activeCleanupOpId = 0L
+                activeCleanupJob = null
+                _uiState.update { current ->
+                    current.copy(
+                        session = evaluated.session,
+                        library = PhotosLibraryState.Disconnected,
+                        authError = evaluated.authError,
+                        cacheStats = evaluated.cacheStats,
+                        isDebugFixtureBackend = backend.isDebugFixtureBackend,
+                    )
+                }
+            }
+        }
+        synchronized(stateLock) {
+            if (epoch == sessionEpoch && cleanupOpId == activeCleanupOpId) {
+                activeCleanupJob = job
+            }
+        }
+    }
 
     fun selectDestination(destination: PhotosDestination) {
         _uiState.update { current ->
@@ -101,6 +157,7 @@ class PhotosAppController(
     fun selectRegion(region: PhotosRegion) {
         _uiState.update { current ->
             when (current.session) {
+                is PhotosSessionState.Initializing,
                 is PhotosSessionState.SignedIn,
                 is PhotosSessionState.LoggingOut,
                 is PhotosSessionState.CleanupPending,
@@ -139,17 +196,18 @@ class PhotosAppController(
     fun startSignIn(accountIdentifier: String, password: String) {
         val current = _uiState.value
         when (current.session) {
+            is PhotosSessionState.Initializing -> {
+                _uiState.update { it.copy(authError = PhotosErrorCode.StartupStorageUncertain) }
+                return
+            }
+
             is PhotosSessionState.LoggingOut -> {
                 _uiState.update { it.copy(authError = PhotosErrorCode.LogoutInProgress) }
                 return
             }
 
             is PhotosSessionState.CleanupPending -> {
-                val error = if (current.session.reason == PhotosCleanupReason.StartupStorageUncertain) {
-                    PhotosErrorCode.StartupStorageUncertain
-                } else {
-                    PhotosErrorCode.CleanupFailed
-                }
+                val error = cleanupErrorForReason(current.session.reason)
                 _uiState.update { it.copy(authError = error) }
                 return
             }
@@ -162,7 +220,7 @@ class PhotosAppController(
             _uiState.update { it.copy(authError = PhotosErrorCode.ConsentRequired) }
             return
         }
-        if (!backend.isDebugFixtureBackend) {
+        if (!backend.isSignInSupported) {
             _uiState.update {
                 it.copy(
                     session = PhotosSessionState.Disconnected,
@@ -182,7 +240,6 @@ class PhotosAppController(
             val newOpId = ++nextOpId
             activeAuthOpId = newOpId
             activeLoadOpId = 0L
-            activeExportOpId = 0L
             val previousAuth = activeAuthJob
             Triple(sessionEpoch, newOpId, previousAuth)
         }
@@ -197,50 +254,15 @@ class PhotosAppController(
             )
         }
 
-        val job = scope.launch {
+        val job = scope.launch(ioDispatcher) {
             try {
                 val result = backend.beginSignIn(region, accountIdentifier, password)
-                var shouldRefresh = false
-                synchronized(stateLock) {
-                    if (!isCurrentAuthLocked(epoch, opId)) return@launch
-                    activeAuthOpId = 0L
-                    when (result) {
-                        is PhotosAuthStepResult.TwoFactorChallenge -> {
-                            _uiState.update {
-                                it.copy(
-                                    session = PhotosSessionState.TwoFactorRequired(result.region),
-                                    authError = null,
-                                )
-                            }
-                        }
-
-                        is PhotosAuthStepResult.Authenticated -> {
-                            _uiState.update {
-                                it.copy(
-                                    session = PhotosSessionState.SignedIn(
-                                        region = result.region,
-                                        displayLabel = result.displayLabel,
-                                        isSyntheticFixture = result.isSyntheticFixture,
-                                    ),
-                                    authError = null,
-                                )
-                            }
-                            shouldRefresh = true
-                        }
-
-                        is PhotosAuthStepResult.Failure -> {
-                            _uiState.update {
-                                it.copy(
-                                    session = PhotosSessionState.Disconnected,
-                                    authError = result.errorCode,
-                                )
-                            }
-                        }
-                    }
-                }
-                if (shouldRefresh) {
-                    refreshLibrary()
-                }
+                handleAuthResult(
+                    epoch = epoch,
+                    opId = opId,
+                    fallbackState = PhotosSessionState.Disconnected,
+                    result = result,
+                )
             } catch (cancelled: CancellationException) {
                 synchronized(stateLock) {
                     if (isCurrentAuthLocked(epoch, opId)) {
@@ -278,11 +300,11 @@ class PhotosAppController(
 
     fun submitTwoFactorCode(code: String) {
         val session = _uiState.value.session
-        val region = when (session) {
-            is PhotosSessionState.TwoFactorRequired -> session.region
+        val challenge = when (session) {
+            is PhotosSessionState.TwoFactorRequired -> session
             else -> return
         }
-        if (!backend.isDebugFixtureBackend) {
+        if (!backend.isSignInSupported) {
             _uiState.update {
                 it.copy(
                     session = PhotosSessionState.Disconnected,
@@ -307,56 +329,27 @@ class PhotosAppController(
 
         _uiState.update {
             it.copy(
-                session = PhotosSessionState.VerifyingTwoFactor(region),
+                session = PhotosSessionState.VerifyingTwoFactor(
+                    region = challenge.region,
+                    attemptHandle = challenge.attemptHandle,
+                ),
                 authError = null,
                 statusBanner = null,
             )
         }
 
-        val job = scope.launch {
+        val job = scope.launch(ioDispatcher) {
             try {
-                val result = backend.submitTwoFactorCode(region, trimmed)
-                var shouldRefresh = false
-                synchronized(stateLock) {
-                    if (!isCurrentAuthLocked(epoch, opId)) return@launch
-                    activeAuthOpId = 0L
-                    when (result) {
-                        is PhotosAuthStepResult.Authenticated -> {
-                            _uiState.update {
-                                it.copy(
-                                    session = PhotosSessionState.SignedIn(
-                                        region = result.region,
-                                        displayLabel = result.displayLabel,
-                                        isSyntheticFixture = result.isSyntheticFixture,
-                                    ),
-                                    authError = null,
-                                )
-                            }
-                            shouldRefresh = true
-                        }
-
-                        is PhotosAuthStepResult.TwoFactorChallenge -> {
-                            _uiState.update {
-                                it.copy(
-                                    session = PhotosSessionState.TwoFactorRequired(result.region),
-                                    authError = null,
-                                )
-                            }
-                        }
-
-                        is PhotosAuthStepResult.Failure -> {
-                            _uiState.update {
-                                it.copy(
-                                    session = PhotosSessionState.TwoFactorRequired(region),
-                                    authError = result.errorCode,
-                                )
-                            }
-                        }
-                    }
-                }
-                if (shouldRefresh) {
-                    refreshLibrary()
-                }
+                val result = backend.submitTwoFactorCode(challenge.region, challenge.attemptHandle, trimmed)
+                handleAuthResult(
+                    epoch = epoch,
+                    opId = opId,
+                    fallbackState = PhotosSessionState.TwoFactorRequired(
+                        region = challenge.region,
+                        attemptHandle = challenge.attemptHandle,
+                    ),
+                    result = result,
+                )
             } catch (cancelled: CancellationException) {
                 synchronized(stateLock) {
                     if (isCurrentAuthLocked(epoch, opId)) {
@@ -377,7 +370,10 @@ class PhotosAppController(
                         activeAuthOpId = 0L
                         _uiState.update {
                             it.copy(
-                                session = PhotosSessionState.TwoFactorRequired(region),
+                                session = PhotosSessionState.TwoFactorRequired(
+                                    region = challenge.region,
+                                    attemptHandle = challenge.attemptHandle,
+                                ),
                                 authError = PhotosErrorCode.LoadFailed,
                             )
                         }
@@ -392,9 +388,217 @@ class PhotosAppController(
         }
     }
 
-    fun cancelActiveAuth() {
-        val (jobToCancel, shouldUpdate) = synchronized(stateLock) {
+    private suspend fun handleAuthResult(
+        epoch: Long,
+        opId: Long,
+        fallbackState: PhotosSessionState,
+        result: PhotosAuthStepResult,
+    ) {
+        var shouldRefresh = false
+        var committedToTearDown: Pair<String, Long>? = null
+        var enterCommitUncertain = false
+
+        synchronized(stateLock) {
+            val isCurrent = isCurrentAuthLocked(epoch, opId)
+            if (!isCurrent) {
+                // Commit-point cancellation semantics: if an auth operation already crossed the
+                // irreversible commit point and returned Authenticated or CommittedAfterCancel
+                // after UI cancelled or rotated epoch, never silently drop it — explicitly invoke
+                // owner+generation-scoped signOut + cleanup.
+                when (result) {
+                    is PhotosAuthStepResult.Authenticated -> {
+                        committedToTearDown = result.ownerId to result.generation
+                    }
+
+                    is PhotosAuthStepResult.CommittedAfterCancel -> {
+                        committedToTearDown = result.ownerId to result.generation
+                    }
+
+                    is PhotosAuthStepResult.CommitUncertain -> {
+                        val cur = _uiState.value.session
+                        if (cur !is PhotosSessionState.SignedIn) {
+                            enterCommitUncertain = true
+                        }
+                    }
+
+                    else -> Unit
+                }
+                return@synchronized
+            }
+
+            activeAuthOpId = 0L
+            when (result) {
+                is PhotosAuthStepResult.TwoFactorChallenge -> {
+                    _uiState.update {
+                        it.copy(
+                            session = PhotosSessionState.TwoFactorRequired(
+                                region = result.region,
+                                attemptHandle = result.attemptHandle,
+                            ),
+                            authError = null,
+                        )
+                    }
+                }
+
+                is PhotosAuthStepResult.Authenticated -> {
+                    _uiState.update {
+                        it.copy(
+                            session = PhotosSessionState.SignedIn(
+                                region = result.region,
+                                ownerId = result.ownerId,
+                                generation = result.generation,
+                                displayLabel = result.displayLabel,
+                                isSyntheticFixture = result.isSyntheticFixture,
+                            ),
+                            authError = null,
+                        )
+                    }
+                    shouldRefresh = true
+                }
+
+                is PhotosAuthStepResult.CommittedAfterCancel -> {
+                    // Explicit BridgeResult.CommittedAfterCancel: user/bridge cancellation raced
+                    // with commit; fail closed by explicitly clearing/logging out the committed
+                    // session rather than silently dropping it.
+                    sessionEpoch += 1L
+                    committedToTearDown = result.ownerId to result.generation
+                    _uiState.update {
+                        it.copy(
+                            session = PhotosSessionState.LoggingOut,
+                            library = PhotosLibraryState.Disconnected,
+                            authError = null,
+                            statusBanner = PhotosStatusBanner.Cancelled,
+                        )
+                    }
+                }
+
+                is PhotosAuthStepResult.CommitUncertain -> {
+                    enterCommitUncertain = true
+                }
+
+                is PhotosAuthStepResult.Failure -> {
+                    val nextSession = if (result.errorCode == PhotosErrorCode.StaleAuthAttempt ||
+                        result.errorCode == PhotosErrorCode.SessionExpired
+                    ) {
+                        PhotosSessionState.Disconnected
+                    } else {
+                        fallbackState
+                    }
+                    _uiState.update {
+                        it.copy(
+                            session = nextSession,
+                            authError = result.errorCode,
+                        )
+                    }
+                }
+            }
+        }
+
+        if (committedToTearDown != null) {
+            val (ownerId, generation) = committedToTearDown!!
+            tearDownCancelledCommit(committedOwnerId = ownerId, committedGeneration = generation)
+            return
+        }
+        if (enterCommitUncertain) {
+            transitionToCommitUncertain()
+            return
+        }
+        if (shouldRefresh) {
+            refreshLibrary()
+        }
+    }
+
+    private suspend fun tearDownCancelledCommit(
+        committedOwnerId: String,
+        committedGeneration: Long,
+    ) {
+        withContext(NonCancellable + ioDispatcher) {
+            runCatching {
+                backend.signOut(
+                    expectedOwnerId = committedOwnerId,
+                    expectedGeneration = committedGeneration,
+                )
+            }
             val currentSession = _uiState.value.session
+            // Only clear local cache and transition Disconnected/CleanupPending if no newer active session owns it.
+            if (currentSession !is PhotosSessionState.SignedIn) {
+                val artifactOutcome = runCatching { backend.clearPreviousSessionArtifacts() }
+                    .getOrElse { PhotosCleanupOutcome.Uncertain }
+                val cacheClean = cache.clearAll() &&
+                    cache.stats().fileCount == 0 &&
+                    cache.orphanTempFileCount() == 0
+                val stats = cache.stats()
+                synchronized(stateLock) {
+                    if (_uiState.value.session !is PhotosSessionState.SignedIn) {
+                        if (artifactOutcome != PhotosCleanupOutcome.ConfirmedClean || !cacheClean) {
+                            _uiState.update {
+                                it.copy(
+                                    session = PhotosSessionState.CleanupPending(
+                                        reason = PhotosCleanupReason.LogoutCleanupFailed,
+                                    ),
+                                    library = PhotosLibraryState.Disconnected,
+                                    authError = PhotosErrorCode.CleanupFailed,
+                                    cacheStats = stats,
+                                )
+                            }
+                        } else {
+                            _uiState.update {
+                                it.copy(
+                                    session = PhotosSessionState.Disconnected,
+                                    library = PhotosLibraryState.Disconnected,
+                                    cacheStats = stats,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun transitionToCommitUncertain() {
+        val jobsToCancel = synchronized(stateLock) {
+            sessionEpoch += 1L
+            activeAuthOpId = 0L
+            activeLoadOpId = 0L
+            val toCancel = listOfNotNull(activeLoadJob, activeAuthJob)
+            activeLoadJob = null
+            activeAuthJob = null
+            toCancel
+        }
+        jobsToCancel.forEach { it.cancel() }
+
+        val stats = withContext(NonCancellable + ioDispatcher) {
+            cache.clearAll()
+            cache.stats()
+        }
+        synchronized(stateLock) {
+            _uiState.update {
+                it.copy(
+                    session = PhotosSessionState.CleanupPending(
+                        reason = PhotosCleanupReason.CommitUncertain,
+                    ),
+                    library = PhotosLibraryState.Disconnected,
+                    selectedMediaIds = emptySet(),
+                    selectionMode = false,
+                    activeAlbumId = null,
+                    viewer = null,
+                    authError = PhotosErrorCode.CommitUncertain,
+                    cacheStats = stats,
+                    statusBanner = null,
+                )
+            }
+        }
+    }
+
+    fun cancelActiveAuth() {
+        val (jobToCancel, shouldUpdate, pendingAttemptHandle) = synchronized(stateLock) {
+            val currentSession = _uiState.value.session
+            val attemptHandle = when (currentSession) {
+                is PhotosSessionState.TwoFactorRequired -> currentSession.attemptHandle
+                is PhotosSessionState.VerifyingTwoFactor -> currentSession.attemptHandle
+                else -> null
+            }
             val isCancellableState = currentSession is PhotosSessionState.Authenticating ||
                 currentSession is PhotosSessionState.TwoFactorRequired ||
                 currentSession is PhotosSessionState.VerifyingTwoFactor
@@ -404,12 +608,20 @@ class PhotosAppController(
             if (isCancellableState) {
                 sessionEpoch += 1L
             }
-            job to (isCancellableState || job?.isActive == true)
+            Triple(job, isCancellableState || job?.isActive == true, attemptHandle)
         }
         jobToCancel?.cancel()
+        if (pendingAttemptHandle != null) {
+            scope.launch {
+                withContext(ioDispatcher) {
+                    runCatching { backend.cancelSignIn(pendingAttemptHandle) }
+                }
+            }
+        }
         if (shouldUpdate) {
             _uiState.update { current ->
-                if (current.session is PhotosSessionState.LoggingOut ||
+                if (current.session is PhotosSessionState.Initializing ||
+                    current.session is PhotosSessionState.LoggingOut ||
                     current.session is PhotosSessionState.CleanupPending
                 ) {
                     current
@@ -436,32 +648,36 @@ class PhotosAppController(
 
     fun confirmLogout() {
         val currentSession = _uiState.value.session
-        if (currentSession is PhotosSessionState.LoggingOut) return
+        if (currentSession is PhotosSessionState.LoggingOut ||
+            currentSession is PhotosSessionState.Initializing
+        ) {
+            return
+        }
         if (currentSession is PhotosSessionState.CleanupPending) {
             retryLogoutCleanup()
             return
         }
 
+        val signedIn = currentSession as? PhotosSessionState.SignedIn
+        val currentOwnerId = signedIn?.ownerId
+        val currentGeneration = signedIn?.generation
         val (epoch, logoutOpId, jobsToCancel) = synchronized(stateLock) {
             sessionEpoch += 1L
             activeAuthOpId = 0L
             activeLoadOpId = 0L
-            activeExportOpId = 0L
             val newLogoutOpId = ++nextOpId
             activeLogoutOpId = newLogoutOpId
 
-            val toCancel = listOfNotNull(activeLoadJob, activeAuthJob, activeExportJob, activeLogoutJob)
+            val toCancel = listOfNotNull(activeLoadJob, activeAuthJob, activeLogoutJob)
             activeLoadJob = null
             activeAuthJob = null
-            activeExportJob = null
             activeLogoutJob = null
             Triple(sessionEpoch, newLogoutOpId, toCancel)
         }
         jobsToCancel.forEach { it.cancel() }
 
-        // Fail-closed immediately: wipe local cache and transition to explicit LoggingOut before
-        // suspending on backend.signOut() so login and authenticated ops are blocked until teardown.
-        cache.clearAll()
+        // Fail-closed immediately on UI state without blocking the UI thread; perform all cache
+        // and storage cleanup on ioDispatcher before leaving LoggingOut.
         _uiState.update {
             it.copy(
                 session = PhotosSessionState.LoggingOut,
@@ -472,34 +688,47 @@ class PhotosAppController(
                 viewer = null,
                 authError = null,
                 showLogoutDialog = false,
-                cacheStats = cache.stats(),
                 statusBanner = null,
             )
         }
 
         val job = scope.launch {
+            withContext(ioDispatcher) {
+                cache.clearAll()
+                val wipedStats = cache.stats()
+                synchronized(stateLock) {
+                    if (isCurrentLogoutLocked(epoch, logoutOpId)) {
+                        _uiState.update { it.copy(cacheStats = wipedStats) }
+                    }
+                }
+            }
+
             try {
-                backend.signOut()
+                withContext(ioDispatcher) {
+                    backend.signOut(
+                        expectedOwnerId = currentOwnerId,
+                        expectedGeneration = currentGeneration,
+                    )
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Throwable) {
                 // Fail-closed: proceed to mandatory local cleanup verification even if backend signOut fails.
             }
 
-            // Re-run cleanup after backend.signOut() to remove any files/artifacts written during
-            // teardown and verify both session artifacts and sandbox cache are genuinely clean.
-            val artifactOutcome = runCatching { backend.clearPreviousSessionArtifacts() }
-                .getOrElse { PhotosCleanupOutcome.Uncertain }
-            val cacheClean = cache.clearAll() &&
-                cache.stats().fileCount == 0 &&
-                cache.orphanTempFileCount() == 0
-            val cleanupSucceeded = artifactOutcome == PhotosCleanupOutcome.ConfirmedClean && cacheClean
+            val (cleanupSucceeded, finalStats) = withContext(ioDispatcher) {
+                val artifactOutcome = runCatching { backend.clearPreviousSessionArtifacts() }
+                    .getOrElse { PhotosCleanupOutcome.Uncertain }
+                val cacheClean = cache.clearAll() &&
+                    cache.stats().fileCount == 0 &&
+                    cache.orphanTempFileCount() == 0
+                (artifactOutcome == PhotosCleanupOutcome.ConfirmedClean && cacheClean) to cache.stats()
+            }
 
             synchronized(stateLock) {
                 if (!isCurrentLogoutLocked(epoch, logoutOpId)) return@launch
                 activeLogoutOpId = 0L
                 activeLogoutJob = null
-                val finalStats = cache.stats()
                 if (cleanupSucceeded) {
                     _uiState.update {
                         it.copy(
@@ -531,52 +760,67 @@ class PhotosAppController(
     }
 
     /**
-     * Retries cleanup when cold start or a prior logout left [PhotosSessionState.CleanupPending].
-     * Transitions to normal [PhotosSessionState.Disconnected] only when both previous session
-     * artifacts and local sandbox cache are confirmed clean.
+     * Retries cleanup off the UI thread when cold start, commit uncertainty, or a prior logout
+     * left [PhotosSessionState.CleanupPending]. Transitions to [PhotosSessionState.Disconnected]
+     * only when both previous session artifacts and local sandbox cache are confirmed clean.
      */
     fun retryLogoutCleanup() {
         val pending = _uiState.value.session as? PhotosSessionState.CleanupPending ?: return
-        val artifactOutcome = runCatching { backend.clearPreviousSessionArtifacts() }
-            .getOrElse { PhotosCleanupOutcome.Uncertain }
-        val cacheClean = cache.clearAll() &&
-            cache.stats().fileCount == 0 &&
-            cache.orphanTempFileCount() == 0
-        val cleanupSucceeded = artifactOutcome == PhotosCleanupOutcome.ConfirmedClean && cacheClean
-        val stats = cache.stats()
-        synchronized(stateLock) {
-            if (_uiState.value.session !is PhotosSessionState.CleanupPending) return
-            if (cleanupSucceeded) {
-                sessionEpoch += 1L
-                _uiState.update {
-                    it.copy(
-                        session = PhotosSessionState.Disconnected,
-                        library = PhotosLibraryState.Disconnected,
-                        authError = null,
-                        cacheStats = stats,
-                        statusBanner = PhotosStatusBanner.CacheCleared,
-                    )
-                }
-            } else {
-                val nextReason = when {
-                    artifactOutcome == PhotosCleanupOutcome.Uncertain ->
-                        PhotosCleanupReason.StartupStorageUncertain
+        val (epoch, cleanupOpId) = synchronized(stateLock) {
+            if (activeCleanupOpId != 0L) return
+            val opId = ++nextOpId
+            activeCleanupOpId = opId
+            sessionEpoch to opId
+        }
 
-                    else -> pending.reason
-                }
-                val nextError = if (nextReason == PhotosCleanupReason.StartupStorageUncertain) {
-                    PhotosErrorCode.StartupStorageUncertain
+        val job = scope.launch {
+            val (artifactOutcome, cacheClean, stats) = withContext(ioDispatcher) {
+                val outcome = runCatching { backend.clearPreviousSessionArtifacts() }
+                    .getOrElse { PhotosCleanupOutcome.Uncertain }
+                val clean = cache.clearAll() &&
+                    cache.stats().fileCount == 0 &&
+                    cache.orphanTempFileCount() == 0
+                Triple(outcome, clean, cache.stats())
+            }
+            val cleanupSucceeded = artifactOutcome == PhotosCleanupOutcome.ConfirmedClean && cacheClean
+
+            synchronized(stateLock) {
+                if (epoch != sessionEpoch || cleanupOpId != activeCleanupOpId) return@launch
+                activeCleanupOpId = 0L
+                activeCleanupJob = null
+                if (_uiState.value.session !is PhotosSessionState.CleanupPending) return@launch
+                if (cleanupSucceeded) {
+                    sessionEpoch += 1L
+                    _uiState.update {
+                        it.copy(
+                            session = PhotosSessionState.Disconnected,
+                            library = PhotosLibraryState.Disconnected,
+                            authError = null,
+                            cacheStats = stats,
+                            statusBanner = PhotosStatusBanner.CacheCleared,
+                        )
+                    }
                 } else {
-                    PhotosErrorCode.CleanupFailed
+                    val nextReason = when {
+                        artifactOutcome == PhotosCleanupOutcome.Uncertain ->
+                            PhotosCleanupReason.StartupStorageUncertain
+
+                        else -> pending.reason
+                    }
+                    _uiState.update {
+                        it.copy(
+                            session = PhotosSessionState.CleanupPending(reason = nextReason),
+                            library = PhotosLibraryState.Disconnected,
+                            authError = cleanupErrorForReason(nextReason),
+                            cacheStats = stats,
+                        )
+                    }
                 }
-                _uiState.update {
-                    it.copy(
-                        session = PhotosSessionState.CleanupPending(reason = nextReason),
-                        library = PhotosLibraryState.Disconnected,
-                        authError = nextError,
-                        cacheStats = stats,
-                    )
-                }
+            }
+        }
+        synchronized(stateLock) {
+            if (epoch == sessionEpoch && cleanupOpId == activeCleanupOpId) {
+                activeCleanupJob = job
             }
         }
     }
@@ -588,6 +832,8 @@ class PhotosAppController(
             return
         }
 
+        val expectedOwnerId = session.ownerId
+        val expectedGeneration = session.generation
         val (epoch, opId, jobToCancel) = synchronized(stateLock) {
             val newOpId = ++nextOpId
             activeLoadOpId = newOpId
@@ -605,53 +851,145 @@ class PhotosAppController(
 
         val job = scope.launch {
             try {
-                val result = backend.loadLibrary(
-                    region = session.region,
-                    onProgress = { progress ->
-                        synchronized(stateLock) {
-                            if (!isCurrentLoadLocked(epoch, opId)) return@synchronized
-                            _uiState.update { current ->
-                                if (current.library is PhotosLibraryState.Loading) {
-                                    current.copy(library = PhotosLibraryState.Loading(progress = progress))
-                                } else {
-                                    current
+                val result = withContext(ioDispatcher) {
+                    backend.loadLibrary(
+                        region = session.region,
+                        expectedOwnerId = expectedOwnerId,
+                        expectedGeneration = expectedGeneration,
+                        onProgress = { progress ->
+                            synchronized(stateLock) {
+                                if (!isCurrentLoadLocked(epoch, opId, expectedOwnerId, expectedGeneration)) {
+                                    return@synchronized
+                                }
+                                _uiState.update { current ->
+                                    if (current.library is PhotosLibraryState.Loading) {
+                                        current.copy(library = PhotosLibraryState.Loading(progress = progress))
+                                    } else {
+                                        current
+                                    }
                                 }
                             }
-                        }
-                    },
-                )
+                        },
+                    )
+                }
 
+                if (result is PhotosLibraryLoadResult.CommitUncertain) {
+                    val isCurrent = synchronized(stateLock) {
+                        isCurrentLoadLocked(epoch, opId, expectedOwnerId, expectedGeneration)
+                    }
+                    if (isCurrent) {
+                        transitionToCommitUncertain()
+                    }
+                    return@launch
+                }
+
+                if (result is PhotosLibraryLoadResult.SessionExpired) {
+                    val isCurrent = synchronized(stateLock) {
+                        if (!isCurrentLoadLocked(epoch, opId, expectedOwnerId, expectedGeneration)) {
+                            false
+                        } else {
+                            sessionEpoch += 1L
+                            activeLoadOpId = 0L
+                            true
+                        }
+                    }
+                    if (isCurrent) {
+                        val (cacheClean, stats) = withContext(NonCancellable + ioDispatcher) {
+                            val clean = cache.clearAll() &&
+                                cache.stats().fileCount == 0 &&
+                                cache.orphanTempFileCount() == 0
+                            clean to cache.stats()
+                        }
+                        _uiState.update {
+                            it.copy(
+                                session = if (cacheClean) {
+                                    PhotosSessionState.Disconnected
+                                } else {
+                                    PhotosSessionState.CleanupPending(PhotosCleanupReason.LogoutCleanupFailed)
+                                },
+                                library = PhotosLibraryState.Disconnected,
+                                selectedMediaIds = emptySet(),
+                                selectionMode = false,
+                                activeAlbumId = null,
+                                viewer = null,
+                                authError = if (cacheClean) {
+                                    PhotosErrorCode.SessionExpired
+                                } else {
+                                    PhotosErrorCode.CleanupFailed
+                                },
+                                cacheStats = stats,
+                            )
+                        }
+                    }
+                    return@launch
+                }
+
+                val hydratedPair = withContext(ioDispatcher) {
+                    val hydrated = when (result) {
+                        is PhotosLibraryLoadResult.Success ->
+                            if (result.ownerId == expectedOwnerId && result.generation == expectedGeneration) {
+                                result.snapshot.withCacheFlags(cache)
+                            } else {
+                                null
+                            }
+
+                        is PhotosLibraryLoadResult.Offline ->
+                            if (result.ownerId == expectedOwnerId && result.generation == expectedGeneration) {
+                                result.cachedSnapshot?.withCacheFlags(cache)
+                            } else {
+                                null
+                            }
+
+                        else -> null
+                    }
+                    hydrated to cache.stats()
+                }
+
+                var shouldWipeStaleCache = false
                 synchronized(stateLock) {
-                    if (!isCurrentLoadLocked(epoch, opId)) {
-                        // Guarded cleanup: if a stale backend wrote cache entries after teardown,
-                        // wipe them when the app is disconnected/pending cleanup and never publish.
+                    if (!isCurrentLoadLocked(epoch, opId, expectedOwnerId, expectedGeneration)) {
                         val curSession = _uiState.value.session
                         if (curSession is PhotosSessionState.Disconnected ||
                             curSession is PhotosSessionState.CleanupPending
                         ) {
-                            cache.clearAll()
+                            shouldWipeStaleCache = true
                         }
-                        return@launch
+                        return@synchronized
                     }
+                    if (result is PhotosLibraryLoadResult.StaleGeneration ||
+                        (result is PhotosLibraryLoadResult.Success &&
+                            (result.ownerId != expectedOwnerId || result.generation != expectedGeneration)) ||
+                        (result is PhotosLibraryLoadResult.Offline &&
+                            (result.ownerId != expectedOwnerId || result.generation != expectedGeneration))
+                    ) {
+                        activeLoadOpId = 0L
+                        return@synchronized
+                    }
+
                     activeLoadOpId = 0L
-                    val updatedStats = cache.stats()
+                    val (hydratedSnapshot, updatedStats) = hydratedPair
                     _uiState.update { current ->
                         val nextLibrary = when (result) {
                             is PhotosLibraryLoadResult.Disconnected -> PhotosLibraryState.Disconnected
                             is PhotosLibraryLoadResult.Empty -> PhotosLibraryState.Empty
                             is PhotosLibraryLoadResult.Offline -> PhotosLibraryState.Offline(
-                                cachedSnapshot = result.cachedSnapshot?.withCacheFlags(cache),
+                                cachedSnapshot = hydratedSnapshot,
                             )
 
                             is PhotosLibraryLoadResult.Failure -> PhotosLibraryState.Error(result.errorCode)
                             is PhotosLibraryLoadResult.Success -> {
-                                val hydrated = result.snapshot.withCacheFlags(cache)
-                                if (hydrated.items.isEmpty() && hydrated.albums.isEmpty()) {
+                                val snap = hydratedSnapshot
+                                if (snap == null || (snap.items.isEmpty() && snap.albums.isEmpty())) {
                                     PhotosLibraryState.Empty
                                 } else {
-                                    PhotosLibraryState.Ready(hydrated)
+                                    PhotosLibraryState.Ready(snap)
                                 }
                             }
+
+                            is PhotosLibraryLoadResult.SessionExpired,
+                            is PhotosLibraryLoadResult.StaleGeneration,
+                            is PhotosLibraryLoadResult.CommitUncertain,
+                            -> current.library
                         }
                         current.copy(
                             library = nextLibrary,
@@ -659,9 +997,14 @@ class PhotosAppController(
                         )
                     }
                 }
+                if (shouldWipeStaleCache) {
+                    withContext(NonCancellable + ioDispatcher) {
+                        cache.clearAll()
+                    }
+                }
             } catch (cancelled: CancellationException) {
                 synchronized(stateLock) {
-                    if (isCurrentLoadLocked(epoch, opId)) {
+                    if (isCurrentLoadLocked(epoch, opId, expectedOwnerId, expectedGeneration)) {
                         activeLoadOpId = 0L
                         _uiState.update { current ->
                             current.copy(
@@ -674,7 +1017,7 @@ class PhotosAppController(
                 throw cancelled
             } catch (_: Throwable) {
                 synchronized(stateLock) {
-                    if (isCurrentLoadLocked(epoch, opId)) {
+                    if (isCurrentLoadLocked(epoch, opId, expectedOwnerId, expectedGeneration)) {
                         activeLoadOpId = 0L
                         _uiState.update { current ->
                             current.copy(library = PhotosLibraryState.Error(PhotosErrorCode.LoadFailed))
@@ -684,7 +1027,7 @@ class PhotosAppController(
             }
         }
         synchronized(stateLock) {
-            if (isCurrentLoadLocked(epoch, opId)) {
+            if (isCurrentLoadLocked(epoch, opId, expectedOwnerId, expectedGeneration)) {
                 activeLoadJob = job
             }
         }
@@ -827,85 +1170,7 @@ class PhotosAppController(
     }
 
     fun closeViewer() {
-        val jobToCancel = synchronized(stateLock) {
-            val job = activeExportJob
-            activeExportJob = null
-            activeExportOpId = 0L
-            job
-        }
-        jobToCancel?.cancel()
         _uiState.update { it.copy(viewer = null) }
-    }
-
-    fun runExport(exportBlock: suspend () -> PhotosExportOutcome) {
-        if (_uiState.value.session !is PhotosSessionState.SignedIn) return
-
-        val (epoch, opId, jobToCancel) = synchronized(stateLock) {
-            val newOpId = ++nextOpId
-            activeExportOpId = newOpId
-            val previousExport = activeExportJob
-            Triple(sessionEpoch, newOpId, previousExport)
-        }
-        jobToCancel?.cancel()
-
-        _uiState.update { current ->
-            current.copy(
-                viewer = current.viewer?.copy(isExporting = true),
-                statusBanner = null,
-            )
-        }
-
-        val job = scope.launch {
-            try {
-                val outcome = exportBlock()
-                synchronized(stateLock) {
-                    if (!isCurrentExportLocked(epoch, opId)) return@launch
-                    activeExportOpId = 0L
-                    val banner = when (outcome) {
-                        PhotosExportOutcome.Success -> PhotosStatusBanner.ExportSuccess
-                        PhotosExportOutcome.Cancelled -> PhotosStatusBanner.ExportCancelled
-                        PhotosExportOutcome.NotCached -> PhotosStatusBanner.ExportNotCached
-                        PhotosExportOutcome.Failed -> PhotosStatusBanner.ExportFailed
-                    }
-                    _uiState.update { current ->
-                        current.copy(
-                            viewer = current.viewer?.copy(isExporting = false),
-                            statusBanner = banner,
-                        )
-                    }
-                }
-            } catch (cancelled: CancellationException) {
-                synchronized(stateLock) {
-                    if (isCurrentExportLocked(epoch, opId)) {
-                        activeExportOpId = 0L
-                        _uiState.update { current ->
-                            current.copy(
-                                viewer = current.viewer?.copy(isExporting = false),
-                                statusBanner = PhotosStatusBanner.ExportCancelled,
-                            )
-                        }
-                    }
-                }
-                throw cancelled
-            } catch (_: Throwable) {
-                synchronized(stateLock) {
-                    if (isCurrentExportLocked(epoch, opId)) {
-                        activeExportOpId = 0L
-                        _uiState.update { current ->
-                            current.copy(
-                                viewer = current.viewer?.copy(isExporting = false),
-                                statusBanner = PhotosStatusBanner.ExportFailed,
-                            )
-                        }
-                    }
-                }
-            }
-        }
-        synchronized(stateLock) {
-            if (isCurrentExportLocked(epoch, opId)) {
-                activeExportJob = job
-            }
-        }
     }
 
     fun requestClearCache() {
@@ -917,21 +1182,29 @@ class PhotosAppController(
     }
 
     fun confirmClearCache() {
-        val cleared = cache.clearAll()
-        val updatedStats = cache.stats()
-        _uiState.update { current ->
-            val nextLibrary = when (val lib = current.library) {
-                is PhotosLibraryState.Ready -> PhotosLibraryState.Ready(lib.snapshot.withCacheFlags(cache))
-                is PhotosLibraryState.Offline -> PhotosLibraryState.Offline(lib.cachedSnapshot?.withCacheFlags(cache))
-                else -> lib
+        _uiState.update { it.copy(showClearCacheDialog = false) }
+        scope.launch {
+            val (cleared, updatedStats) = withContext(ioDispatcher) {
+                val ok = cache.clearAll()
+                ok to cache.stats()
             }
-            current.copy(
-                library = nextLibrary,
-                cacheStats = updatedStats,
-                showClearCacheDialog = false,
-                authError = if (cleared) current.authError else PhotosErrorCode.CleanupFailed,
-                statusBanner = if (cleared) PhotosStatusBanner.CacheCleared else null,
-            )
+            val currentLib = _uiState.value.library
+            val updatedLib = withContext(ioDispatcher) {
+                when (currentLib) {
+                    is PhotosLibraryState.Ready -> PhotosLibraryState.Ready(currentLib.snapshot.withCacheFlags(cache))
+                    is PhotosLibraryState.Offline -> PhotosLibraryState.Offline(currentLib.cachedSnapshot?.withCacheFlags(cache))
+                    else -> currentLib
+                }
+            }
+            _uiState.update { current ->
+                val libToApply = if (current.library::class == currentLib::class) updatedLib else current.library
+                current.copy(
+                    library = libToApply,
+                    cacheStats = updatedStats,
+                    authError = if (cleared) current.authError else PhotosErrorCode.CleanupFailed,
+                    statusBanner = if (cleared) PhotosStatusBanner.CacheCleared else null,
+                )
+            }
         }
     }
 
@@ -939,49 +1212,62 @@ class PhotosAppController(
         return epoch == sessionEpoch && opId != 0L && opId == activeAuthOpId
     }
 
-    private fun isCurrentLoadLocked(epoch: Long, opId: Long): Boolean {
+    private fun isCurrentLoadLocked(
+        epoch: Long,
+        opId: Long,
+        expectedOwnerId: String,
+        expectedGeneration: Long,
+    ): Boolean {
+        val session = _uiState.value.session
         return epoch == sessionEpoch &&
             opId != 0L &&
             opId == activeLoadOpId &&
-            _uiState.value.session is PhotosSessionState.SignedIn
-    }
-
-    private fun isCurrentExportLocked(epoch: Long, opId: Long): Boolean {
-        return epoch == sessionEpoch &&
-            opId != 0L &&
-            opId == activeExportOpId &&
-            _uiState.value.session is PhotosSessionState.SignedIn
+            session is PhotosSessionState.SignedIn &&
+            session.ownerId == expectedOwnerId &&
+            session.generation == expectedGeneration
     }
 
     private fun isCurrentLogoutLocked(epoch: Long, opId: Long): Boolean {
         return epoch == sessionEpoch && opId != 0L && opId == activeLogoutOpId
     }
 
+    private data class ColdStartEvaluation(
+        val session: PhotosSessionState,
+        val authError: PhotosErrorCode?,
+        val cacheStats: app.acloudroid.suite.photos.model.PhotosCacheStats,
+    )
+
     companion object {
+        private fun cleanupErrorForReason(reason: PhotosCleanupReason): PhotosErrorCode = when (reason) {
+            PhotosCleanupReason.StartupStorageUncertain -> PhotosErrorCode.StartupStorageUncertain
+            PhotosCleanupReason.CommitUncertain -> PhotosErrorCode.CommitUncertain
+            PhotosCleanupReason.StartupCleanupFailed,
+            PhotosCleanupReason.LogoutCleanupFailed,
+            -> PhotosErrorCode.CleanupFailed
+        }
+
         /**
-         * Temporary first-test-APK cold-start policy:
+         * First-APK cold-start policy (runs off the UI thread on [ioDispatcher]):
          * - Never auto-restores an Apple session.
          * - Requires confirmed cleanup of previous ciphertext/key/cache before explicit sign-in.
          * - Enters fail-closed [PhotosSessionState.CleanupPending] if storage state is uncertain
          *   or cleanup fails, blocking sign-in and data access until retry succeeds.
          */
-        private fun evaluateColdStartState(
+        private fun evaluateColdStartOnIo(
             backend: PhotosBackendGateway,
             cache: PhotosSandboxCache,
-        ): PhotosUiState {
+        ): ColdStartEvaluation {
             val storageState = runCatching { backend.inspectStartupStorageState() }
                 .getOrElse { PhotosStartupStorageState.Uncertain }
             val hasLeftoverCache = cache.stats().fileCount > 0 || cache.orphanTempFileCount() > 0
 
             if (storageState == PhotosStartupStorageState.Uncertain) {
-                return PhotosUiState(
+                return ColdStartEvaluation(
                     session = PhotosSessionState.CleanupPending(
                         reason = PhotosCleanupReason.StartupStorageUncertain,
                     ),
-                    library = PhotosLibraryState.Disconnected,
                     authError = PhotosErrorCode.StartupStorageUncertain,
                     cacheStats = cache.stats(),
-                    isDebugFixtureBackend = backend.isDebugFixtureBackend,
                 )
             }
 
@@ -997,26 +1283,18 @@ class PhotosAppController(
                     } else {
                         PhotosCleanupReason.StartupCleanupFailed
                     }
-                    val error = if (reason == PhotosCleanupReason.StartupStorageUncertain) {
-                        PhotosErrorCode.StartupStorageUncertain
-                    } else {
-                        PhotosErrorCode.CleanupFailed
-                    }
-                    return PhotosUiState(
+                    return ColdStartEvaluation(
                         session = PhotosSessionState.CleanupPending(reason = reason),
-                        library = PhotosLibraryState.Disconnected,
-                        authError = error,
+                        authError = cleanupErrorForReason(reason),
                         cacheStats = cache.stats(),
-                        isDebugFixtureBackend = backend.isDebugFixtureBackend,
                     )
                 }
             }
 
-            return PhotosUiState(
+            return ColdStartEvaluation(
                 session = PhotosSessionState.Disconnected,
-                library = PhotosLibraryState.Disconnected,
+                authError = null,
                 cacheStats = cache.stats(),
-                isDebugFixtureBackend = backend.isDebugFixtureBackend,
             )
         }
 

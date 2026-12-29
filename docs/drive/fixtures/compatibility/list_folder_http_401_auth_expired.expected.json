@@ -1,0 +1,7 @@
+{
+  "schema_version": "1.0.0",
+  "case_id": "list_folder_http_401_auth_expired",
+  "status": "error",
+  "http_status": 401,
+  "error_code": "AUTH_EXPIRED"
+}

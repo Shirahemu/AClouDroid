@@ -1,13 +1,19 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/icloud-drive",
+    "crates/icloud-calendar",
+    "crates/icloud-reminders",
     "crates/icloud-types",
+    "crates/icloud-contacts",
     "crates/icloud-policy",
     "crates/icloud-transport",
     "crates/icloud-session",
     "crates/icloud-auth",
+    "crates/icloud-notes",
     "crates/icloud-photos",
     "crates/icloud-photos-facade",
+    "crates/icloud-jni",
 ]
 
 [workspace.package]

@@ -1,0 +1,30 @@
+{
+  "schema_version": "1.0.0",
+  "case_id": "list_folder_missing_metadata",
+  "status": "ok",
+  "http_status": 200,
+  "page": {
+    "folder_id": "FOLDER::com.apple.CloudDocs::SYNTH-SPARSE-0001",
+    "scope": {
+      "service": "drive",
+      "region": "Global"
+    },
+    "folder_version": null,
+    "next_cursor": null,
+    "items": [
+      {
+        "id": "FILE::com.apple.CloudDocs::SYNTH-SPARSE-FILE",
+        "parent_id": "FOLDER::com.apple.CloudDocs::SYNTH-SPARSE-0001",
+        "kind": "file",
+        "is_app_library": false,
+        "display_name": "minimal",
+        "display_name_is_filesystem_path": false,
+        "size_bytes": null,
+        "mime_type": "application/octet-stream",
+        "mtime_iso8601": null,
+        "version": null,
+        "direct_children_count": null
+      }
+    ]
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "schema_version": "1.0.0",
+  "case_id": "policy_region_mismatch_cn_on_global",
+  "status": "policy_violation",
+  "http_status": 0,
+  "error_code": "POLICY_VIOLATION",
+  "policy_violation": "WrongRegion"
+}

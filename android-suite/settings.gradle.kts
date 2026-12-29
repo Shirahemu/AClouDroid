@@ -16,4 +16,10 @@ dependencyResolutionManagement {
 rootProject.name = "acloudroid-android-suite"
 include(":design")
 include(":secure-storage")
+include(":jni-bridge")
 include(":photos")
+include(":notes")
+include(":calendar")
+include(":contacts")
+include(":reminders")
+include(":drive")

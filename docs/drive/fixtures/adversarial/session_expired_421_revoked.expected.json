@@ -1,0 +1,7 @@
+{
+  "schema_version": "1.0.0",
+  "case_id": "session_expired_421_revoked",
+  "status": "error",
+  "http_status": 421,
+  "error_code": "AUTH_EXPIRED"
+}

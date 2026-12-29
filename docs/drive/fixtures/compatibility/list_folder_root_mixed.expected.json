@@ -1,0 +1,56 @@
+{
+  "schema_version": "1.0.0",
+  "case_id": "list_folder_root_mixed",
+  "status": "ok",
+  "http_status": 200,
+  "page": {
+    "folder_id": "FOLDER::com.apple.CloudDocs::root",
+    "scope": {
+      "service": "drive",
+      "region": "Global"
+    },
+    "folder_version": "synth-root-v1",
+    "next_cursor": null,
+    "items": [
+      {
+        "id": "FILE::com.apple.CloudDocs::SYNTH-FILE-0001",
+        "parent_id": "FOLDER::com.apple.CloudDocs::root",
+        "kind": "file",
+        "is_app_library": false,
+        "display_name": "Quarterly.pdf",
+        "display_name_is_filesystem_path": false,
+        "size_bytes": 2540192,
+        "mime_type": "application/pdf",
+        "mtime_iso8601": "2026-04-06T13:25:03Z",
+        "version": "gqp::gm9",
+        "direct_children_count": null
+      },
+      {
+        "id": "FOLDER::com.apple.CloudDocs::SYNTH-FOLDER-0001",
+        "parent_id": "FOLDER::com.apple.CloudDocs::root",
+        "kind": "fldr",
+        "is_app_library": false,
+        "display_name": "Documents",
+        "display_name_is_filesystem_path": false,
+        "size_bytes": null,
+        "mime_type": null,
+        "mtime_iso8601": null,
+        "version": "npq",
+        "direct_children_count": 2
+      },
+      {
+        "id": "FOLDER::com.apple.Keynote::documents",
+        "parent_id": "FOLDER::com.apple.CloudDocs::root",
+        "kind": "fldr",
+        "is_app_library": true,
+        "display_name": "Keynote",
+        "display_name_is_filesystem_path": false,
+        "size_bytes": null,
+        "mime_type": null,
+        "mtime_iso8601": null,
+        "version": "b6",
+        "direct_children_count": null
+      }
+    ]
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "schema_version": "1.0.0",
+  "case_id": "retrieve_item_details_folder",
+  "status": "ok",
+  "http_status": 200,
+  "item": {
+    "id": "FOLDER::com.apple.CloudDocs::SYNTH-FOLDER-0001",
+    "parent_id": "FOLDER::com.apple.CloudDocs::root",
+    "kind": "fldr",
+    "is_app_library": false,
+    "display_name": "Documents",
+    "display_name_is_filesystem_path": false,
+    "size_bytes": null,
+    "mime_type": null,
+    "mtime_iso8601": null,
+    "version": "hnz",
+    "direct_children_count": 19
+  }
+}

@@ -1,0 +1,186 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="drive_app_name">AClouDroid Drive</string>
+    <string name="drive_root_folder_name">Drive</string>
+
+    <!-- Navigation -->
+    <string name="drive_nav_files">Files</string>
+    <string name="drive_nav_files_cd">Browse Drive files and folders</string>
+    <string name="drive_nav_account">Account</string>
+    <string name="drive_nav_account_cd">Account, consent, and appearance settings</string>
+
+    <!-- Top bar subtitles and actions -->
+    <string name="drive_shell_subtitle_disconnected">Read-only shell • Disconnected</string>
+    <string name="drive_shell_subtitle_offline">Offline • Showing cached items only</string>
+    <string name="drive_shell_subtitle_debug_fixture">Synthetic offline fixture mode</string>
+    <string name="drive_action_back">Navigate up</string>
+    <string name="drive_action_refresh">Refresh folder</string>
+    <string name="drive_action_cancel">Cancel</string>
+    <string name="drive_action_retry">Retry</string>
+    <string name="drive_action_view_list">Switch to list view</string>
+    <string name="drive_action_view_grid">Switch to grid view</string>
+    <string name="drive_action_clear_search">Clear filter</string>
+    <string name="drive_action_open_account">Open account settings</string>
+
+    <!-- File browser -->
+    <string name="drive_breadcrumbs_cd">Folder path breadcrumbs</string>
+    <string name="drive_breadcrumb_open_cd">Open folder %1$s</string>
+    <string name="drive_search_loaded_label">Filter loaded items</string>
+    <string name="drive_search_loaded_placeholder">Filters currently loaded items in this folder only</string>
+    <string name="drive_search_no_matches_title">No matching loaded items</string>
+    <string name="drive_search_no_matches_message">No items loaded in this folder match your filter. Server-side search is not enabled.</string>
+    <string name="drive_sort_name_asc">Name A–Z</string>
+    <string name="drive_sort_name_desc">Name Z–A</string>
+    <string name="drive_sort_modified">Modified</string>
+    <string name="drive_sort_size">Size</string>
+    <string name="drive_load_more_action">Load more</string>
+    <string name="drive_loading_more_label">Loading next page…</string>
+    <string name="drive_item_folder_label">Folder</string>
+    <string name="drive_item_file_label">File</string>
+    <string name="drive_item_unsupported_label">Unsupported item</string>
+    <string name="drive_item_cached_badge">Cached locally</string>
+    <string name="drive_item_folder_cd">Folder %1$s</string>
+    <string name="drive_item_file_cd">File %1$s</string>
+
+    <!-- Folder states -->
+    <string name="drive_files_disconnected_title">Drive is disconnected</string>
+    <string name="drive_files_disconnected_message">Sign in from Account settings to browse read-only folders. Release and unwired live builds stay disconnected with no network access.</string>
+    <string name="drive_files_loading_title">Loading folder</string>
+    <string name="drive_files_loading_message">Fetching read-only folder entries…</string>
+    <string name="drive_files_empty_title">This folder is empty</string>
+    <string name="drive_files_empty_message">No files or subfolders were found here.</string>
+    <string name="drive_files_offline_title">You are offline</string>
+    <string name="drive_files_offline_message">Only previously cached items are available while offline.</string>
+    <string name="drive_files_error_title">Unable to load folder</string>
+
+    <!-- Item details and safe local preview -->
+    <string name="drive_detail_title">File details</string>
+    <string name="drive_detail_section_preview">Local preview</string>
+    <string name="drive_detail_section_metadata">Metadata</string>
+    <string name="drive_detail_readonly_note">Read-only view. Uploading, editing, deleting, sharing, and opening in external apps are disabled.</string>
+    <string name="drive_preview_loading_title">Preparing local preview</string>
+    <string name="drive_preview_loading_message">Caching bounded preview bytes inside private app storage…</string>
+    <string name="drive_preview_image_cd">Local image preview of %1$s</string>
+    <string name="drive_preview_text_truncated_note">Preview truncated to the safe local size limit.</string>
+    <string name="drive_preview_metadata_only_title">Metadata only</string>
+    <string name="drive_preview_metadata_only_message">Local preview is disabled for this file type. HTML, archives, and unsupported binary formats are never executed or rendered.</string>
+    <string name="drive_preview_error_title">Preview unavailable</string>
+    <string name="drive_meta_name_label">Display name</string>
+    <string name="drive_meta_kind_label">Kind</string>
+    <string name="drive_meta_mime_label">Media type</string>
+    <string name="drive_meta_size_label">Size</string>
+    <string name="drive_meta_modified_label">Modified</string>
+    <string name="drive_meta_version_label">Version</string>
+    <string name="drive_meta_cache_label">Private cache</string>
+    <string name="drive_meta_cache_present">Stored in private read-only cache</string>
+    <string name="drive_meta_cache_absent">Not cached locally</string>
+    <string name="drive_meta_unknown">Unavailable</string>
+
+    <!-- Account & settings -->
+    <string name="drive_account_section_connection">Connection</string>
+    <string name="drive_account_section_consent">Privacy consent</string>
+    <string name="drive_account_section_region">Service region</string>
+    <string name="drive_account_section_signin">Read-only sign-in</string>
+    <string name="drive_account_section_appearance">Appearance</string>
+    <string name="drive_account_section_cache">Private cache</string>
+    <string name="drive_account_section_debug_fixtures">Synthetic offline fixtures</string>
+    <string name="drive_account_attention_two_factor">Two-factor verification required</string>
+    <string name="drive_account_signed_in_sync_summary">Synthetic read-only session • Zero network</string>
+    <string name="drive_consent_switch_title">Allow read-only Drive session</string>
+    <string name="drive_consent_switch_summary">Explicit consent is required before sign-in. Revoking consent cancels active work and clears local session state.</string>
+    <string name="drive_consent_required_note">Enable read-only consent above before signing in.</string>
+    <string name="drive_region_global_label">Global</string>
+    <string name="drive_region_china_label">China Mainland</string>
+    <string name="drive_auth_account_label">Account identifier</string>
+    <string name="drive_auth_password_label">Password</string>
+    <string name="drive_auth_password_toggle_show">Show password</string>
+    <string name="drive_auth_password_toggle_hide">Hide password</string>
+    <string name="drive_auth_submit">Sign in</string>
+    <string name="drive_auth_loading_title">Signing in</string>
+    <string name="drive_auth_loading_message">Starting read-only session…</string>
+    <string name="drive_auth_disabled_notice">Sign-in is disabled in this build. Offline release and unwired live builds stay strictly disconnected with no synthetic fixtures and no network access.</string>
+    <string name="drive_debug_hint_auth">Synthetic offlineDemo only: enter any non-empty identifier and password, then submit code 123456.</string>
+    <string name="drive_2fa_title">Two-factor verification</string>
+    <string name="drive_2fa_message">Enter the 6-digit verification code to continue.</string>
+    <string name="drive_2fa_code_label">6-digit code</string>
+    <string name="drive_2fa_submit">Verify</string>
+    <string name="drive_2fa_cancel">Cancel</string>
+    <string name="drive_2fa_loading_title">Verifying code</string>
+    <string name="drive_2fa_loading_message">Completing read-only verification…</string>
+
+    <!-- Logout & cleanup -->
+    <string name="drive_logout_action">Sign out</string>
+    <string name="drive_logout_loading_title">Signing out</string>
+    <string name="drive_logout_loading_message">Cancelling active tasks and wiping private cache…</string>
+    <string name="drive_logout_dialog_title">Sign out of Drive?</string>
+    <string name="drive_logout_dialog_message">Signing out ends the current read-only session and clears all locally cached previews.</string>
+    <string name="drive_logout_dialog_impact">Private preview cache and session state will be removed.</string>
+    <string name="drive_logout_dialog_confirm">Sign out</string>
+    <string name="drive_cleanup_pending_title">Cleanup required</string>
+    <string name="drive_cleanup_pending_message">Previous session artifacts or cache files could not be confirmed clean. Retry cleanup before signing in.</string>
+    <string name="drive_cleanup_startup_uncertain_message">Cold-start storage verification was uncertain. Retry cleanup before signing in.</string>
+    <string name="drive_cleanup_startup_failed_message">Cold-start cleanup did not complete. Retry cleanup before signing in.</string>
+    <string name="drive_cleanup_retry_action">Retry cleanup</string>
+
+    <!-- Appearance & cache -->
+    <string name="drive_theme_mode_system">System</string>
+    <string name="drive_theme_mode_light">Light</string>
+    <string name="drive_theme_mode_dark">Dark</string>
+    <string name="drive_dynamic_color_title">Dynamic color</string>
+    <string name="drive_dynamic_color_summary">Adapt Material You colors to wallpaper on Android 12 and newer.</string>
+    <string name="drive_high_contrast_title">High contrast</string>
+    <string name="drive_high_contrast_summary">Increase contrast across surfaces and text.</string>
+    <string name="drive_cache_status_title">Private preview cache</string>
+    <string name="drive_cache_clear_action">Clear private cache</string>
+    <string name="drive_cache_clear_dialog_title">Clear private cache?</string>
+    <string name="drive_cache_clear_dialog_message">Removes all cached Drive previews stored inside this app sandbox.</string>
+    <string name="drive_cache_clear_dialog_impact">Cloud files are never modified.</string>
+
+    <!-- Debug scenarios -->
+    <string name="drive_debug_fixture_notice">Offline debug only: switch deterministic synthetic folder responses.</string>
+    <string name="drive_debug_scenario_normal">Normal</string>
+    <string name="drive_debug_scenario_empty">Empty</string>
+    <string name="drive_debug_scenario_error">Error</string>
+    <string name="drive_debug_scenario_offline">Offline</string>
+    <string name="drive_debug_scenario_slow">Slow load</string>
+
+    <!-- Status banners -->
+    <string name="drive_banner_cancelled">Operation cancelled.</string>
+    <string name="drive_banner_cache_cleared">Private cache cleared.</string>
+    <string name="drive_banner_depth_limit">Maximum folder nesting depth reached.</string>
+
+    <!-- Sanitized domain errors -->
+    <string name="drive_error_backend_unavailable">Drive backend is unavailable in this build.</string>
+    <string name="drive_error_consent_required">Read-only consent is required before signing in.</string>
+    <string name="drive_error_invalid_credentials">Enter a non-empty identifier and password.</string>
+    <string name="drive_error_invalid_two_factor">Enter a valid 6-digit verification code.</string>
+    <string name="drive_error_offline">Offline. Cached items remain readable if present.</string>
+    <string name="drive_error_load_failed">Could not load folder contents. Try again.</string>
+    <string name="drive_error_preview_failed">Could not load local preview.</string>
+    <string name="drive_error_preview_unsupported">Local preview is not supported for this file type.</string>
+    <string name="drive_error_preview_too_large">File exceeds the safe local preview size limit.</string>
+    <string name="drive_error_cancelled">Operation was cancelled.</string>
+    <string name="drive_error_logout_in_progress">Sign-out is still in progress.</string>
+    <string name="drive_error_cleanup_failed">Local cleanup could not be confirmed. Retry cleanup.</string>
+    <string name="drive_error_startup_uncertain">Startup storage state could not be verified. Retry cleanup.</string>
+    <string name="drive_error_session_expired">Session ended. Sign in again to continue.</string>
+    <string name="drive_error_pagination_loop">Stopped loading because a repeated page cursor was detected.</string>
+    <string name="drive_error_limit_exceeded">Reached the maximum number of loaded items for this folder.</string>
+
+    <!-- Plurals -->
+    <plurals name="drive_cache_status_summary">
+        <item quantity="zero">No cached files (%2$s)</item>
+        <item quantity="one">%1$d cached file (%2$s)</item>
+        <item quantity="other">%1$d cached files (%2$s)</item>
+    </plurals>
+    <plurals name="drive_loaded_items_count">
+        <item quantity="zero">0 items loaded</item>
+        <item quantity="one">%1$d item loaded</item>
+        <item quantity="other">%1$d items loaded</item>
+    </plurals>
+    <plurals name="drive_filtered_items_count">
+        <item quantity="zero">0 of %2$d loaded items match</item>
+        <item quantity="one">%1$d of %2$d loaded items matches</item>
+        <item quantity="other">%1$d of %2$d loaded items match</item>
+    </plurals>
+</resources>

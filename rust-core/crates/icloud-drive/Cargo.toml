@@ -1,0 +1,11 @@
+[package]
+name = "icloud-drive"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Offline read-only Drive domain; no transport or filesystem capability"
+
+[lints]
+workspace = true

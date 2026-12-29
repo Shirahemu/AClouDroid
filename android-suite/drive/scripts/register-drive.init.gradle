@@ -1,0 +1,7 @@
+// Validation-only registration until the P6 owner registers :drive globally.
+// Constrain to this build: never register the app in a plugin/included build.
+gradle.settingsEvaluated { s ->
+    if (s.rootProject.name == 'acloudroid-android-suite' && s.findProject(':drive') == null) {
+        s.include ':drive'
+    }
+}

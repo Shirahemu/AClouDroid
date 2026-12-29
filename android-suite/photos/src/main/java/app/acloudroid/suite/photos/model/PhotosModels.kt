@@ -35,6 +35,58 @@ enum class PhotosDebugScenario {
     SlowLoad,
 }
 
+@Immutable
+data class PhotosAuthAttemptHandle(
+    val ownerId: String,
+    val attemptId: String,
+    val generation: Long,
+) {
+    init {
+        require(ownerId.isNotBlank()) { "Auth attempt ownerId must not be blank" }
+        require(attemptId.isNotBlank()) { "Auth attempt ID must not be blank" }
+        require(generation >= 0L) { "Auth attempt generation must be non-negative" }
+    }
+
+    override fun toString(): String = "PhotosAuthAttemptHandle(generation=$generation)"
+}
+
+enum class PhotosMediaVariant {
+    Thumbnail,
+    Preview,
+}
+
+/**
+ * Opaque media handle aligned with the draft JNI contract (`owner + generation + token + variant`).
+ * Never carries filesystem paths or signed CDN URLs; `toString()` redacts opaque fields.
+ */
+@Immutable
+data class PhotosMediaHandle(
+    val ownerId: String,
+    val generation: Long,
+    val token: String,
+    val variant: PhotosMediaVariant,
+) {
+    init {
+        require(ownerId.isNotBlank()) { "Media handle ownerId must not be blank" }
+        require(generation >= 0L) { "Media handle generation must be non-negative" }
+        require(token.isNotBlank()) { "Media handle token must not be blank" }
+    }
+
+    override fun toString(): String =
+        "PhotosMediaHandle(generation=$generation, variant=$variant)"
+}
+
+/**
+ * Bridge-level session state vocabulary aligned with the draft JNI contract (`SessionStateKind`).
+ */
+enum class PhotosBridgeSessionStateKind {
+    SignedOut,
+    Active,
+    Expired,
+    LoggedOut,
+    CleanupPending,
+}
+
 /**
  * Sanitized domain error codes mapped strictly to localized string resources.
  * Raw exceptions, HTTP payloads, and credentials are never placed into UI state.
@@ -44,13 +96,15 @@ enum class PhotosErrorCode {
     ConsentRequired,
     InvalidCredentials,
     InvalidTwoFactorCode,
+    StaleAuthAttempt,
+    SessionExpired,
     Offline,
     LoadFailed,
-    ExportFailed,
     Cancelled,
     LogoutInProgress,
     CleanupFailed,
     StartupStorageUncertain,
+    CommitUncertain,
 }
 
 @Immutable
@@ -68,6 +122,7 @@ data class PhotosMediaItem(
     val durationLabel: String? = null,
     val aspectRatio: Float = 1f,
     val cacheKey: String,
+    val mediaHandle: PhotosMediaHandle? = null,
     val isCachedLocally: Boolean = false,
     val accentSeed: Int = 0,
 )
@@ -112,10 +167,17 @@ enum class PhotosCleanupReason {
     StartupStorageUncertain,
     StartupCleanupFailed,
     LogoutCleanupFailed,
+    CommitUncertain,
 }
 
 @Immutable
 sealed interface PhotosSessionState {
+    /**
+     * Cold-start storage/cache verification is running off the UI thread.
+     * Fail-closed: sign-in and library access are blocked until verification completes.
+     */
+    data object Initializing : PhotosSessionState
+
     data object Disconnected : PhotosSessionState
 
     data object Authenticating : PhotosSessionState
@@ -123,16 +185,20 @@ sealed interface PhotosSessionState {
     @Immutable
     data class TwoFactorRequired(
         val region: PhotosRegion,
+        val attemptHandle: PhotosAuthAttemptHandle,
     ) : PhotosSessionState
 
     @Immutable
     data class VerifyingTwoFactor(
         val region: PhotosRegion,
+        val attemptHandle: PhotosAuthAttemptHandle,
     ) : PhotosSessionState
 
     @Immutable
     data class SignedIn(
         val region: PhotosRegion,
+        val ownerId: String,
+        val generation: Long,
         val displayLabel: String? = null,
         val isSyntheticFixture: Boolean = false,
     ) : PhotosSessionState
@@ -170,7 +236,6 @@ data class PhotosViewerState(
     val currentIndex: Int,
     val showMetadata: Boolean = false,
     val isZoomedIn: Boolean = false,
-    val isExporting: Boolean = false,
 ) {
     val currentMediaId: String?
         get() = mediaIds.getOrNull(currentIndex)
@@ -197,10 +262,6 @@ data class PhotosCacheStats(
 
 enum class PhotosStatusBanner {
     Cancelled,
-    ExportSuccess,
-    ExportCancelled,
-    ExportNotCached,
-    ExportFailed,
     CacheCleared,
 }
 
