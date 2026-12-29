@@ -26,6 +26,12 @@ jobs:
           log-accepted-android-sdk-licenses: false
       - run: sdkmanager 'platforms;android-37.0' 'build-tools;36.0.0' 'build-tools;37.0.0'
       - run: cd rust-core && cargo test --locked -p icloud-calendar
+      - name: Compile-check the Rust domain for both Android ABIs
+        working-directory: rust-core
+        run: |
+          rustup target add aarch64-linux-android x86_64-linux-android
+          cargo check --locked -p icloud-calendar --target aarch64-linux-android
+          cargo check --locked -p icloud-calendar --target x86_64-linux-android
       - run: bash gradlew -p android-suite --max-workers=1 :calendar:testDebugUnitTest :calendar:lintDebug :calendar:assembleDebug :calendar:assembleDebugAndroidTest
       - name: Inspect APK and signature
         run: |
@@ -35,9 +41,11 @@ jobs:
           "$tools/apksigner" verify --verbose "$apk"
           "$tools/aapt" dump permissions "$apk" | tee permissions.txt
           if grep -E "android.permission.(INTERNET|.*CALENDAR|.*STORAGE|.*MEDIA|.*ACCOUNT|ACCESS_NETWORK_STATE)" permissions.txt; then exit 1; fi
+          apkanalyzer manifest print "$apk" > "$RUNNER_TEMP/calendar-manifest.xml"
+          python3 android-suite/calendar/audit_manifest.py "$RUNNER_TEMP/calendar-manifest.xml"
           "$tools/aapt" dump badging "$apk" | grep "package: name='app.acloudroid.suite.calendar'"
           test "$(unzip -Z1 "$apk" | grep -c '^lib/' || true)" = 0
-          (cd "$(dirname "$apk")" && sha256sum calendar-debug.apk > calendar-debug.apk.sha256)
+          (cd "$(dirname "$apk")" && sha256sum calendar-debug.apk | tee calendar-debug.apk.sha256)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: calendar-offline-debug

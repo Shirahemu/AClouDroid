@@ -18,6 +18,16 @@ pub struct Event<'a> {
 #[derive(Debug, PartialEq, Eq)]
 pub struct InvalidAgenda;
 
+/// The legacy read contract uses inclusive dates for all-day events. Normalize
+/// both single- and multi-day intervals before exposing them to an agenda.
+/// Inputs are civil epoch days, never instants in the viewer's timezone.
+pub fn normalize_all_day(first: i64, last_inclusive: i64) -> Result<Span, InvalidAgenda> {
+    if first < -25567 || first > last_inclusive || last_inclusive >= 47847 {
+        return Err(InvalidAgenda);
+    }
+    Ok(Span::Days(first, last_inclusive + 1))
+}
+
 /// Reject a complete snapshot rather than silently showing corrupted data.
 pub fn read_snapshot(input: &str) -> Result<Vec<Event<'_>>, InvalidAgenda> {
     if input.len() > 65536 {
@@ -56,6 +66,14 @@ pub fn read_snapshot(input: &str) -> Result<Vec<Event<'_>>, InvalidAgenda> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_inclusive_days_normalize_without_timezone_or_wrap() {
+        assert_eq!(normalize_all_day(0, 0), Ok(Span::Days(0, 1)));
+        assert_eq!(normalize_all_day(0, 1), Ok(Span::Days(0, 2)));
+        assert_eq!(normalize_all_day(2, 1), Err(InvalidAgenda));
+        assert_eq!(normalize_all_day(0, i64::MAX), Err(InvalidAgenda));
+    }
 
     #[test]
     fn preview_contract() -> Result<(), InvalidAgenda> {

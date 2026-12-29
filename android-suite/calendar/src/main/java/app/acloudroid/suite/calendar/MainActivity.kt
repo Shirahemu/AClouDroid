@@ -33,6 +33,7 @@ class MainActivity : ComponentActivity() {
 private fun CalendarScreen(events: List<Agenda.Event>?) {
     var epoch by rememberSaveable { mutableLongStateOf(20891L) }
     var zoneName by rememberSaveable { mutableStateOf("America/New_York") }
+    var chooseDate by rememberSaveable { mutableStateOf(false) }
     var chosen by rememberSaveable { mutableStateOf<String?>(null) }
     val day = LocalDate.ofEpochDay(epoch)
     val zone = ZoneId.of(zoneName)
@@ -54,6 +55,13 @@ private fun CalendarScreen(events: List<Agenda.Event>?) {
                 Text("Calendar: Studio (sample)")
             } else {
                 Text(dayLabel, style = MaterialTheme.typography.titleLarge)
+                TextButton(onClick = { chooseDate = true }) { Text("Choose date") }
+                if (chooseDate) {
+                    ChooseDate(day, onDismiss = { chooseDate = false }) { selection ->
+                        epoch = selection.toEpochDay()
+                        chooseDate = false
+                    }
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(enabled = epoch > -25567L, onClick = { epoch-- }) { Text("Previous day") }
                     OutlinedButton(enabled = epoch < 47846L, onClick = { epoch++ }) { Text("Next day") }
@@ -73,5 +81,20 @@ private fun CalendarScreen(events: List<Agenda.Event>?) {
                 }
             }
         }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ChooseDate(day: LocalDate, onDismiss: () -> Unit, onSelect: (LocalDate) -> Unit) {
+    // Material date-picker millis denote a UTC civil day, not an instant in the display zone.
+    val state = rememberDatePickerState(initialSelectedDateMillis = day.toEpochDay() * 86_400_000L,
+        yearRange = 1900..2100)
+    DatePickerDialog(onDismissRequest = onDismiss, confirmButton = {
+        TextButton(enabled = state.selectedDateMillis != null, onClick = {
+            state.selectedDateMillis?.let { onSelect(LocalDate.ofEpochDay(Math.floorDiv(it, 86_400_000L))) }
+        }) { Text("Show day") }
+    }, dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }) {
+        DatePicker(state)
     }
 }
