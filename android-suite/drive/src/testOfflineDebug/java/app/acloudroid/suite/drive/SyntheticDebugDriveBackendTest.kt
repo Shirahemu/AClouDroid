@@ -12,6 +12,8 @@ import app.acloudroid.suite.drive.model.DriveUiState
 import app.acloudroid.suite.drive.storage.DriveSandboxCache
 import java.io.File
 import java.nio.file.Files
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -114,5 +116,38 @@ class SyntheticDebugDriveBackendTest {
             backend.loadFolderPage(DriveRegion.Global, DriveUiState.ROOT_FOLDER_ID)
                 is DriveFolderLoadResult.Offline,
         )
+    }
+
+    @Test
+    fun challengeCannotBeInventedReplayedOrUsedAcrossRegions() = runBlocking {
+        val backend = SyntheticDebugDriveBackend(cache, stepDelayMs = 0L)
+        val here = DriveRegion.Global
+        val other = DriveRegion.entries.first { it != here }
+        val code = SyntheticDebugDriveBackend.SYNTHETIC_TWO_FACTOR_CODE
+        val expired = DriveAuthStepResult.Failure(DriveErrorCode.SessionExpired)
+        assertEquals(expired, backend.submitTwoFactorCode(here, code))
+        backend.beginSignIn(here, "fixture", "fixture")
+        assertEquals(expired, backend.submitTwoFactorCode(other, code))
+        assertTrue(backend.submitTwoFactorCode(here, code) is DriveAuthStepResult.Authenticated)
+        assertEquals(expired, backend.submitTwoFactorCode(here, code))
+        assertEquals(DriveFolderLoadResult.Disconnected, backend.loadFolderPage(other, DriveUiState.ROOT_FOLDER_ID))
+        val page = backend.loadFolderPage(here, DriveUiState.ROOT_FOLDER_ID) as DriveFolderLoadResult.Success
+        val item = page.page.items.first { it.id.value == SyntheticDebugDriveBackend.FILE_README_ID }
+        assertEquals(DrivePreviewLoadResult.Failure(DriveErrorCode.SessionExpired), backend.loadSafePreview(other, item))
+        assertTrue(!cache.contains(item.cacheKey!!))
+        backend.signOut()
+        assertEquals(expired, backend.submitTwoFactorCode(here, code))
+        assertEquals(DriveFolderLoadResult.Disconnected, backend.loadFolderPage(here, DriveUiState.ROOT_FOLDER_ID))
+    }
+
+    @Test
+    fun delayedChallengeCannotRestoreSessionAfterLogout() = runBlocking {
+        val backend = SyntheticDebugDriveBackend(cache, stepDelayMs = 4L)
+        val pending = async(start = CoroutineStart.UNDISPATCHED) {
+            backend.beginSignIn(DriveRegion.Global, "fixture", "fixture")
+        }
+        backend.signOut()
+        assertEquals(DriveAuthStepResult.Failure(DriveErrorCode.SessionExpired), pending.await())
+        assertEquals(DriveFolderLoadResult.Disconnected, backend.loadFolderPage(DriveRegion.Global, DriveUiState.ROOT_FOLDER_ID))
     }
 }
