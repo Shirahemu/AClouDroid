@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -19,6 +20,14 @@ VARIANTS = ("offlineDebug","offlineRelease","liveDebug","liveRelease")
 ABIS = {"arm64-v8a","x86_64"}
 LIB = "libicloud_jni.so"
 OPTIONAL_LIB = "libandroidx.graphics.path.so"
+# Official Google Maven AAR re-downloaded and byte checked against #16 CI:
+# https://dl.google.com/dl/android/maven2/androidx/graphics/graphics-path/1.0.1/graphics-path-1.0.1.aar
+GRAPHICS_VERSION = "1.0.1"
+GRAPHICS_AAR_SHA = "8ca4032b6d79b351f0b59ad4b580eddbb9423e1652f7c958830687f1eee2ec03"
+GRAPHICS_ELF_SHA = {
+    "arm64-v8a":"41e9a793c43a0f4fddb19e33f346bace464f30f888ba7b9eaf96294ea115bfb6",
+    "x86_64":"4e56c996f13670e70082658de7880c4020eabf4f25e43387f88ed78a713fc9f0",
+}
 NS = "{http://schemas.android.com/apk/res/android}"
 
 def require(condition, message):
@@ -88,6 +97,7 @@ def check_native(z,apk,old,entries):
                 require(not any("ReminderNative" in s for s in symbols),"duplicate fixture bridge")
     require(all((abi,LIB) in seen for abi in ABIS),"common JNI missing ABI")
     require({n for a,n in seen if a=="x86_64"}=={n for a,n in seen if a=="arm64-v8a"},"ABI library mismatch")
+    return any(n==OPTIONAL_LIB for _,n in seen)
 
 def backup_check(xml, extraction):
     import xml.etree.ElementTree as ET
@@ -101,21 +111,58 @@ def backup_check(xml, extraction):
         require(all(e.tag=="exclude" and e.get("path")=="." and set(e.attrib)=={"domain","path"} for e in group),"weak backup rules")
         require(domains <= {e.get("domain") for e in group},"incomplete backup exclusions")
 
-def resource_path_matches(resources,ref,path):
-    name=Path(path).stem
-    # aapt2: "resource 0x... xml/foo", followed by config value lines.
+def resolve_xml_resource(resources,ref, explicit=None):
+    """Resolve exactly one file for this compiled XML resource; no guessed names."""
+    require(re.fullmatch(r"0x[0-9a-f]{8}",ref),"invalid compiled XML resource reference")
     blocks=re.split(r"(?m)^\s*resource\s+",resources)
+    matches=[]
     for block in blocks[1:]:
         first,*values=block.splitlines()
-        if re.search(r"^"+re.escape(ref)+r"\b",first.lower()) and re.search(r"\bxml/"+re.escape(name)+r"\b",first):
-            return any(re.search(r"(?<![\w/])"+re.escape(path)+r"(?![\w./])",v) for v in values)
-    # Shrunk paths may not preserve basename; match resource ID + physical path,
-    # not just any XML in the ZIP.
-    for block in blocks[1:]:
-        first,*values=block.splitlines()
-        if re.search(r"^"+re.escape(ref)+r"\b",first.lower()) and re.search(r"\bxml/[^\s]+",first):
-            return any(re.search(r"(?<![\w/])"+re.escape(path)+r"(?![\w./])",v) for v in values)
-    return False
+        if re.search(r"^"+re.escape(ref)+r"\b",first.lower()):
+            require(re.search(r"\bxml/[^\s]+",first),"referenced resource is not XML")
+            matches.append(values)
+    require(len(matches)==1,"missing or ambiguous XML resource ID")
+    values=matches[0]
+    files=[]
+    for line in values:
+        if "(file)" not in line:
+            # Config aliases, references, unknown formats are not evidence of an actual file.
+            require(not line.strip() or line.lstrip().startswith(("spec ","#","package ","type ")),
+                    "unresolved XML resource configuration")
+            continue
+        found=re.search(r"\(file\)\s+([^\s]+)(?:\s|$)",line)
+        require(found is not None,"unparseable XML file value")
+        files.append(found.group(1))
+    require(len(set(files))==1,"missing or ambiguous compiled XML file")
+    path=files[0]
+    require(not path.startswith("/") and ".." not in path.split("/") and "\\" not in path and path.endswith(".xml"),"invalid compiled XML path")
+    require(explicit is None or explicit==path,"explicit backup resource path mismatch")
+    return path
+
+def resource_path_matches(resources,ref,path):
+    try:
+        return resolve_xml_resource(resources,ref,path)==path
+    except ValueError:
+        return False
+
+def graphics_provenance(z, old, dependencies, aar):
+    resolved,_=old.parse_gradle_resolved_dependencies(dependencies.read_text(encoding="utf-8"))
+    require(resolved.get(("androidx.graphics","graphics-path"))=={GRAPHICS_VERSION},"graphics-path coordinate drift")
+    if aar is None:
+        cache=os.environ.get("GRADLE_USER_HOME")
+        require(bool(cache),"graphics-path AAR required (--graphics-aar or explicit GRADLE_USER_HOME)")
+        candidates=list((Path(cache)/"caches/modules-2/files-2.1/androidx.graphics/graphics-path"/GRAPHICS_VERSION).glob("*/graphics-path-1.0.1.aar"))
+        require(len(candidates)==1,"missing/ambiguous pinned cached graphics AAR")
+        aar=candidates[0]
+    require(aar.is_file() and aar.stat().st_size<32*1024*1024,"invalid graphics AAR")
+    require(hashlib.sha256(aar.read_bytes()).hexdigest()==GRAPHICS_AAR_SHA,"graphics AAR SHA256 mismatch")
+    with zipfile.ZipFile(aar) as source:
+        names=source.namelist()
+        require(len(names)==len(set(names)),"duplicate AAR entry")
+        for abi,digest in GRAPHICS_ELF_SHA.items():
+            reference=source.read(f"jni/{abi}/{OPTIONAL_LIB}")
+            packaged=z.read(f"lib/{abi}/{OPTIONAL_LIB}")
+            require(hashlib.sha256(reference).hexdigest()==digest and packaged==reference,"graphics ELF differs from official pinned AAR")
 
 def fixture_scan(z, entries):
     markers=(b"reminders_fixture",b"SyntheticDebug",b"FixtureBackend",b"synthetic-owner",b"SharedDemo")
@@ -146,7 +193,8 @@ def run(a):
         require(app is not None,"application absent")
         require(manifest.get(NS+"compileSdkVersion")=="37","compileSdk not pinned")
         require(app.get(NS+"theme") is not None,"theme absent")
-        check_native(z,a.apk,old,entries)
+        if check_native(z,a.apk,old,entries):
+            graphics_provenance(z,old,a.dependencies,a.graphics_aar)
         # Resource path inputs MUST refer to resources actually referenced by AXML.
         # Resolve numerical references using aapt2 dump resources, not caller assumptions.
         resources=checked_tool([a.aapt2,"dump","resources",a.apk])
@@ -154,7 +202,7 @@ def run(a):
             ref=app.get(NS+attr,"")
             resource_id=ref.lower().lstrip("@")
             require(re.fullmatch(r"0x[0-9a-f]{8}",resource_id),"invalid compiled backup reference")
-            require(resource_path_matches(resources,resource_id,path),"backup resource reference mismatch")
+            path=resolve_xml_resource(resources,resource_id,path)
             require(path in z.namelist(),"compiled backup XML missing")
             compiled=z.read(path)
             check_binary_xml(compiled)
@@ -185,8 +233,9 @@ def main():
     p.add_argument("--variant",choices=VARIANTS,required=True)
     for name in ("root","apk","source","live-source","merged","dependencies","aapt2","apksigner","zipalign"):
         p.add_argument("--"+name,type=Path,required=True)
-    p.add_argument("--backup",required=True)
-    p.add_argument("--extraction",required=True)
+    p.add_argument("--backup")
+    p.add_argument("--extraction")
+    p.add_argument("--graphics-aar",type=Path)
     a=p.parse_args()
     try:
         print(json.dumps(run(a),sort_keys=True))

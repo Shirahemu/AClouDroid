@@ -38,10 +38,29 @@ class AuditMutations(unittest.TestCase):
     def test_compiled_resource_identity(self):
         resources="resource 0x7f010001 xml/backup\n    () (file) res/xml/backup.xml type=XML\nresource 0x7f010002 xml/other\n    () (file) res/xml/other.xml type=XML\n"
         self.assertTrue(audit.resource_path_matches(resources,"0x7f010001","res/xml/backup.xml"))
+        self.assertEqual(audit.resolve_xml_resource(resources,"0x7f010001"),"res/xml/backup.xml")
+        shrunk="resource 0x7f010001 xml/backup\n    () (file) r/a.xml type=XML\n"
+        self.assertEqual(audit.resolve_xml_resource(shrunk,"0x7f010001"),"r/a.xml")
+        for raw in [resources.replace("xml/backup","string/backup"),
+            resources.replace("() (file) res/xml/backup.xml type=XML","() @0x7f000002"),
+            resources.replace("() (file) res/xml/backup.xml type=XML","() (file) ../backup.xml type=XML"),
+            resources.replace("() (file) res/xml/backup.xml type=XML","() (file) res/xml/backup.xml type=XML\n    (night) (file) res/xml/another.xml type=XML"),
+            resources+resources]:
+            with self.assertRaises(ValueError):audit.resolve_xml_resource(raw,"0x7f010001")
         self.assertFalse(audit.resource_path_matches(resources,"0x7f010001","res/xml/other.xml"))
         self.assertFalse(audit.resource_path_matches(resources,"0x7f010003","res/xml/backup.xml"))
         for data in [b"<manifest/>",b"\x03\x00\x08\x00\x10\x00\x00\x00"]:
             with self.assertRaises(ValueError):audit.check_binary_xml(data)
+    def test_graphics_dependency_and_aar_digest(self):
+        old=audit.load_existing(ROOT,"reminders")
+        with tempfile.TemporaryDirectory() as d:
+            dep=Path(d)/"deps.txt";dep.write_text("+--- androidx.graphics:graphics-path:1.0.2\n")
+            fake=Path(d)/"fake.aar";fake.write_bytes(b"not genuine")
+            with self.assertRaisesRegex(ValueError,"coordinate drift"):
+                audit.graphics_provenance(None,old,dep,fake)
+            dep.write_text("+--- androidx.graphics:graphics-path:1.0.1\n")
+            with self.assertRaisesRegex(ValueError,"SHA256 mismatch"):
+                audit.graphics_provenance(None,old,dep,fake)
     def test_fixture_leak(self):
         with tempfile.TemporaryDirectory() as d:
             path=Path(d)/"leak.apk"
