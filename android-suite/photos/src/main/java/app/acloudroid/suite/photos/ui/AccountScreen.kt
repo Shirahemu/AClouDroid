@@ -54,7 +54,7 @@ import app.acloudroid.suite.design.components.SuiteAccountStatusCard
 import app.acloudroid.suite.design.components.SuiteAccountStatusState
 import app.acloudroid.suite.design.components.SuiteActionButton
 import app.acloudroid.suite.design.components.SuiteListCell
-import app.acloudroid.suite.design.components.SuiteLoadingState
+import androidx.compose.material3.CircularProgressIndicator
 import app.acloudroid.suite.design.components.SuiteSectionHeader
 import app.acloudroid.suite.design.components.SuiteSwitchCell
 import app.acloudroid.suite.design.theme.SuiteContrastMode
@@ -303,6 +303,24 @@ fun AccountScreen(
     }
 }
 
+/** This card lives inside AccountScreen's verticalScroll: never nest a full-screen scrolling state here. */
+@Composable
+private fun AccountInlineProgress(
+    title: String,
+    message: String,
+    onCancel: (() -> Unit)?,
+    cancelLabelRes: Int = R.string.photos_action_cancel,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(SuiteSpacing.sm)) {
+        CircularProgressIndicator()
+        Text(text = title, style = MaterialTheme.typography.titleMedium)
+        Text(text = message, style = MaterialTheme.typography.bodyMedium)
+        if (onCancel != null) {
+            OutlinedButton(onClick = onCancel) { Text(text = stringResource(cancelLabelRes)) }
+        }
+    }
+}
+
 @Composable
 private fun AuthSectionCard(
     uiState: PhotosUiState,
@@ -333,7 +351,7 @@ private fun AuthSectionCard(
         ) {
             when (uiState.session) {
                 is PhotosSessionState.Initializing -> {
-                    SuiteLoadingState(
+                    AccountInlineProgress(
                         title = stringResource(R.string.photos_startup_loading_title),
                         message = stringResource(R.string.photos_startup_loading_message),
                         onCancel = null,
@@ -341,7 +359,7 @@ private fun AuthSectionCard(
                 }
 
                 is PhotosSessionState.LoggingOut -> {
-                    SuiteLoadingState(
+                    AccountInlineProgress(
                         title = stringResource(R.string.photos_logout_loading_title),
                         message = stringResource(R.string.photos_logout_loading_message),
                         onCancel = null,
@@ -373,7 +391,7 @@ private fun AuthSectionCard(
                 }
 
                 is PhotosSessionState.Authenticating -> {
-                    SuiteLoadingState(
+                    AccountInlineProgress(
                         title = stringResource(R.string.photos_auth_loading_title),
                         message = stringResource(R.string.photos_auth_loading_message),
                         onCancel = onCancelAuth,
@@ -382,7 +400,7 @@ private fun AuthSectionCard(
                 }
 
                 is PhotosSessionState.VerifyingTwoFactor -> {
-                    SuiteLoadingState(
+                    AccountInlineProgress(
                         title = stringResource(R.string.photos_2fa_loading_title),
                         message = stringResource(R.string.photos_2fa_loading_message),
                         onCancel = onCancelAuth,

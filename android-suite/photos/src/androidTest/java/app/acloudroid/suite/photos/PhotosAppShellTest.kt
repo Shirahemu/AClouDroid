@@ -86,7 +86,7 @@ class PhotosAppShellTest {
         composeRule.onNodeWithTag("photos_gallery_disconnected").assertIsDisplayed()
 
         composeRule.onNodeWithTag("suite_nav_item_account").performClick()
-        composeRule.onNodeWithTag("photos_release_auth_notice").assertIsDisplayed()
+        composeRule.onNodeWithTag("photos_release_auth_notice").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("photos_auth_submit_button").assertIsNotEnabled()
     }
 
@@ -131,7 +131,7 @@ class PhotosAppShellTest {
 
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("suite_nav_item_account").performClick()
-        composeRule.onNodeWithTag("photos_retry_cleanup_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("photos_retry_cleanup_button").performScrollTo().assertIsDisplayed()
     }
 
     @Test
