@@ -1,0 +1,42 @@
+name: Calendar offline preview
+on:
+  pull_request:
+    branches: [rust-suite]
+    paths:
+      - 'android-suite/calendar/**'
+      - 'rust-core/crates/icloud-calendar/**'
+      - '.github/workflows/calendar-preview.yml'
+permissions:
+  contents: read
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v3
+      - run: sdkmanager 'platforms;android-37' 'build-tools;37.0.0'
+      - run: cargo test --locked --manifest-path rust-core/Cargo.toml -p icloud-calendar
+      - run: bash gradlew -p android-suite :calendar:testDebugUnitTest :calendar:lintDebug :calendar:assembleDebug :calendar:assembleDebugAndroidTest
+      - name: Inspect APK and signature
+        run: |
+          set -eu
+          apk=android-suite/calendar/build/outputs/apk/debug/calendar-debug.apk
+          tools="$ANDROID_HOME/build-tools/37.0.0"
+          "$tools/apksigner" verify --verbose "$apk"
+          "$tools/aapt" dump permissions "$apk" | tee permissions.txt
+          if grep -E "android.permission.(INTERNET|.*CALENDAR|.*STORAGE|.*MEDIA|.*ACCOUNT|ACCESS_NETWORK_STATE)" permissions.txt; then exit 1; fi
+          "$tools/aapt" dump badging "$apk" | grep "package: name='app.acloudroid.suite.calendar'"
+          test "$(unzip -Z1 "$apk" | grep -c '^lib/' || true)" = 0
+          (cd "$(dirname "$apk")" && sha256sum calendar-debug.apk > calendar-debug.apk.sha256)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: calendar-offline-debug
+          path: |
+            android-suite/calendar/build/outputs/apk/debug/calendar-debug.apk
+            android-suite/calendar/build/outputs/apk/debug/calendar-debug.apk.sha256

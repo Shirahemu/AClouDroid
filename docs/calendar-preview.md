@@ -1,0 +1,7 @@
+# Android Calendar: offline agenda preview
+
+Independent debug-only app `app.acloudroid.suite.calendar` (API 29+); English, shared Material You design. Open Calendar, switch days or display zone, tap a row, return to the agenda. The example launches on March 14, 2027 and spans a US daylight-saving transition. All-day spans are civil dates, not UTC midnights; end dates/instants are exclusive.
+
+Only the synthetic `rust-core/crates/icloud-calendar/fixtures/calendar.tsv` asset is packaged. No account, network permission, device calendar access, persistence, URL inputs, mutation, credentials or cloud service are implemented. There is no release variant. Code never reads a calendar provider. Android and Rust independently validate the same local contract; there is **no runtime JNI or live Calendar API integration**. Do not use session, auth or cache from Photos; any future live proposal requires its own reviewed service/transport boundary, account isolation, secure store and approved ABI.
+
+Checks: `cargo test --locked --manifest-path rust-core/Cargo.toml -p icloud-calendar`; `bash gradlew -p android-suite :calendar:testDebugUnitTest :calendar:lintDebug :calendar:assembleDebug :calendar:assembleDebugAndroidTest`. With a disposable emulator only: `:calendar:connectedDebugAndroidTest`. JVM-only Android UI/agenda, no native libraries expected in the preview APK. Do not connect an Apple account.
