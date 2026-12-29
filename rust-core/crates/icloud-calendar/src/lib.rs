@@ -68,9 +68,11 @@ mod tests {
     #[test]
     fn rejects_ambiguous_or_invalid_rows() {
         for bad in [
-            "x\ta\tday\t2\t2", "x\ta\tlocal\t1\t2",
+            "x\ta\tday\t2\t2",
+            "x\ta\tlocal\t1\t2",
             "x\ta\tinstant\t1\t2\nx\tb\tinstant\t2\t3",
-            "a\tb\tday\t1\t99999999", "x\ta\tday\t1\t2\tjunk",
+            "a\tb\tday\t1\t99999999",
+            "x\ta\tday\t1\t2\tjunk",
         ] {
             assert_eq!(read_snapshot(bad), Err(InvalidAgenda));
         }
