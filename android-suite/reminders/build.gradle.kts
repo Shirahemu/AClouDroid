@@ -63,7 +63,13 @@ android {
 }
 
 dependencies {
-    implementation(project(":design"))
+    implementation(project(":design")) {
+        // Shared design uses these in its own previews/tests; this installed app does not.
+        // Both inject exported debug-only activities into the application manifest.
+        exclude(group = "androidx.compose.ui", module = "ui-tooling")
+        exclude(group = "androidx.compose.ui", module = "ui-tooling-android")
+        exclude(group = "androidx.compose.ui", module = "ui-test-manifest")
+    }
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.lifecycle.runtime.ktx)
