@@ -176,6 +176,7 @@ pub fn service_read_url(
     if service != operation.service()
         || discovered_root.scope() != RequestScope::Session(region)
         || discovered_root.operation.is_some()
+        || !discovered_root.canonical_root
         || discovered_root.url().path() != "/"
         || discovered_root.url().query().is_some()
         || !query_valid(service, operation, query)

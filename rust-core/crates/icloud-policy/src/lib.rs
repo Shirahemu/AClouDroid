@@ -86,6 +86,7 @@ pub struct ValidatedUrl {
     url: Url,
     scope: RequestScope,
     operation: Option<ReadOperation>,
+    canonical_root: bool,
 }
 
 impl std::fmt::Debug for ValidatedUrl {
@@ -252,12 +253,18 @@ fn validate_parsed(url: Url, scope: RequestScope) -> Result<ValidatedUrl, Violat
         url,
         scope,
         operation: None,
+        canonical_root: false,
     })
 }
 
 /// Accept only explicitly allowed HTTPS destinations. No production test-host bypass.
 pub fn validate(raw: &str, scope: RequestScope) -> Result<ValidatedUrl, Violation> {
-    validate_parsed(parse_absolute(raw)?, scope)
+    let mut parsed = validate_parsed(parse_absolute(raw)?, scope)?;
+    if let Some((_, rest)) = raw.split_once("://") {
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        parsed.canonical_root = matches!(&rest[authority_end..], "" | "/");
+    }
+    Ok(parsed)
 }
 
 mod service;
