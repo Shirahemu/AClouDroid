@@ -49,7 +49,6 @@ import app.acloudroid.suite.design.components.SuiteAccountStatusCard
 import app.acloudroid.suite.design.components.SuiteAccountStatusState
 import app.acloudroid.suite.design.components.SuiteActionButton
 import app.acloudroid.suite.design.components.SuiteListCell
-import app.acloudroid.suite.design.components.SuiteLoadingState
 import app.acloudroid.suite.design.components.SuiteSectionHeader
 import app.acloudroid.suite.design.components.SuiteSwitchCell
 import app.acloudroid.suite.design.theme.SuiteContrastMode
@@ -339,10 +338,11 @@ private fun DriveAuthSectionCard(
         ) {
             when (val session = uiState.session) {
                 is DriveSessionState.LoggingOut -> {
-                    SuiteLoadingState(
+                    DriveInlineStatus(
+                        loading = true,
                         title = stringResource(R.string.drive_logout_loading_title),
                         message = stringResource(R.string.drive_logout_loading_message),
-                        onCancel = null,
+                        onAction = null,
                     )
                 }
 
@@ -370,20 +370,22 @@ private fun DriveAuthSectionCard(
                 }
 
                 is DriveSessionState.Authenticating -> {
-                    SuiteLoadingState(
+                    DriveInlineStatus(
+                        loading = true,
                         title = stringResource(R.string.drive_auth_loading_title),
                         message = stringResource(R.string.drive_auth_loading_message),
-                        onCancel = onCancelAuth,
-                        cancelLabelRes = R.string.drive_action_cancel,
+                        onAction = onCancelAuth,
+                        actionLabel = R.string.drive_action_cancel,
                     )
                 }
 
                 is DriveSessionState.VerifyingTwoFactor -> {
-                    SuiteLoadingState(
+                    DriveInlineStatus(
+                        loading = true,
                         title = stringResource(R.string.drive_2fa_loading_title),
                         message = stringResource(R.string.drive_2fa_loading_message),
-                        onCancel = onCancelAuth,
-                        cancelLabelRes = R.string.drive_2fa_cancel,
+                        onAction = onCancelAuth,
+                        actionLabel = R.string.drive_2fa_cancel,
                     )
                 }
 

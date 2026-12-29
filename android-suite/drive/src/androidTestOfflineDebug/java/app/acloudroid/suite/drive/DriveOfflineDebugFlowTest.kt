@@ -4,6 +4,8 @@ import androidx.activity.compose.setContent
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToKey
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -72,25 +74,27 @@ class DriveOfflineDebugFlowTest {
         composeRule.onNodeWithTag("suite_nav_item_account").performClick()
 
         // Grant consent and complete synthetic auth + 2FA.
-        composeRule.onNodeWithTag("drive_consent_switch").performClick()
-        composeRule.onNodeWithTag("drive_auth_account_input").performTextInput("syn-demo")
-        composeRule.onNodeWithTag("drive_auth_password_input").performTextInput("syn-pass")
-        composeRule.onNodeWithTag("drive_auth_submit_button").performClick()
+        composeRule.onNodeWithTag("drive_consent_switch").performScrollTo().performClick()
+        composeRule.onNodeWithTag("drive_auth_account_input").performScrollTo().performTextInput("syn-demo")
+        composeRule.onNodeWithTag("drive_auth_password_input").performScrollTo().performTextInput("syn-pass")
+        composeRule.onNodeWithTag("drive_auth_submit_button").performScrollTo().performClick()
 
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("drive_2fa_input")
+        composeRule.onNodeWithTag("drive_2fa_input").performScrollTo()
             .performTextInput(SyntheticDebugDriveBackend.SYNTHETIC_TWO_FACTOR_CODE)
-        composeRule.onNodeWithTag("drive_2fa_submit_button").performClick()
+        composeRule.onNodeWithTag("drive_2fa_submit_button").performScrollTo().performClick()
 
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("suite_nav_item_files").performClick()
         composeRule.onNodeWithTag("drive_files_list").assertIsDisplayed()
 
         // Load second page via bounded pagination button.
+        composeRule.onNodeWithTag("drive_files_list").performScrollToKey("drive_pagination_footer")
         composeRule.onNodeWithTag("drive_load_more_button").performClick()
         composeRule.waitForIdle()
 
         // Open nested folder and navigate back via root breadcrumb.
+        composeRule.onNodeWithTag("drive_files_list").performScrollToKey(SyntheticDebugDriveBackend.FOLDER_PROJECTS_ID.value)
         composeRule.onNodeWithTag("drive_item_${SyntheticDebugDriveBackend.FOLDER_PROJECTS_ID.value}")
             .performClick()
         composeRule.waitForIdle()
@@ -99,10 +103,11 @@ class DriveOfflineDebugFlowTest {
         composeRule.waitForIdle()
 
         // Open safe plain-text preview.
+        composeRule.onNodeWithTag("drive_files_list").performScrollToKey(SyntheticDebugDriveBackend.FILE_README_ID)
         composeRule.onNodeWithTag("drive_item_${SyntheticDebugDriveBackend.FILE_README_ID}")
             .performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("drive_detail_screen").assertIsDisplayed()
-        composeRule.onNodeWithTag("drive_preview_text").assertIsDisplayed()
+        composeRule.onNodeWithTag("drive_preview_text").performScrollTo().assertIsDisplayed()
     }
 }

@@ -5,6 +5,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performClick
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -108,7 +109,7 @@ class DriveAppShellTest {
         composeRule.onNodeWithTag("drive_files_disconnected").assertIsDisplayed()
 
         composeRule.onNodeWithTag("suite_nav_item_account").performClick()
-        composeRule.onNodeWithTag("drive_disabled_auth_notice").assertIsDisplayed()
+        composeRule.onNodeWithTag("drive_disabled_auth_notice").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("drive_auth_submit_button").assertIsNotEnabled()
     }
 }

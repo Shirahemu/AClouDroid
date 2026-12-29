@@ -37,11 +37,14 @@ class SyntheticDebugDriveBackend(
     @Volatile
     private var scenario: DriveDebugScenario = DriveDebugScenario.Normal
 
-    @Volatile
-    private var signedInRegion: DriveRegion? = null
+    // Each transition gets a fresh identity, even for a second sign-in to the same region.
+    private sealed interface FixtureSession {
+        class Idle : FixtureSession
+        class Challenge(val region: DriveRegion) : FixtureSession
+        class Active(val region: DriveRegion) : FixtureSession
+    }
 
-    @Volatile
-    private var pendingAccountLabel: String? = null
+    private val session = java.util.concurrent.atomic.AtomicReference<FixtureSession>(FixtureSession.Idle())
 
     override fun setDebugScenario(scenario: DriveDebugScenario) {
         this.scenario = scenario
@@ -52,12 +55,16 @@ class SyntheticDebugDriveBackend(
         accountIdentifier: String,
         password: String,
     ): DriveAuthStepResult {
+        val initial = FixtureSession.Idle()
+        session.set(initial)
         if (stepDelayMs > 0L) delay(stepDelayMs)
         val trimmedAccount = accountIdentifier.trim()
         if (trimmedAccount.isEmpty() || password.isEmpty()) {
             return DriveAuthStepResult.Failure(DriveErrorCode.InvalidCredentials)
         }
-        pendingAccountLabel = SYNTHETIC_ACCOUNT_LABEL
+        if (!session.compareAndSet(initial, FixtureSession.Challenge(region))) {
+            return DriveAuthStepResult.Failure(DriveErrorCode.SessionExpired)
+        }
         return DriveAuthStepResult.TwoFactorChallenge(region)
     }
 
@@ -65,23 +72,26 @@ class SyntheticDebugDriveBackend(
         region: DriveRegion,
         code: String,
     ): DriveAuthStepResult {
+        val challenge = session.get() as? FixtureSession.Challenge
+            ?: return DriveAuthStepResult.Failure(DriveErrorCode.SessionExpired)
+        if (challenge.region != region) return DriveAuthStepResult.Failure(DriveErrorCode.SessionExpired)
         if (stepDelayMs > 0L) delay(stepDelayMs)
         if (code.trim() != SYNTHETIC_TWO_FACTOR_CODE) {
             return DriveAuthStepResult.Failure(DriveErrorCode.InvalidTwoFactorCode)
         }
-        signedInRegion = region
-        val label = pendingAccountLabel ?: SYNTHETIC_ACCOUNT_LABEL
+        if (!session.compareAndSet(challenge, FixtureSession.Active(region))) {
+            return DriveAuthStepResult.Failure(DriveErrorCode.SessionExpired)
+        }
         return DriveAuthStepResult.Authenticated(
             region = region,
-            displayLabel = label,
+            displayLabel = SYNTHETIC_ACCOUNT_LABEL,
             isSyntheticFixture = true,
         )
     }
 
     override suspend fun signOut() {
+        session.set(FixtureSession.Idle())
         if (stepDelayMs > 0L) delay(stepDelayMs / 2L)
-        signedInRegion = null
-        pendingAccountLabel = null
     }
 
     override suspend fun loadFolderPage(
@@ -90,7 +100,8 @@ class SyntheticDebugDriveBackend(
         cursor: DriveCursor?,
         onProgress: (Float?) -> Unit,
     ): DriveFolderLoadResult {
-        if (signedInRegion == null) {
+        val active = session.get() as? FixtureSession.Active
+        if (active?.region != region) {
             return DriveFolderLoadResult.Disconnected
         }
 
@@ -102,6 +113,7 @@ class SyntheticDebugDriveBackend(
             delay(activeDelay / 2L)
         }
 
+        if (session.get() !== active) return DriveFolderLoadResult.Disconnected
         return when (scenario) {
             DriveDebugScenario.Empty -> DriveFolderLoadResult.Empty
             DriveDebugScenario.Error -> DriveFolderLoadResult.Failure(DriveErrorCode.LoadFailed)
@@ -128,7 +140,8 @@ class SyntheticDebugDriveBackend(
         region: DriveRegion,
         item: DriveItem,
     ): DrivePreviewLoadResult {
-        if (signedInRegion == null) {
+        val active = session.get() as? FixtureSession.Active
+        if (active?.region != region) {
             return DrivePreviewLoadResult.Failure(DriveErrorCode.SessionExpired)
         }
         if (item.kind != DriveItemKind.File || item.previewCapability == DrivePreviewCapability.MetadataOnly) {
@@ -140,6 +153,7 @@ class SyntheticDebugDriveBackend(
         val activeDelay = if (scenario == DriveDebugScenario.SlowLoad) slowStepDelayMs else stepDelayMs
         if (activeDelay > 0L) delay(activeDelay)
 
+        if (session.get() !== active) return DrivePreviewLoadResult.Failure(DriveErrorCode.SessionExpired)
         return when (item.previewCapability) {
             DrivePreviewCapability.SafePlainText -> {
                 val text = syntheticTextPayload(item.id)
