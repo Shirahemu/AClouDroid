@@ -42,7 +42,9 @@ class ScopedSecureStorage private constructor(
                             IntegrationResult.Failure(IntegrationErrorCode.OWNER_CONFLICT)
                         } else {
                             IntegrationResult.Success(ScopedSecureStorage(service, region, coordinator,
-                                RegionBoundStore(region, KeystoreNativeCallbackAdapter(coordinator, store)), cache))
+                                RegionBoundStore(region, KeystoreNativeCallbackAdapter(coordinator, store)) {
+                                    coordinator.currentSnapshot().state in setOf(LifecycleGateState.READY_FOR_SIGN_IN, LifecycleGateState.ACTIVE_SESSION)
+                                }, cache))
                         }
                     }
                 }
@@ -55,6 +57,7 @@ class ScopedSecureStorage private constructor(
 internal class RegionBoundStore(
     private val region: SessionRegion,
     private val delegate: SessionStoreNativeCallback,
+    private val canLoad: () -> Boolean = { true },
 ) : SessionStoreNativeCallback by delegate {
     private inline fun guarded(code: Int, dsid: ByteArray, cookie: ByteArray, client: ByteArray, block: () -> Int): Int {
         try {
@@ -75,6 +78,19 @@ internal class RegionBoundStore(
         guarded(regionCode, dsid, cookieHeader, clientId) {
             delegate.saveAtomicActiveRefresh(regionCode, generation, dsid, cookieHeader, clientId)
         }
+
+    override fun load(): ByteArray {
+        val failed = NativeCallbackStatus.LOAD_TAG_READ_FAILED
+        if (!canLoad()) return byteArrayOf(failed)
+        return try {
+            val frame = delegate.load()
+            try {
+                if (frame.size == 1 && frame[0] == NativeCallbackStatus.LOAD_TAG_NONE && canLoad()) {
+                    byteArrayOf(NativeCallbackStatus.LOAD_TAG_NONE)
+                } else byteArrayOf(failed)
+            } finally { frame.fill(0) }
+        } catch (_: Exception) { byteArrayOf(failed) }
+    }
 
     // No legacy path in the new common runtime; initial and refresh must be explicit.
     override fun saveAtomic(regionCode: Int, generation: Long, dsid: ByteArray,
