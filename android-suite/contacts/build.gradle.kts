@@ -58,6 +58,12 @@ android {
         }
     }
 
+    sourceSets {
+        listOf("offlineDebug", "offlineRelease", "liveDebug", "liveRelease").forEach { variant ->
+            maybeCreate(variant).jniLibs.srcDir(layout.buildDirectory.dir("generated/contacts-jni/$variant"))
+        }
+    }
+
     lint {
         abortOnError = true
         warningsAsErrors = false
@@ -84,6 +90,9 @@ configurations.configureEach {
 
 dependencies {
     implementation(project(":design"))
+    implementation(project(":app-runtime"))
+    implementation(project(":jni-bridge"))
+    implementation(project(":secure-storage"))
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.lifecycle.runtime.ktx)

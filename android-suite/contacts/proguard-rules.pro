@@ -1,1 +1,1 @@
-# No reflected model or JNI bindings.
+# Shared :jni-bridge consumer rules retain native transport/callback symbols.
