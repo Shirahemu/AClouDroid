@@ -61,12 +61,26 @@ class AuditMutations(unittest.TestCase):
             dep.write_text("+--- androidx.graphics:graphics-path:1.0.1\n")
             with self.assertRaisesRegex(ValueError,"SHA256 mismatch"):
                 audit.graphics_provenance(None,old,dep,fake)
-    def test_fixture_leak(self):
+    def test_fixture_leak_and_safe_metadata_flag(self):
         with tempfile.TemporaryDirectory() as d:
             path=Path(d)/"leak.apk"
-            with zipfile.ZipFile(path,"w") as z:z.writestr("classes.dex",b"prefix SyntheticDebug suffix")
+            # A public capability getter alone does not implement a fixture.
+            with zipfile.ZipFile(path,"w") as z:
+                z.writestr("classes.dex",b"isDebugFixtureBackend getIsDebugFixtureBackend")
             with zipfile.ZipFile(path) as z:
-                with self.assertRaises(ValueError):audit.fixture_scan(z,z.infolist())
+                audit.fixture_scan(z,z.infolist(),"photos","offlineRelease")
+            for entry,marker in [
+                ("classes.dex",b"Lapp/acloudroid/suite/photos/data/SyntheticDebugPhotosBackend;"),
+                ("classes.dex",b"NativeCalendarGateway"),
+                ("classes.dex",b"SharedDemo"),
+                ("lib/arm64-v8a/libicloud_jni.so",b"synthetic-owner"),
+                ("lib/arm64-v8a/libicloud_jni.so",b"fixture-auth"),
+                ("assets/contacts.tsv",b"fake"),
+            ]:
+                with zipfile.ZipFile(path,"w") as z:z.writestr(entry,marker)
+                with zipfile.ZipFile(path) as z:
+                    with self.assertRaisesRegex(ValueError,"photos/offlineRelease: fixture (marker|asset).*"+entry):
+                        audit.fixture_scan(z,z.infolist(),"photos","offlineRelease")
     def test_duplicate_or_missing_manifest(self):
         for names in [[],["AndroidManifest.xml","AndroidManifest.xml"]]:
             with tempfile.TemporaryDirectory() as d:
