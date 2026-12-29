@@ -791,4 +791,23 @@ class ReviewP1RegressionAndStagingLeaseTest {
             assertTrue(h.coordinator.logout() is IntegrationResult.Success)
         }
     }
+
+    @Test
+    fun scopedLoadRejectsReservedMalformedAndClosedGateFramesWithoutReturningBytes() {
+        openHarness().use { h ->
+            var gate = false
+            val rogue = byteArrayOf(NativeCallbackStatus.LOAD_TAG_RECORD, 1, 2, 3)
+            var calls = 0
+            val wrapper = RegionBoundStore(SessionRegion.GLOBAL, object : SessionStoreNativeCallback by h.nativeCallback {
+                override fun load(): ByteArray { calls += 1; return rogue }
+            }) { gate }
+            assertArrayEquals(byteArrayOf(NativeCallbackStatus.LOAD_TAG_READ_FAILED), wrapper.load())
+            assertEquals(0,calls)
+            gate = true
+            assertArrayEquals(byteArrayOf(NativeCallbackStatus.LOAD_TAG_READ_FAILED), wrapper.load())
+            assertEquals(1,calls)
+            assertTrue(rogue.all { it == 0.toByte() })
+            assertArrayEquals(byteArrayOf(NativeCallbackStatus.LOAD_TAG_READ_FAILED), wrapper.load())
+        }
+    }
 }
