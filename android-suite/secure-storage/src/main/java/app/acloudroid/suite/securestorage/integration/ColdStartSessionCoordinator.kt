@@ -1205,7 +1205,8 @@ class ColdStartSessionCoordinator internal constructor(
             val incarnation = SingleOwnerScopeRegistry.nextIncarnation()
             val lease = SingleOwnerScopeRegistry.tryAcquire(ownerKey, incarnation)
                 ?: return IntegrationResult.Failure(IntegrationErrorCode.OWNER_CONFLICT)
-            return IntegrationResult.Success(
+            return try {
+                IntegrationResult.Success(
                 ColdStartSessionCoordinator(
                     sessionBridge = sessionBridge,
                     cacheCleaners = cacheCleaners.toList(),
@@ -1217,6 +1218,13 @@ class ColdStartSessionCoordinator internal constructor(
                     signInAttemptIdGenerator = signInAttemptIdGenerator,
                 ),
             )
+            } catch (failure: Throwable) {
+                // Construction never starts I/O or workers. If it fails after acquisition,
+                // revoke and release the exact just-acquired incarnation.
+                SingleOwnerScopeRegistry.revokeAuthority(lease)
+                SingleOwnerScopeRegistry.releaseOwnerSlot(lease)
+                throw failure
+            }
         }
     }
 }
