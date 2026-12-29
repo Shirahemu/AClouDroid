@@ -73,6 +73,13 @@ android {
 
 configurations.configureEach {
     exclude(group = "androidx.profileinstaller", module = "profileinstaller")
+    // :design debug tooling is for previews/tests, not the installed app surface.
+    if (name.endsWith("DebugRuntimeClasspath") || name.endsWith("DebugCompileClasspath")) {
+        exclude(group = "androidx.compose.ui", module = "ui-tooling")
+        exclude(group = "androidx.compose.ui", module = "ui-tooling-android")
+        exclude(group = "androidx.compose.ui", module = "ui-test-manifest")
+        exclude(group = "androidx.compose.ui", module = "ui-test-manifest-android")
+    }
 }
 
 dependencies {
