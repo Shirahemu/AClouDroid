@@ -35,12 +35,14 @@ The six Stage 2 standalone workflows at G0 remain immutable history; their Gradl
 | Owner / draft | Pinned source commit |
 |---|---|
 | Photos/JNI A1 #28 | d131fdb01bf9e6501dc9057b7bf6b90ccf788aa8 |
-| Drive/storage A2 #27 | d9d7cf3112729b38202006b815da4509a3c73bd7 |
+| Drive/storage A2 #27 | 298ba3f74e881851d831b1d9a04d6f0a8d1fa5cc |
 | Notes/transport A3 #24 | 42ae59c00bdfe5b46fc3da567f50e05f5cd03319 |
 | Calendar/QA A4 #23 | 7dcb48a2037bb52f86aebf73274c9279b7274107 |
-| Contacts/lifecycle A5 #25 | bd6a740ce15e8dd075bcbddd56a596e6bd0991ba |
+| Contacts/lifecycle A5 #25 | d8d19c0205fe131bb35fc0b959362fed706296d3 |
 | Reminders/package audit A6 #26 | 557ae3ada80c10c962341058cfbedbb20a523a6d |
 
 All six fork-specific head trees are integrated on the separate candidate only. Root owns shared registration and regenerated lock. No service dependency is independently allowed to ship fixture code in release/live. Scope ABI uses a backward-compatible 1.1 extension and strict schemaVersion 2 scoped request, whilst maintaining the original v1 response/callback contracts. Scoped auth/service runtime remains fixture-feature-only. Exact provenance, tests and blocked functionality are described in the agent draft PRs and shared matrix. Photos/Drive downloads remain DENIED until the trusted native publication permit, file identity and cross-cache/revocation tests are proved. Do not infer Apple protocol compatibility, ADP/PCS access, or release safety from an offline fixture.
 
 Final evidence must identify candidate SHA and tested tree, not simply assert prior agent results. Prior G0 local: 137 Rust tests, rustfmt, Clippy, Privacy source, 9 Photos audit mutations, 37 Drive fixture pairs / 23 validator tests passed. Final combined verification is pending until exact CI results.
+
+Follow-up source audits: all 12 main/live manifests now pass exact source policy. Drive and Contacts live overlays only grant INTERNET; neither enables live runtime. Contacts variant directories are concrete Gradle paths. Integrated Rust at initial Stage 3 tree: 163 workspace tests, 25 feature-mode JNI regression tests (overlapping suite, not additive unique total), fmt and both strict Clippy runs passed; independently compiled pure Kotlin JNI classes and ran 18 host JVM tests with actual fixture cdylib under -Xcheck:jni. The manifest-only fixes did not alter those Rust/JVM sources. Final Android proof pending.

@@ -5,7 +5,7 @@ Verifies all four variants (`offlineDebug`, `offlineRelease`, `liveDebug`, `live
 against the Stage 2 §5.4 least-privilege allowlist:
 - Exact package ID, minSdk=29, targetSdk=37, no sharedUserId.
 - Only the approved AndroidX self-signature DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION
-  (declared + used together, or neither). Zero network/storage/sensor permissions in D2.
+  (declared + used together, or neither). INTERNET is required only in live variants; no storage/sensor permissions.
 - allowBackup=false, usesCleartextTraffic=false, supportsRtl=true, debuggable strictly
   false/absent in release variants.
 - Exactly one Activity (`app.acloudroid.suite.drive.MainActivity`), exported=true, with
@@ -146,12 +146,21 @@ def audit_merged_manifest_xml(xml_text: str, spec: VariantSpec) -> None:
         declared_perms.append(pname)
 
     used_perms = []
+    internet_count = 0
     for tag in ("uses-permission", "uses-permission-sdk-23"):
         for p in root.findall(tag):
             pname = _attr(p, "name")
+            if pname == "android.permission.INTERNET":
+                if spec.flavor != "live" or tag != "uses-permission" or set(p.attrib) != {ANDROID_NS + "name"}:
+                    raise AuditError(f"{spec.name}: disallowed INTERNET declaration")
+                internet_count += 1
+                continue
             if pname != expected_dyn_perm:
                 raise AuditError(f"{spec.name}: disallowed <{tag} name={pname!r}>")
             used_perms.append(pname)
+
+    if internet_count != (1 if spec.flavor == "live" else 0):
+        raise AuditError(f"{spec.name}: exact INTERNET overlay required in live only")
 
     if bool(declared_perms) != bool(used_perms):
         raise AuditError(

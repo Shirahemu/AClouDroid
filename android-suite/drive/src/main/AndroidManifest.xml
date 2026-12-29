@@ -3,7 +3,7 @@
 
     <!--
         Least-privilege manifest for the independent AClouDroid Drive read-only shell:
-        - Zero network, storage, or sensor permissions in offline variants and unwired live shell.
+        - Zero network, storage, or sensor permissions in offline variants; live overlay adds INTERNET only.
         - No Storage Access Framework export, no DocumentsProvider, no FileProvider, no external viewer intents.
         - No cleartext traffic, no Android backup, no sharedUserId, no analytics providers.
     -->

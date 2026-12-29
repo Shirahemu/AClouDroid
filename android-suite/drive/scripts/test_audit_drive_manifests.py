@@ -101,6 +101,24 @@ class DriveManifestAuditMutationTest(unittest.TestCase):
         with self.assertRaises(audit.AuditError):
             audit.audit_merged_manifest_xml(mutated, self.debug_spec)
 
+    def test_live_requires_exact_internet_only_overlay(self) -> None:
+        live = VALID_OFFLINE_DEBUG_XML.replace("app.acloudroid.suite.drive", "app.acloudroid.suite.drive.live")
+        live = live.replace("app.acloudroid.suite.drive.live.MainActivity", "app.acloudroid.suite.drive.MainActivity")
+        spec = audit.VARIANT_SPECS[2]
+        permission = '<uses-permission android:name="android.permission.INTERNET" />'
+        valid = live.replace("<application", permission + "<application")
+        audit.audit_merged_manifest_xml(valid, spec)
+        for candidate in (
+            live,
+            valid.replace(permission, permission + permission),
+            valid.replace(permission, '<uses-permission android:name="android.permission.INTERNET" android:maxSdkVersion="35" />'),
+            valid.replace(permission, permission + '<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />'),
+        ):
+            with self.assertRaises(audit.AuditError):
+                audit.audit_merged_manifest_xml(candidate, spec)
+        release = valid.replace('android:debuggable="true"', 'android:debuggable="false"')
+        audit.audit_merged_manifest_xml(release, audit.VARIANT_SPECS[3])
+
     def test_rejects_debuggable_release(self) -> None:
         with self.assertRaises(audit.AuditError):
             audit.audit_merged_manifest_xml(VALID_OFFLINE_DEBUG_XML, self.release_spec)
