@@ -11,6 +11,8 @@ import app.acloudroid.suite.photos.storage.PhotosSandboxCache
 object PlatformPhotosBackendFactory {
     internal val previewExample: Triple<String, String, String>? = null
 
+    fun create(context: android.content.Context,cache: PhotosSandboxCache): PhotosBackendGateway = create(cache)
+
     fun create(cache: PhotosSandboxCache): PhotosBackendGateway =
         DisconnectedReleasePhotosBackendFactory.create()
 }

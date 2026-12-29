@@ -87,6 +87,9 @@ interface PhotosBackendGateway {
 
     fun setDebugScenario(scenario: PhotosDebugScenario) {}
 
+    /** Called off the UI thread when owning Activity is destroyed. */
+    fun dispose() {}
+
     /**
      * Reports whether previous session storage (ciphertext/key artifacts managed outside UI) is
      * verified clean, requires cleanup, or is uncertain on cold start. Must be invoked off UI thread.

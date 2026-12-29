@@ -9,8 +9,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.ui.platform.LocalContext
 
 /**
- * Applies `FLAG_SECURE` while sensitive screens (credential/2FA entry and private file preview)
- * are displayed so screenshots and system recents do not capture sensitive content.
+ * Activity maintains FLAG_SECURE over its whole lifetime. Never clear it on composition disposal.
  */
 @Composable
 internal fun SecureWindowEffect() {
@@ -19,7 +18,7 @@ internal fun SecureWindowEffect() {
         val window = context.findActivity()?.window
         window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         onDispose {
-            window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            // Activity keeps the secure flag until its window is destroyed.
         }
     }
 }

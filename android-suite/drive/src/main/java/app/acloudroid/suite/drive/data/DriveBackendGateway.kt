@@ -69,6 +69,8 @@ interface DriveBackendGateway {
 
     fun clearPreviousSessionArtifacts(): DriveCleanupOutcome = DriveCleanupOutcome.ConfirmedClean
 
+    suspend fun retryPreviousSessionCleanup(): DriveCleanupOutcome = clearPreviousSessionArtifacts()
+
     suspend fun beginSignIn(
         region: DriveRegion,
         accountIdentifier: String,

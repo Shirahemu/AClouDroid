@@ -6,4 +6,18 @@
     <string name="search">Search contacts</string>
     <string name="empty">No matching contacts</string>
     <string name="back">Back to contacts</string>
+    <string name="demo_consent">Open fictional contacts through the local native test session. No account or network is used.</string>
+    <string name="open_demo">Open sample contacts</string>
+    <string name="working">Working…</string>
+    <string name="cancel">Cancel</string>
+    <string name="sign_out">Close sample session</string>
+    <string name="cleanup_pending">Local cleanup is pending. Access is blocked until cleanup succeeds.</string>
+    <string name="retry_cleanup">Retry cleanup</string>
+    <string name="read_failed">The sample session could not be opened safely.</string>
+    <string name="unnamed">Unnamed contact</string>
+    <string name="unnamed_group">Unnamed group</string>
+    <string name="all_groups">All contacts</string>
+    <string name="phone">Phone</string>
+    <string name="email">Email</string>
+    <string name="address">Address</string>
 </resources>

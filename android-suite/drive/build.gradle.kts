@@ -29,6 +29,12 @@ android {
         }
     }
 
+    sourceSets {
+        listOf("offlineDebug", "offlineRelease", "liveDebug", "liveRelease").forEach { variant ->
+            maybeCreate(variant).jniLibs.srcDir("build/generated/drive-jni/$variant")
+        }
+    }
+
     buildTypes {
         debug {
             isMinifyEnabled = false
@@ -55,6 +61,7 @@ android {
     }
 
     packaging {
+        jniLibs.keepDebugSymbols += "**/libandroidx.graphics.path.so"
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
@@ -81,6 +88,8 @@ configurations.configureEach {
 
 dependencies {
     implementation(project(":design"))
+    implementation(project(":secure-storage"))
+    implementation(project(":jni-bridge"))
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.lifecycle.runtime.ktx)

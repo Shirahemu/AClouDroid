@@ -21,12 +21,26 @@ android {
     }
     buildFeatures { compose = true }
     packaging.jniLibs.keepDebugSymbols += "**/libandroidx.graphics.path.so"
-    sourceSets.getByName("debug").assets.srcDir("../../rust-core/crates/icloud-calendar/fixtures")
+    packaging.jniLibs.useLegacyPackaging = false
+    packaging.resources.excludes += "/META-INF/{AL2.0,LGPL2.1}"
+    packaging.resources.excludes += "/META-INF/*.version"
+    flavorDimensions += "transport"
+    productFlavors {
+        create("offline") { dimension = "transport"; isDefault = true }
+        create("live") { dimension = "transport"; applicationIdSuffix = ".live" }
+    }
+    for (variant in listOf("offlineDebug", "offlineRelease", "liveDebug", "liveRelease")) {
+        sourceSets.maybeCreate(variant).jniLibs.srcDir("build/generated/calendar-jni/$variant")
+    }
+    buildTypes {
+        release {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+        }
+    }
 }
 
-androidComponents {
-    beforeVariants(selector().withBuildType("release")) { it.enable = false }
-}
 
 // The design module's debug tooling/test manifest supplies exported preview
 // activities. Neither is part of the standalone APK; instrumentation launches
@@ -41,6 +55,9 @@ configurations.configureEach {
 
 dependencies {
     implementation(project(":design"))
+    implementation(libs.androidx.lifecycle.runtime.ktx)
+    implementation(project(":jni-bridge"))
+    implementation(project(":secure-storage"))
     implementation(libs.androidx.activity.compose)
     testImplementation(libs.junit)
     androidTestImplementation(platform(libs.androidx.compose.bom))

@@ -1,5 +1,5 @@
 plugins {
-    id("com.android.application")
+    alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
 }
 
@@ -16,6 +16,16 @@ android {
         versionCode = 1
         versionName = "0.1.0-offline"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
+    }
+
+    flavorDimensions += "transport"
+    productFlavors {
+        create("offline") { dimension = "transport"; isDefault = true }
+        create("live") { dimension = "transport"; applicationIdSuffix = ".live"; versionNameSuffix = "-live" }
+    }
+    listOf("offlineDebug", "offlineRelease", "liveDebug", "liveRelease").forEach { variant ->
+        sourceSets.maybeCreate(variant).jniLibs.srcDir("build/generated/reminders-jni/$variant")
     }
 
     buildTypes {
@@ -44,6 +54,10 @@ android {
     }
 
     packaging {
+        jniLibs {
+            useLegacyPackaging = false
+            keepDebugSymbols += "**/libandroidx.graphics.path.so"
+        }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
@@ -70,6 +84,8 @@ dependencies {
         exclude(group = "androidx.compose.ui", module = "ui-tooling-android")
         exclude(group = "androidx.compose.ui", module = "ui-test-manifest")
     }
+    implementation(project(":jni-bridge"))
+    implementation(project(":secure-storage"))
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.lifecycle.runtime.ktx)
@@ -87,18 +103,10 @@ dependencies {
     androidTestImplementation(libs.androidx.compose.ui.test.junit4)
 }
 
-val generatedJni = layout.buildDirectory.dir("generated/reminders/jniLibs")
-val sdkDirectory = androidComponents.sdkComponents.sdkDirectory
-val fixtureBridge = tasks.register<Exec>("buildRemindersFixtureBridge") {
-    val script = layout.projectDirectory.file("native/build.sh")
-    val core = rootProject.layout.projectDirectory.dir("../rust-core")
-    inputs.files(script, layout.projectDirectory.file("native/bridge.rs"),
-        core.file("crates/icloud-reminders/src/lib.rs"), core.file("rust-toolchain.toml"))
-    outputs.dir(generatedJni)
-    commandLine("bash", script.asFile.absolutePath, sdkDirectory.get().asFile.absolutePath,
-        generatedJni.get().asFile.absolutePath)
-}
-android.sourceSets["main"].jniLibs.srcDir(generatedJni.get().asFile)
-tasks.configureEach {
-    if (name.startsWith("merge") && name.endsWith("JniLibFolders")) dependsOn(fixtureBridge)
+
+configurations.configureEach {
+    exclude(group = "androidx.profileinstaller", module = "profileinstaller")
+    exclude(group = "androidx.compose.ui", module = "ui-tooling")
+    exclude(group = "androidx.compose.ui", module = "ui-tooling-android")
+    exclude(group = "androidx.compose.ui", module = "ui-test-manifest")
 }

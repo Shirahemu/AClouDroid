@@ -30,7 +30,7 @@ use crate::error::{BridgeErrorCode, BridgeErrorDto, RecoveryReasonDto};
 /// Current JNI ABI major version (breaking changes increment major).
 pub const JNI_ABI_MAJOR: u32 = 1;
 /// Current JNI ABI minor version (backward-compatible additions increment minor).
-pub const JNI_ABI_MINOR: u32 = 0;
+pub const JNI_ABI_MINOR: u32 = 1;
 /// Current strict UTF-8 JSON DTO schema version.
 pub const DTO_SCHEMA_VERSION: u32 = 1;
 

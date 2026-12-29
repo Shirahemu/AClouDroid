@@ -9,5 +9,6 @@ import app.acloudroid.suite.drive.storage.DriveSandboxCache
 object PlatformDriveBackendFactory {
     const val isSyntheticFixtureBuild: Boolean = true
 
-    fun create(cache: DriveSandboxCache): DriveBackendGateway = SyntheticDebugDriveBackend(cache)
+    fun create(cache: DriveSandboxCache, context: android.content.Context? = null): DriveBackendGateway =
+        if (context == null) SyntheticDebugDriveBackend(cache) else ScopedNativeDriveBackend(context.applicationContext)
 }

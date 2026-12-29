@@ -29,6 +29,15 @@ impl Method {
         }
     }
 
+    pub(crate) fn matches_read_operation(self, url: &ValidatedUrl) -> bool {
+        use icloud_policy::ReadMethod;
+        match url.read_operation().map(|op| op.method()) {
+            None => true,
+            Some(ReadMethod::Get) => self == Self::Get,
+            Some(ReadMethod::Post) => self == Self::Post,
+        }
+    }
+
     pub(crate) const fn allows_body(self) -> bool {
         matches!(self, Self::Post)
     }
@@ -158,6 +167,15 @@ impl Request {
         &self.url
     }
 
+    /// Bounded payload inspection for trusted synthetic executors. Never log it.
+    pub fn body(&self) -> &RequestBody {
+        &self.body
+    }
+
+    pub fn max_response_bytes(&self) -> Option<u64> {
+        self.max_response_bytes
+    }
+
     pub fn headers(&self) -> &SafeHeaders {
         &self.headers
     }
@@ -184,6 +202,26 @@ impl fmt::Debug for Request {
             .field("cancel", &self.cancel)
             .finish()
     }
+}
+
+/// Service metadata permits only a regional session cookie and canonical Origin/Referer.
+pub(crate) fn enforce_service_credentials(
+    url: &ValidatedUrl,
+    credentials: Option<&SessionCredentials>,
+) -> Result<(), TransportError> {
+    if url.read_operation().is_none() {
+        return Ok(());
+    }
+    let Some(creds) = credentials else {
+        return Err(TransportError::InvalidRequest);
+    };
+    if creds.cookie().is_none() {
+        return Err(TransportError::InvalidRequest);
+    }
+    if creds.authorization().is_some() || !creds.apple_headers().is_empty() {
+        return Err(TransportError::CredentialsNotAllowedInScope);
+    }
+    Ok(())
 }
 
 /// Builder for [`Request`] enforcing method/body and scope/credential invariants before send.
@@ -269,6 +307,10 @@ impl RequestBuilder {
 
     /// Validates all request invariants and builds the [`Request`].
     pub fn build(self) -> Result<Request, TransportError> {
+        enforce_service_credentials(&self.url, self.credentials.as_ref())?;
+        if !self.method.matches_read_operation(&self.url) {
+            return Err(TransportError::InvalidRequest);
+        }
         if matches!(self.url.scope(), RequestScope::Auth) {
             return Err(TransportError::AuthScopeRequiresAuthRequest);
         }

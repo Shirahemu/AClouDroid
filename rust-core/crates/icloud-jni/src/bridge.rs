@@ -43,6 +43,10 @@ use crate::protocol::{
     project_album_assets_page_dto, project_changes_page_dto, project_photo_page_dto,
     project_refresh_urls_dto,
 };
+use crate::scoped::{
+    ScopedCreate, ScopedOperation, ScopedRead, ScopedService, ServiceScope, decode_scoped,
+    valid_long,
+};
 use crate::store_worker::{StoreBackend, StoreWorkerHandle, StoreWorkerProxy, StoreWriteMode};
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -51,6 +55,13 @@ type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// tests (`ScriptedAuth`/`ScriptedSession`/`ScriptedMedia`) share the exact same `BridgeInstance`.
 trait FacadeOps: Send + Sync {
     fn status(&self) -> FacadeSessionStatus;
+    #[cfg(feature = "stage3-fixture")]
+    fn scoped_service<'a>(
+        &'a self,
+        operation: ScopedOperation,
+        generation: u64,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<serde_json::Value, BridgeErrorDto>>;
     fn cancel_sign_in(&self);
     fn retry_cleanup(&self) -> Result<FacadeSessionStatus, FacadeError>;
 
@@ -151,6 +162,19 @@ where
     M: MediaHttpClient + 'static,
     St: SessionStore + 'static,
 {
+    #[cfg(feature = "stage3-fixture")]
+    fn scoped_service<'a>(
+        &'a self,
+        operation: ScopedOperation,
+        generation: u64,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<serde_json::Value, BridgeErrorDto>> {
+        Box::pin(async move {
+            crate::service_dispatch::read(self.service_session(), operation, generation, cancel)
+                .await
+        })
+    }
+
     fn status(&self) -> FacadeSessionStatus {
         AccountPhotosFacade::status(self)
     }
@@ -307,9 +331,18 @@ const STATE_CLOSED: u8 = 3;
 /// and Tokio runtime shutdown).
 pub const DEFAULT_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
+struct BridgeRegistration {
+    scope: ServiceScope,
+    fixture: bool,
+    max_concurrent_ops: usize,
+    max_media_handles: usize,
+}
+
 /// Owned per-bridge runtime, facade, handle tables, and blocking store worker.
 pub struct BridgeInstance {
     owner_id: u64,
+    scope: ServiceScope,
+    fixture: bool,
     lifecycle: AtomicU8,
     active_calls_lock: Mutex<usize>,
     active_calls_cvar: Condvar,
@@ -319,6 +352,7 @@ pub struct BridgeInstance {
     ops: Mutex<OperationTable>,
     auth_attempts: Mutex<AuthAttemptTable>,
     media_handles: Mutex<MediaHandleTable>,
+    scoped_cursors: Mutex<crate::scoped::ScopedCursors>,
     store_worker: StoreWorkerHandle,
     store_proxy: StoreWorkerProxy,
 }
@@ -355,9 +389,8 @@ impl Drop for OpRegistrationGuard<'_> {
 impl BridgeInstance {
     fn new(
         owner_id: u64,
+        config: BridgeRegistration,
         facade: Arc<dyn FacadeOps>,
-        max_concurrent_ops: usize,
-        max_media_handles: usize,
         store_worker: StoreWorkerHandle,
         store_proxy: StoreWorkerProxy,
     ) -> Result<Self, BridgeErrorDto> {
@@ -371,15 +404,18 @@ impl BridgeInstance {
 
         Ok(Self {
             owner_id,
+            scope: config.scope,
+            fixture: config.fixture,
             lifecycle: AtomicU8::new(STATE_OPEN),
             active_calls_lock: Mutex::new(0),
             active_calls_cvar: Condvar::new(),
             facade,
             runtime: Mutex::new(Some(runtime)),
-            op_semaphore: Arc::new(Semaphore::new(max_concurrent_ops)),
+            op_semaphore: Arc::new(Semaphore::new(config.max_concurrent_ops)),
             ops: Mutex::new(OperationTable::new()),
             auth_attempts: Mutex::new(AuthAttemptTable::new(owner_id)),
-            media_handles: Mutex::new(MediaHandleTable::new(owner_id, max_media_handles)),
+            media_handles: Mutex::new(MediaHandleTable::new(owner_id, config.max_media_handles)),
+            scoped_cursors: Mutex::new(crate::scoped::ScopedCursors::new()),
             store_worker,
             store_proxy,
         })
@@ -488,6 +524,9 @@ impl BridgeInstance {
         }
         if let Ok(mut handles) = self.media_handles.lock() {
             handles.clear();
+        }
+        if let Ok(mut cursors) = self.scoped_cursors.lock() {
+            cursors.clear();
         }
         self.store_worker.begin_shutdown();
 
@@ -634,6 +673,10 @@ impl BridgeRegistry {
         if let Err(err) = ensure_not_reentrant() {
             return encode_error_envelope(err);
         }
+        // V2 uses a distinct exact schema; never downgrade malformed requests into an accepted V1.
+        if let Ok(scoped) = decode_scoped::<ScopedCreate>(req_json) {
+            return self.create_scoped_fixture(scoped, store_backend);
+        }
         let req: CreateBridgeRequestDto = match decode_request_json(req_json) {
             Ok(r) => r,
             Err(err) => return encode_error_envelope(err),
@@ -670,9 +713,12 @@ impl BridgeRegistry {
         };
 
         self.register_instance(
-            region,
-            max_concurrent_ops,
-            limits.max_media_handles,
+            BridgeRegistration {
+                scope: ServiceScope::photos_legacy(region.into()),
+                fixture: false,
+                max_concurrent_ops,
+                max_media_handles: limits.max_media_handles,
+            },
             facade,
             store_worker,
             store_proxy,
@@ -725,20 +771,271 @@ impl BridgeRegistry {
         };
 
         self.register_instance(
-            region,
-            max_concurrent_ops,
-            limits.max_media_handles,
+            BridgeRegistration {
+                scope: ServiceScope::photos_legacy(region.into()),
+                fixture: false,
+                max_concurrent_ops,
+                max_media_handles: limits.max_media_handles,
+            },
             facade,
             store_worker,
             store_proxy,
         )
     }
 
+    fn create_scoped_fixture<B: StoreBackend>(&self, request: ScopedCreate, backend: B) -> Vec<u8> {
+        let scope = match ServiceScope::new(&request) {
+            Ok(scope) => scope,
+            Err(err) => return encode_error_envelope(err),
+        };
+        if scope.live() || scope.region() != crate::protocol::RegionDto::Global {
+            return encode_error_envelope(BridgeErrorDto::simple(BridgeErrorCode::PolicyViolation));
+        }
+        #[cfg(not(feature = "stage3-fixture"))]
+        {
+            let _ = (scope, backend);
+            encode_error_envelope(BridgeErrorDto::simple(BridgeErrorCode::PolicyViolation))
+        }
+        #[cfg(feature = "stage3-fixture")]
+        {
+            let req = CreateBridgeRequestDto {
+                schema_version: DTO_SCHEMA_VERSION,
+                region: request.region,
+                max_concurrent_ops: request.max_concurrent_ops,
+                max_media_handles: request.max_media_handles,
+            };
+            let (max_ops, limits) = match parse_create_config(&req) {
+                Ok(v) => v,
+                Err(err) => return encode_error_envelope(err),
+            };
+            let (store_worker, store_proxy) = match StoreWorkerHandle::spawn(backend) {
+                Ok(pair) => pair,
+                Err(_) => {
+                    return encode_error_envelope(BridgeErrorDto::simple(BridgeErrorCode::Unknown));
+                }
+            };
+            let facade =
+                match crate::fixture::build(scope.service(), Arc::new(store_proxy.clone()), limits)
+                {
+                    Ok(f) => Arc::new(f),
+                    Err(e) => {
+                        store_worker.shutdown();
+                        return encode_error_envelope(BridgeErrorDto::from_facade_error(e));
+                    }
+                };
+            self.register_instance(
+                BridgeRegistration {
+                    scope,
+                    fixture: true,
+                    max_concurrent_ops: max_ops,
+                    max_media_handles: limits.max_media_handles,
+                },
+                facade,
+                store_worker,
+                store_proxy,
+            )
+        }
+    }
+
+    pub fn begin_fixture(&self, owner_id: u64, op_id: u64, request: &[u8]) -> Vec<u8> {
+        if !self.get_open(owner_id).is_ok_and(|o| o.fixture) {
+            return encode_error_envelope(BridgeErrorDto::simple(BridgeErrorCode::PolicyViolation));
+        }
+        #[cfg(feature = "stage3-fixture")]
+        return self.begin_sign_in(
+            owner_id,
+            op_id,
+            request,
+            b"stage3-fixture@example.invalid",
+            b"isolated synthetic input",
+        );
+        #[cfg(not(feature = "stage3-fixture"))]
+        {
+            let _ = (op_id, request);
+            encode_error_envelope(BridgeErrorDto::simple(BridgeErrorCode::PolicyViolation))
+        }
+    }
+
+    pub fn verify_fixture(&self, owner_id: u64, op_id: u64, request: &[u8]) -> Vec<u8> {
+        if !self.get_open(owner_id).is_ok_and(|o| o.fixture) {
+            return encode_error_envelope(BridgeErrorDto::simple(BridgeErrorCode::PolicyViolation));
+        }
+        #[cfg(feature = "stage3-fixture")]
+        return self.verify_second_factor(owner_id, op_id, request, b"123456");
+        #[cfg(not(feature = "stage3-fixture"))]
+        {
+            let _ = (op_id, request);
+            encode_error_envelope(BridgeErrorDto::simple(BridgeErrorCode::PolicyViolation))
+        }
+    }
+
+    /// The new scoped read export has no route to recent-deleted or media publication.
+    pub fn scoped_read(&self, owner_id: u64, op_id: u64, request: &[u8]) -> Vec<u8> {
+        let instance = match self.get_open(owner_id) {
+            Ok(v) => v,
+            Err(e) => return encode_error_envelope(e),
+        };
+        if !instance.fixture {
+            return encode_error_envelope(BridgeErrorDto::simple(BridgeErrorCode::PolicyViolation));
+        }
+        let req: ScopedRead = match decode_scoped(request) {
+            Ok(v) => v,
+            Err(e) => return encode_error_envelope(e),
+        };
+        let status = instance.facade.status().summary;
+        if let Err(e) = instance.scope.validate_read(
+            &req,
+            op_id,
+            status.generation,
+            status.state == SessionStateKind::Active,
+        ) {
+            return encode_error_envelope(e);
+        }
+        use crate::scoped::PageContext;
+        let mut pagination = None;
+        let response = match req.operation {
+            ScopedOperation::PhotosPrimaryZone {} => self.check_primary_zone(owner_id, op_id),
+            ScopedOperation::PhotosAlbums {} => {
+                self.fetch_albums(owner_id, op_id, br#"{"schemaVersion":1}"#)
+            }
+            operation @ (ScopedOperation::PhotosLibraryPage { .. }
+            | ScopedOperation::PhotosAlbumAssets { .. }) => {
+                let (context, token) = match operation {
+                    ScopedOperation::PhotosLibraryPage { cursor } => (PageContext::Library, cursor),
+                    ScopedOperation::PhotosAlbumAssets { album_id, cursor } => {
+                        (PageContext::Album(album_id), cursor)
+                    }
+                    _ => {
+                        return encode_error_envelope(BridgeErrorDto::simple(
+                            BridgeErrorCode::InvalidRequest,
+                        ));
+                    }
+                };
+                let chain = match instance.scoped_cursors.lock() {
+                    Ok(mut t) => match t.consume(req.generation, &context, token) {
+                        Ok(x) => x,
+                        Err(e) => return encode_error_envelope(e),
+                    },
+                    Err(_) => {
+                        return encode_error_envelope(BridgeErrorDto::simple(
+                            BridgeErrorCode::Unknown,
+                        ));
+                    }
+                };
+                let mut body =
+                    serde_json::json!({"schemaVersion":DTO_SCHEMA_VERSION,"resultsLimit":50});
+                if let Some(marker) = chain.marker.as_ref() {
+                    body["continuationMarker"] = serde_json::json!(marker);
+                }
+                if let PageContext::Album(ref id) = context {
+                    body["albumId"] = serde_json::json!(id);
+                }
+                let bytes = match serde_json::to_vec(&body) {
+                    Ok(x) => x,
+                    Err(_) => {
+                        return encode_error_envelope(BridgeErrorDto::simple(
+                            BridgeErrorCode::Unknown,
+                        ));
+                    }
+                };
+                let res = match context {
+                    PageContext::Library => self.fetch_library_page(owner_id, op_id, &bytes),
+                    PageContext::Album(_) => self.fetch_album_assets(owner_id, op_id, &bytes),
+                };
+                pagination = Some((context, chain));
+                res
+            }
+            other => {
+                #[cfg(feature = "stage3-fixture")]
+                {
+                    if !instance.fixture || other.service() == ScopedService::Photos {
+                        return encode_error_envelope(BridgeErrorDto::simple(
+                            BridgeErrorCode::PolicyViolation,
+                        ));
+                    }
+                    let (_permit, cancel, _guard) = match instance.begin_op(op_id) {
+                        Ok(v) => v,
+                        Err(e) => return encode_error_envelope(e),
+                    };
+                    match instance.block_on(instance.facade.scoped_service(
+                        other,
+                        req.generation,
+                        cancel.clone(),
+                    )) {
+                        Ok(Ok(value)) if !cancel.is_cancelled() => {
+                            encode_success_envelope(value, false, false)
+                        }
+                        Ok(Ok(_)) => encode_error_envelope(BridgeErrorDto::simple(
+                            BridgeErrorCode::Cancelled,
+                        )),
+                        Ok(Err(e)) | Err(e) => encode_error_envelope(e),
+                    }
+                }
+                #[cfg(not(feature = "stage3-fixture"))]
+                {
+                    let _ = other;
+                    encode_error_envelope(BridgeErrorDto::simple(BridgeErrorCode::PolicyViolation))
+                }
+            }
+        };
+        let after = instance.facade.status().summary;
+        if instance.check_open().is_err()
+            || after.generation != req.generation
+            || after.state != SessionStateKind::Active
+        {
+            return encode_error_envelope(BridgeErrorDto::simple(
+                BridgeErrorCode::SessionInvalidated,
+            ));
+        }
+        // Remove raw synchronization/continuation tokens from scoped responses.
+        if let Some((context, chain)) = pagination {
+            let mut envelope: serde_json::Value = match serde_json::from_slice(&response) {
+                Ok(x) => x,
+                Err(_) => {
+                    return encode_error_envelope(BridgeErrorDto::simple(BridgeErrorCode::Parse));
+                }
+            };
+            if envelope["ok"] == true {
+                let Some(data) = envelope["data"].as_object_mut() else {
+                    return encode_error_envelope(BridgeErrorDto::simple(BridgeErrorCode::Parse));
+                };
+                data.remove("syncToken");
+                let marker = data
+                    .remove("continuationMarker")
+                    .and_then(|v| v.as_str().map(str::to_owned));
+                if let Some(marker) = marker {
+                    let token = match instance.scoped_cursors.lock() {
+                        Ok(mut t) => {
+                            match t.issue(owner_id, req.generation, context, chain, marker) {
+                                Ok(x) => x,
+                                Err(e) => return encode_error_envelope(e),
+                            }
+                        }
+                        Err(_) => {
+                            return encode_error_envelope(BridgeErrorDto::simple(
+                                BridgeErrorCode::Unknown,
+                            ));
+                        }
+                    };
+                    data.insert(
+                        "continuationMarker".to_owned(),
+                        serde_json::Value::String(token),
+                    );
+                }
+            }
+            return match serde_json::to_vec(&envelope) {
+                Ok(b) if b.len() <= MAX_DTO_JSON_BYTES => b,
+                _ => {
+                    encode_error_envelope(BridgeErrorDto::simple(BridgeErrorCode::PayloadTooLarge))
+                }
+            };
+        }
+        response
+    }
+
     fn register_instance(
         &self,
-        region: Region,
-        max_concurrent_ops: usize,
-        max_media_handles: usize,
+        config: BridgeRegistration,
         facade: Arc<dyn FacadeOps>,
         store_worker: StoreWorkerHandle,
         store_proxy: StoreWorkerProxy,
@@ -757,25 +1054,27 @@ impl BridgeRegistry {
         }
 
         let owner_id = guard.next_owner_id;
-        guard.next_owner_id = guard.next_owner_id.saturating_add(1);
-        let instance = match BridgeInstance::new(
-            owner_id,
-            facade,
-            max_concurrent_ops,
-            max_media_handles,
-            store_worker,
-            store_proxy,
-        ) {
-            Ok(inst) => Arc::new(inst),
-            Err(err) => return encode_error_envelope(err),
-        };
+        // The JVM Long boundary is signed; never saturate/reuse an already issued owner.
+        if !valid_long(owner_id) {
+            drop(guard);
+            store_worker.shutdown();
+            return encode_error_envelope(BridgeErrorDto::simple(BridgeErrorCode::QueueFull));
+        }
+        guard.next_owner_id += 1;
+        let region = config.scope.region();
+        let max_concurrent_ops = config.max_concurrent_ops;
+        let instance =
+            match BridgeInstance::new(owner_id, config, facade, store_worker, store_proxy) {
+                Ok(inst) => Arc::new(inst),
+                Err(err) => return encode_error_envelope(err),
+            };
         let status = instance.status_dto();
         guard.instances.insert(owner_id, instance);
 
         encode_success_envelope(
             CreateBridgeResponseDto {
                 owner_id,
-                region: region.into(),
+                region,
                 max_concurrent_ops,
                 status,
             },
@@ -786,7 +1085,7 @@ impl BridgeRegistry {
 
     fn get_open(&self, owner_id: u64) -> Result<Arc<BridgeInstance>, BridgeErrorDto> {
         ensure_not_reentrant()?;
-        if owner_id == 0 {
+        if !valid_long(owner_id) {
             return Err(BridgeErrorDto::simple(BridgeErrorCode::InvalidHandle));
         }
         let guard = self
@@ -811,7 +1110,7 @@ impl BridgeRegistry {
         if let Err(err) = ensure_not_reentrant() {
             return encode_error_envelope(err);
         }
-        if owner_id == 0 {
+        if !valid_long(owner_id) {
             return encode_error_envelope(BridgeErrorDto::simple(BridgeErrorCode::InvalidHandle));
         }
         let instance = self
@@ -838,7 +1137,7 @@ impl BridgeRegistry {
         if let Err(err) = ensure_not_reentrant() {
             return encode_error_envelope(err);
         }
-        if owner_id == 0 || op_id == 0 {
+        if !valid_long(owner_id) || !valid_long(op_id) {
             return encode_error_envelope(BridgeErrorDto::simple(BridgeErrorCode::InvalidRequest));
         }
         let instance = self
@@ -1166,6 +1465,9 @@ impl BridgeRegistry {
         if let Ok(mut attempts) = instance.auth_attempts.lock() {
             attempts.clear();
         }
+        if let Ok(mut cursors) = instance.scoped_cursors.lock() {
+            cursors.clear();
+        }
         if let Ok(mut handles) = instance.media_handles.lock() {
             handles.clear();
         }
@@ -1178,8 +1480,16 @@ impl BridgeRegistry {
         }
     }
 
+    fn get_photos(&self, owner_id: u64) -> Result<Arc<BridgeInstance>, BridgeErrorDto> {
+        let instance = self.get_open(owner_id)?;
+        if instance.scope.service() != ScopedService::Photos {
+            return Err(BridgeErrorDto::simple(BridgeErrorCode::PolicyViolation));
+        }
+        Ok(instance)
+    }
+
     pub fn check_primary_zone(&self, owner_id: u64, op_id: u64) -> Vec<u8> {
-        let instance = match self.get_open(owner_id) {
+        let instance = match self.get_photos(owner_id) {
             Ok(i) => i,
             Err(err) => return encode_error_envelope(err),
         };
@@ -1195,7 +1505,7 @@ impl BridgeRegistry {
     }
 
     pub fn fetch_library_page(&self, owner_id: u64, op_id: u64, req_json: &[u8]) -> Vec<u8> {
-        let instance = match self.get_open(owner_id) {
+        let instance = match self.get_photos(owner_id) {
             Ok(i) => i,
             Err(err) => return encode_error_envelope(err),
         };
@@ -1226,7 +1536,7 @@ impl BridgeRegistry {
     }
 
     pub fn fetch_changes(&self, owner_id: u64, op_id: u64, req_json: &[u8]) -> Vec<u8> {
-        let instance = match self.get_open(owner_id) {
+        let instance = match self.get_photos(owner_id) {
             Ok(i) => i,
             Err(err) => return encode_error_envelope(err),
         };
@@ -1257,7 +1567,7 @@ impl BridgeRegistry {
     }
 
     pub fn refresh_asset_urls(&self, owner_id: u64, op_id: u64, req_json: &[u8]) -> Vec<u8> {
-        let instance = match self.get_open(owner_id) {
+        let instance = match self.get_photos(owner_id) {
             Ok(i) => i,
             Err(err) => return encode_error_envelope(err),
         };
@@ -1293,7 +1603,7 @@ impl BridgeRegistry {
         op_id: u64,
         req_json: &[u8],
     ) -> Vec<u8> {
-        let instance = match self.get_open(owner_id) {
+        let instance = match self.get_photos(owner_id) {
             Ok(i) => i,
             Err(err) => return encode_error_envelope(err),
         };
@@ -1333,7 +1643,7 @@ impl BridgeRegistry {
         op_id: u64,
         req_json: &[u8],
     ) -> Vec<u8> {
-        let instance = match self.get_open(owner_id) {
+        let instance = match self.get_photos(owner_id) {
             Ok(i) => i,
             Err(err) => return encode_error_envelope(err),
         };
@@ -1357,7 +1667,7 @@ impl BridgeRegistry {
     }
 
     pub fn fetch_albums(&self, owner_id: u64, op_id: u64, req_json: &[u8]) -> Vec<u8> {
-        let instance = match self.get_open(owner_id) {
+        let instance = match self.get_photos(owner_id) {
             Ok(i) => i,
             Err(err) => return encode_error_envelope(err),
         };
@@ -1387,7 +1697,7 @@ impl BridgeRegistry {
     }
 
     pub fn fetch_album_assets(&self, owner_id: u64, op_id: u64, req_json: &[u8]) -> Vec<u8> {
-        let instance = match self.get_open(owner_id) {
+        let instance = match self.get_photos(owner_id) {
             Ok(i) => i,
             Err(err) => return encode_error_envelope(err),
         };
@@ -1418,7 +1728,7 @@ impl BridgeRegistry {
     }
 
     pub fn fetch_smart_album_page(&self, owner_id: u64, op_id: u64, req_json: &[u8]) -> Vec<u8> {
-        let instance = match self.get_open(owner_id) {
+        let instance = match self.get_photos(owner_id) {
             Ok(i) => i,
             Err(err) => return encode_error_envelope(err),
         };
@@ -1453,7 +1763,7 @@ impl BridgeRegistry {
     }
 
     pub fn fetch_counts(&self, owner_id: u64, op_id: u64, req_json: &[u8]) -> Vec<u8> {
-        let instance = match self.get_open(owner_id) {
+        let instance = match self.get_photos(owner_id) {
             Ok(i) => i,
             Err(err) => return encode_error_envelope(err),
         };
@@ -1473,7 +1783,7 @@ impl BridgeRegistry {
     }
 
     pub fn download_media(&self, owner_id: u64, op_id: u64, req_json: &[u8]) -> Vec<u8> {
-        let instance = match self.get_open(owner_id) {
+        let instance = match self.get_photos(owner_id) {
             Ok(i) => i,
             Err(err) => return encode_error_envelope(err),
         };

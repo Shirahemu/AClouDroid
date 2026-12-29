@@ -97,3 +97,5 @@ mod tests {
         assert_eq!(read_snapshot(""), Ok(vec![]));
     }
 }
+
+pub mod wire;

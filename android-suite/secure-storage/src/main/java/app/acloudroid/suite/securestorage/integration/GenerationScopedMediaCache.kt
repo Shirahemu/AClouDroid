@@ -557,7 +557,7 @@ class GenerationScopedMediaCache internal constructor(
      * `tempPath`/`finalPath` without exposing raw paths on the public interface.
      */
     internal fun trustedPathsFor(lease: TrustedMediaStagingLease): TrustedStagedPaths? =
-        (lease as? GenerationStagingLease)?.internalPaths
+        (lease as? GenerationStagingLease)?.pathsFor(this)
 
     /**
      * Sweeps orphan `.tmp.*.part` staging files in the active generation (excluding currently
@@ -1290,21 +1290,44 @@ class GenerationScopedMediaCache internal constructor(
     ) : TrustedMediaStagingLease {
 
         private val leaseLock = Any()
-        private var prepared: Boolean = false
+        private var preparedToken: PreparedRustPublishToken? = null
         private var finished: Boolean = false
         private var writerCountReleased: Boolean = false
+        private val writerExitPending = AtomicBoolean(false)
 
-        internal val internalPaths: TrustedStagedPaths = TrustedStagedPaths(
+        // Deferred drain callbacks may claim lifecycle authority. Never call them
+        // while leaseLock, cacheLock or scopeLock is held.
+        private inline fun <T> withLeaseLock(block: () -> T): T {
+            try {
+                return synchronized(leaseLock) { block() }
+            } finally {
+                if (writerExitPending.getAndSet(false)) onNativeWriterExited()
+            }
+        }
+
+        private val internalPaths: TrustedStagedPaths = TrustedStagedPaths(
             tempPath = tempFile.toPath(),
             finalPath = targetFile.toPath(),
         )
 
+        fun pathsFor(requester: GenerationScopedMediaCache): TrustedStagedPaths? =
+            synchronized(leaseLock) {
+                if (requester !== this@GenerationScopedMediaCache || finished || preparedToken != null || isCancelled()) {
+                    return@synchronized null
+                }
+                withScopeAndCacheLock { owner ->
+                    if (verifyAuthorityAndActiveEpochLocked(owner, request.epoch, request.generation) != null ||
+                        !activeReservations.containsKey(reservationKey)
+                    ) null else internalPaths
+                }
+            }
+
         override fun isCancelled(): Boolean = cancelledFlag.get() || cacheRevoked
 
         override fun prepareForRustPublish(): IntegrationResult<PreparedRustPublishToken> {
-            return synchronized(leaseLock) {
-                if (finished || prepared) {
-                    return@synchronized IntegrationResult.Failure(IntegrationErrorCode.INVALID_INPUT)
+            return withLeaseLock {
+                if (finished || preparedToken != null) {
+                    return@withLeaseLock IntegrationResult.Failure(IntegrationErrorCode.INVALID_INPUT)
                 }
 
                 withScopeAndCacheLock { lease ->
@@ -1420,16 +1443,15 @@ class GenerationScopedMediaCache internal constructor(
 
                     tempFile.setReadable(true, true)
                     tempFile.setWritable(false, false)
-                    prepared = true
                     // Locks are released cleanly BEFORE Rust executes rename under PublishPermit!
-                    IntegrationResult.Success(
-                        PreparedRustPublishToken(
-                            leaseId = reservationKey.sinkId,
-                            expectedActualSize = actualSize,
-                            detectedMagic = validated.magic,
-                            expectedSha256 = validated.sha256,
-                        ),
+                    val token = PreparedRustPublishToken(
+                        leaseId = reservationKey.sinkId,
+                        expectedActualSize = actualSize,
+                        detectedMagic = validated.magic,
+                        expectedSha256 = validated.sha256,
                     )
+                    preparedToken = token
+                    IntegrationResult.Success(token)
                 }
             }
         }
@@ -1437,10 +1459,10 @@ class GenerationScopedMediaCache internal constructor(
         override fun confirmRustPublished(
             token: PreparedRustPublishToken,
         ): IntegrationResult<PublishedMediaEntry> {
-            return synchronized(leaseLock) {
+            return withLeaseLock {
                 // Reject double-confirm, unprepared lease, or cross-lease token!
-                if (finished || !prepared || token.leaseId != reservationKey.sinkId) {
-                    return@synchronized IntegrationResult.Failure(IntegrationErrorCode.INVALID_INPUT)
+                if (finished || preparedToken !== token || token.leaseId != reservationKey.sinkId) {
+                    return@withLeaseLock IntegrationResult.Failure(IntegrationErrorCode.INVALID_INPUT)
                 }
 
                 withScopeAndCacheLock { lease ->
@@ -1486,7 +1508,7 @@ class GenerationScopedMediaCache internal constructor(
                         )
                         if (publishedCheck == null ||
                             publishedCheck.magic != token.detectedMagic ||
-                            !MessageDigest.isEqual(publishedCheck.sha256, token.expectedSha256)
+                            !token.matchesDigest(publishedCheck.sha256)
                         ) {
                             finishAndReleaseLocked(deleteTemp = true, deleteTarget = true)
                             return@withScopeAndCacheLock IntegrationResult.Failure(
@@ -1509,6 +1531,7 @@ class GenerationScopedMediaCache internal constructor(
 
                     activeReservations.remove(reservationKey)
                     finished = true
+                    preparedToken = null
                     releaseNativeWriterCountOnce()
                     IntegrationResult.Success(
                         PublishedMediaEntry(
@@ -1527,13 +1550,17 @@ class GenerationScopedMediaCache internal constructor(
         }
 
         override fun abort() {
-            synchronized(leaseLock) {
+            withLeaseLock {
                 if (finished) return
                 finished = true
+                preparedToken = null
                 withScopeAndCacheLock { lease ->
                     val removed = activeReservations.remove(reservationKey)
                     if (removed != null && isAuthorityValid(lease)) {
                         fileOps.deleteBestEffortNoFollow(tempFile)
+                        // A cancelled native operation may have already renamed this lease's unique target.
+                        // It has no published presentation handle; remove only this lease's target.
+                        fileOps.deleteBestEffortNoFollow(targetFile)
                     }
                 }
                 releaseNativeWriterCountOnce()
@@ -1542,6 +1569,7 @@ class GenerationScopedMediaCache internal constructor(
 
         private fun finishAndReleaseLocked(deleteTemp: Boolean, deleteTarget: Boolean) {
             finished = true
+            preparedToken = null
             val removed = activeReservations.remove(reservationKey)
             if (removed != null) {
                 if (deleteTemp) {
@@ -1562,7 +1590,7 @@ class GenerationScopedMediaCache internal constructor(
         private fun releaseNativeWriterCountOnce() {
             if (!writerCountReleased) {
                 writerCountReleased = true
-                onNativeWriterExited()
+                writerExitPending.set(true)
             }
         }
     }

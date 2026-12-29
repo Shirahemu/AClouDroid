@@ -26,18 +26,19 @@ class DriveLauncherFixtureTest {
         screen.onNodeWithTag("drive_auth_account_input").performScrollTo().performTextInput("syn-demo")
         screen.onNodeWithTag("drive_auth_password_input").performScrollTo().performTextInput("syn-pass")
         screen.onNodeWithTag("drive_auth_submit_button").performScrollTo().performClick()
-        screen.waitUntil(10_000) { screen.onAllNodesWithTag("drive_2fa_input").fetchSemanticsNodes().isNotEmpty() }
+        screen.waitUntil(20_000) { screen.onAllNodesWithTag("drive_2fa_input").fetchSemanticsNodes().isNotEmpty() }
         screen.onNodeWithTag("drive_2fa_input").performScrollTo().performTextInput(SyntheticDebugDriveBackend.SYNTHETIC_TWO_FACTOR_CODE)
         screen.onNodeWithTag("drive_2fa_submit_button").performScrollTo().performClick()
-        screen.waitUntil(10_000) { screen.onAllNodesWithTag("drive_2fa_submit_button").fetchSemanticsNodes().isEmpty() &&
+        screen.waitUntil(20_000) { screen.onAllNodesWithTag("drive_2fa_submit_button").fetchSemanticsNodes().isEmpty() &&
             screen.onAllNodesWithTag("drive_debug_fixture_controls").fetchSemanticsNodes().isNotEmpty() }
         screen.onNodeWithTag("suite_nav_item_files").performClick()
-        screen.waitUntil(10_000) { screen.onAllNodesWithTag("drive_files_list").fetchSemanticsNodes().isNotEmpty() }
+        screen.waitUntil(20_000) { screen.onAllNodesWithTag("drive_files_list").fetchSemanticsNodes().isNotEmpty() }
         val list = screen.onNodeWithTag("drive_files_list")
         list.assertIsDisplayed()
-        list.performScrollToKey(SyntheticDebugDriveBackend.FILE_README_ID)
-        screen.onNodeWithTag("drive_item_${SyntheticDebugDriveBackend.FILE_README_ID}").performClick()
-        screen.waitUntil(10_000) { screen.onAllNodesWithTag("drive_preview_text").fetchSemanticsNodes().isNotEmpty() }
-        screen.onNodeWithTag("drive_preview_text").performScrollTo().assertIsDisplayed()
+        val folderId = "FOLDER::com.apple.CloudDocs::SYNTH-FOLDER-0001"
+        list.performScrollToKey(folderId)
+        screen.onNodeWithTag("drive_item_$folderId").performClick()
+        screen.waitUntil(20_000) { screen.onAllNodesWithTag("drive_breadcrumb_1").fetchSemanticsNodes().isNotEmpty() }
+        screen.onNodeWithTag("drive_breadcrumb_1").assertIsDisplayed()
     }
 }

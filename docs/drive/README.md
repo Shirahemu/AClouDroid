@@ -26,3 +26,21 @@ Zero network access and zero third-party packages are required (Python 3 standar
 python3 docs/drive/validate_fixtures.py
 python3 -m unittest discover -s docs/drive -p "test_*.py" -v
 ```
+
+## Stage 3 metadata implementation
+
+The Rust `icloud-drive::wire` module implements D1 folder and item metadata request
+shapes and bounded decoders. Missing child IDs are dropped (never fabricated); duplicate
+or cross-parent IDs, unknown cursors, negative/overflow sizes and malformed responses fail
+closed. Unknown child kinds are metadata-only. The default 500 item response cap and 8 MiB
+metadata cap apply to the decoder. No server cursor or server search is claimed.
+
+The optional `scoped-runtime` feature uses the G1 common session and policy APIs for
+DriveFolder/DriveItem. Enable in the integrated JNI crate only with A1/A3 patches.
+The standalone Android native fixture backend displays scoped Rust metadata through the
+common JNI/Keystore and allows only the explicit synthetic input syn-demo / syn-pass
+and synthetic code 123456. The older Kotlin synthetic fixture remains independent test
+material, not fallback on native error. The UI supports loaded metadata and folder navigation;
+no downloading/preview staging or live Apple network is enabled. Signed URLs and storage
+paths never reach the UI. This candidate is a G3 integration input, not live-compatible
+certification. Shared native dispatch and actual ART tests are gated on the integrated tree.

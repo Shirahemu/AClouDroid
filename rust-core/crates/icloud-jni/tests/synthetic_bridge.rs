@@ -2329,3 +2329,20 @@ fn commit_uncertain_closes_active_session_and_enters_cleanup_pending()
     let _ = registry.close_bridge(owner_id);
     Ok(())
 }
+
+#[cfg(not(feature = "stage3-fixture"))]
+#[test]
+fn production_build_refuses_scoped_fixture_create_and_has_no_auth_fallback()
+-> Result<(), Box<dyn std::error::Error>> {
+    let registry = BridgeRegistry::new();
+    let req=br#"{"schemaVersion":2,"service":"PHOTOS","applicationId":"app.acloudroid.suite.photos","region":"GLOBAL"}"#;
+    let envelope: ResponseEnvelope<()> = decode_env(&registry.create_production_bridge(
+        req,
+        SessionStoreBackendAdapter::new(InMemorySessionStore::new()),
+    ))?;
+    assert_eq!(
+        envelope.error.map(|e| e.code),
+        Some(BridgeErrorCode::PolicyViolation)
+    );
+    Ok(())
+}

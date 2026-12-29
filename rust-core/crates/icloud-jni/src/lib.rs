@@ -17,11 +17,19 @@
 pub mod bridge;
 #[forbid(unsafe_code)]
 pub mod error;
+#[cfg(feature = "stage3-fixture")]
+#[forbid(unsafe_code)]
+mod fixture;
 #[forbid(unsafe_code)]
 pub mod handles;
 pub mod jni_abi;
 #[forbid(unsafe_code)]
 pub mod protocol;
+#[forbid(unsafe_code)]
+pub mod scoped;
+#[cfg(feature = "stage3-fixture")]
+#[forbid(unsafe_code)]
+mod service_dispatch;
 #[forbid(unsafe_code)]
 pub mod store_worker;
 

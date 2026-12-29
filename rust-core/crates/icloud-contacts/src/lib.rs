@@ -92,3 +92,6 @@ mod tests {
         assert!(Directory::parse_fixture(&"x".repeat(8193)).is_none());
     }
 }
+
+pub mod wire;
+pub use wire::decode_startup as decode_contacts_startup;

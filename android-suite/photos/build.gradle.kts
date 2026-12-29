@@ -29,7 +29,9 @@ android {
     }
 
     // Generated from this checkout by scripts/build_photos_native.sh; never source prebuilts.
-    sourceSets.getByName("main").jniLibs.srcDir("build/generated/photos-jni")
+    listOf("offlineDebug", "offlineRelease", "liveDebug", "liveRelease").forEach { variant ->
+        sourceSets.maybeCreate(variant).jniLibs.srcDir("build/generated/photos-jni/$variant")
+    }
 
     flavorDimensions += "transport"
     productFlavors {
@@ -80,6 +82,7 @@ android {
         jniLibs {
             // Required for 16 KB page-aligned uncompressed native libraries on Android 15+.
             useLegacyPackaging = false
+            keepDebugSymbols += "**/libandroidx.graphics.path.so"
         }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"

@@ -1608,3 +1608,82 @@ pub unsafe extern "system" fn Java_app_acloudroid_suite_jnibridge_JniNativeTrans
         })
     }
 }
+
+/// Strict bounded scoped operation. No secret bytes or URLs accepted.
+/// # Safety
+/// JNI arguments must be valid references on the current attached thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_app_acloudroid_suite_jnibridge_JniNativeTransport_nativeScopedRead(
+    env: *mut JniEnv,
+    _cls: JClass,
+    owner_id: JLong,
+    op_id: JLong,
+    request_json: JByteArray,
+) -> JByteArray {
+    unsafe {
+        jni_boundary(env, || {
+            let req = match read_bounded_byte_array(env, request_json, MAX_DTO_JSON_BYTES) {
+                Ok(b) => b,
+                Err(e) => return encode_error_envelope(e),
+            };
+            if owner_id <= 0 || op_id <= 0 {
+                return encode_error_envelope(BridgeErrorDto::simple(
+                    BridgeErrorCode::InvalidHandle,
+                ));
+            }
+            BridgeRegistry::global().scoped_read(owner_id as u64, op_id as u64, &req)
+        })
+    }
+}
+/// Strict bounded scoped operation. No secret bytes or URLs accepted.
+/// # Safety
+/// JNI arguments must be valid references on the current attached thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_app_acloudroid_suite_jnibridge_JniNativeTransport_nativeBeginFixture(
+    env: *mut JniEnv,
+    _cls: JClass,
+    owner_id: JLong,
+    op_id: JLong,
+    request_json: JByteArray,
+) -> JByteArray {
+    unsafe {
+        jni_boundary(env, || {
+            let req = match read_bounded_byte_array(env, request_json, MAX_DTO_JSON_BYTES) {
+                Ok(b) => b,
+                Err(e) => return encode_error_envelope(e),
+            };
+            if owner_id <= 0 || op_id <= 0 {
+                return encode_error_envelope(BridgeErrorDto::simple(
+                    BridgeErrorCode::InvalidHandle,
+                ));
+            }
+            BridgeRegistry::global().begin_fixture(owner_id as u64, op_id as u64, &req)
+        })
+    }
+}
+/// Strict bounded scoped operation. No secret bytes or URLs accepted.
+/// # Safety
+/// JNI arguments must be valid references on the current attached thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_app_acloudroid_suite_jnibridge_JniNativeTransport_nativeVerifyFixture(
+    env: *mut JniEnv,
+    _cls: JClass,
+    owner_id: JLong,
+    op_id: JLong,
+    request_json: JByteArray,
+) -> JByteArray {
+    unsafe {
+        jni_boundary(env, || {
+            let req = match read_bounded_byte_array(env, request_json, MAX_DTO_JSON_BYTES) {
+                Ok(b) => b,
+                Err(e) => return encode_error_envelope(e),
+            };
+            if owner_id <= 0 || op_id <= 0 {
+                return encode_error_envelope(BridgeErrorDto::simple(
+                    BridgeErrorCode::InvalidHandle,
+                ));
+            }
+            BridgeRegistry::global().verify_fixture(owner_id as u64, op_id as u64, &req)
+        })
+    }
+}

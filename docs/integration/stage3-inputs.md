@@ -25,3 +25,22 @@ Specification: [Stage 3](https://github.com/Shirahemu/AClouDroid/blob/7c107956fc
 #17 has #9, #10 and #11 as verified ancestors. Merged #17 exactly once; no additional cherry-pick. #20 contains #14 as an ancestor, so its entire stack was merged; #13 contract separately. Six app candidates applied in local integration branch only. The only conflicts encountered were root Gradle settings and Cargo workspace/lock; retained all distinct module entries, registered Drive centrally, and resolved the previous accepted lock against the combined workspace rather than concatenating candidate lockfiles. The isolated Drive init script remains idempotent. Inputs remain separate review PRs.
 
 No Apple network access, personal data, credentials, release signing or target merge. Exact integrated verification is separate from successful prior-stage CI.
+
+## CI transition (Stage 3 candidate)
+
+The six Stage 2 standalone workflows at G0 remain immutable history; their Gradle tasks and fixture-only generators no longer describe migrated app variants. In the integration candidate only, replace those six paths with stage3-unified-suite.yml: all six apps, four variants each, per-variant unit/lint/assemble, both native ABIs, release/fixture isolation, compiled manifest/backup/provenance/signature verification, actual co-install and instrumentation, plus old Photos audit regression and D1 validator. Preserve common Rust, Android Suite and Privacy workflows and their prior checks. Until the unified run succeeds, nothing is accepted.
+
+## Stage 3 agent head inventory
+
+| Owner / draft | Pinned source commit |
+|---|---|
+| Photos/JNI A1 #28 | d131fdb01bf9e6501dc9057b7bf6b90ccf788aa8 |
+| Drive/storage A2 #27 | d9d7cf3112729b38202006b815da4509a3c73bd7 |
+| Notes/transport A3 #24 | 42ae59c00bdfe5b46fc3da567f50e05f5cd03319 |
+| Calendar/QA A4 #23 | 7dcb48a2037bb52f86aebf73274c9279b7274107 |
+| Contacts/lifecycle A5 #25 | bd6a740ce15e8dd075bcbddd56a596e6bd0991ba |
+| Reminders/package audit A6 #26 | 557ae3ada80c10c962341058cfbedbb20a523a6d |
+
+All six fork-specific head trees are integrated on the separate candidate only. Root owns shared registration and regenerated lock. No service dependency is independently allowed to ship fixture code in release/live. Scope ABI uses a backward-compatible 1.1 extension and strict schemaVersion 2 scoped request, whilst maintaining the original v1 response/callback contracts. Scoped auth/service runtime remains fixture-feature-only. Exact provenance, tests and blocked functionality are described in the agent draft PRs and shared matrix. Photos/Drive downloads remain DENIED until the trusted native publication permit, file identity and cross-cache/revocation tests are proved. Do not infer Apple protocol compatibility, ADP/PCS access, or release safety from an offline fixture.
+
+Final evidence must identify candidate SHA and tested tree, not simply assert prior agent results. Prior G0 local: 137 Rust tests, rustfmt, Clippy, Privacy source, 9 Photos audit mutations, 37 Drive fixture pairs / 23 validator tests passed. Final combined verification is pending until exact CI results.

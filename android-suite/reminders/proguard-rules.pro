@@ -1,1 +1,1 @@
--keep class app.acloudroid.suite.reminders.ReminderNative { native <methods>; }
+# Shared :jni-bridge consumer rules retain the approved common JNI boundary.

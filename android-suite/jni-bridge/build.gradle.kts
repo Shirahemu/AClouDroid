@@ -49,11 +49,15 @@ android {
                 test.jvmArgs("-Xcheck:jni")
                 test.systemProperty("java.library.path", hostLibDir)
                 test.systemProperty("acloudroid.jni.requireHostTest", "true")
+                if (providers.gradleProperty("acloudroid.jni.requireFixtureTest").orNull == "true") {
+                    test.systemProperty("acloudroid.jni.requireFixtureTest","true")
+                }
             }
         }
     }
 }
 
 dependencies {
+    api(project(":secure-storage"))
     testImplementation(libs.junit)
 }

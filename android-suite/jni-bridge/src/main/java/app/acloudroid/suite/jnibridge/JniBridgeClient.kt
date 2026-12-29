@@ -798,6 +798,46 @@ class JniBridgeClient private constructor(
         }
     }
 
+    fun readScopedBlocking(generation:Long, operation:ScopedReadOperation,
+                           cancelToken:BridgeCancellationToken=BridgeCancellationToken()): BridgeResult<ByteArray> {
+        val bytes=StrictJsonCodec.encodeObject(mapOf("schemaVersion" to 2, "generation" to generation, "operation" to operation.fields()))
+            ?: return BridgeResult.Failure(BridgeError.local(BridgeErrorCode.PAYLOAD_TOO_LARGE,"Scoped request too large."))
+        return executeCancellableBlocking(cancelToken) { id ->
+            StrictJsonCodec.decodeEnvelope(transport.scopedRead(ownerHandle.ownerId,id,bytes),StrictJsonCodec::encodeObject)
+        }
+    }
+
+    /** No credentials enter Kotlin. Native returns POLICY_VIOLATION unless this is a fixture-only bridge. */
+    fun openFixtureSessionBlocking(storeAttemptId:Long): BridgeResult<SessionStatus> {
+        val request=StrictJsonCodec.encodeObject(mapOf("schemaVersion" to 1,"storeAttemptId" to storeAttemptId))
+            ?: return BridgeResult.Failure(BridgeError.local(BridgeErrorCode.INVALID_REQUEST,"Invalid fixture request."))
+        val begin=executeCancellableBlocking(BridgeCancellationToken()) { id ->
+            StrictJsonCodec.decodeEnvelope(transport.beginFixture(ownerHandle.ownerId,id,request),StrictJsonCodec::parseSignInOutcome)
+        }
+        fun finish(outcome: SignInOutcome, committed:Boolean): BridgeResult<SessionStatus> =
+            if (outcome is SignInOutcome.Authenticated) {
+                if (committed) BridgeResult.CommittedAfterCancel(outcome.status) else BridgeResult.Success(outcome.status)
+            } else BridgeResult.Failure(BridgeError.local(BridgeErrorCode.POLICY_VIOLATION,"Fixture authentication incomplete."))
+        when (begin) {
+            is BridgeResult.Failure -> return begin
+            is BridgeResult.CommittedAfterCancel -> return finish(begin.value,true)
+            is BridgeResult.Success -> {
+                val first=begin.value
+                if (first !is SignInOutcome.SecondFactorRequired) return finish(first,false)
+                val a=first.attempt
+                val second=StrictJsonCodec.encodeObject(mapOf("schemaVersion" to 1,"attempt" to mapOf("ownerId" to a.ownerId,"attemptId" to a.attemptId,"sessionGeneration" to a.sessionGeneration),"method" to "TRUSTED_DEVICE"))
+                    ?: return BridgeResult.Failure(BridgeError.local(BridgeErrorCode.INVALID_REQUEST,"Invalid fixture verification request."))
+                return when(val result=executeCancellableBlocking(BridgeCancellationToken()) { id ->
+                    StrictJsonCodec.decodeEnvelope(transport.verifyFixture(ownerHandle.ownerId,id,second),StrictJsonCodec::parseSignInOutcome)
+                }) {
+                    is BridgeResult.Failure -> result
+                    is BridgeResult.Success -> finish(result.value,false)
+                    is BridgeResult.CommittedAfterCancel -> finish(result.value,true)
+                }
+            }
+        }
+    }
+
     private fun <T> enqueueSecretTask(
         secretBuffers: Array<ByteArray>,
         cancelToken: BridgeCancellationToken,
@@ -885,6 +925,7 @@ class JniBridgeClient private constructor(
             )
         }
         val opId = nextOpId.getAndIncrement()
+        if (opId <= 0L) return BridgeResult.Failure(BridgeError.local(BridgeErrorCode.QUEUE_FULL,"Bridge operation identifiers exhausted."))
         cancelToken.bind {
             if (lifecycle.get() == BridgeLifecycleState.OPEN && !CallbackReentrancyState.isInCallback()) {
                 try {
@@ -1027,11 +1068,23 @@ class JniBridgeClient private constructor(
          * Fails closed on ABI mismatch, DTO schema mismatch, main-thread invocation, or
          * reentrant callback invocation.
          */
+        fun createScoped(
+            config: ScopedBridgeConfig, store: BridgeSessionStore,
+        ): BridgeResult<JniBridgeClient> {
+            if (!config.validApplication()) return BridgeResult.Failure(BridgeError.local(BridgeErrorCode.POLICY_VIOLATION,"Invalid application scope."))
+            return try {
+                create(JniBridgeConfig(config.region,config.maxConcurrentOps,config.maxMediaHandles,config.workerThreadCount),store,scoped=config)
+            } catch (_: Throwable) {
+                BridgeResult.Failure(BridgeError.local(BridgeErrorCode.ABI_MISMATCH,"Scoped native bridge unavailable."))
+            }
+        }
+
         fun create(
             config: JniBridgeConfig,
             store: BridgeSessionStore,
             transport: NativeBridgeTransport = JniNativeTransport(),
             isMainThread: () -> Boolean = DefaultMainThreadDetector::isMainThread,
+            scoped: ScopedBridgeConfig? = null,
         ): BridgeResult<JniBridgeClient> {
             if (CallbackReentrancyState.isInCallback()) {
                 return BridgeResult.Failure(
@@ -1057,7 +1110,7 @@ class JniBridgeClient private constructor(
                 mapOf(
                     "schemaVersion" to BridgeConstants.DTO_SCHEMA_VERSION,
                     "expectedAbiMajor" to BridgeConstants.JNI_ABI_MAJOR,
-                    "expectedAbiMinor" to BridgeConstants.JNI_ABI_MINOR,
+                    "expectedAbiMinor" to (if (scoped == null) 0 else BridgeConstants.JNI_ABI_MINOR),
                     "expectedDtoSchemaVersion" to BridgeConstants.DTO_SCHEMA_VERSION,
                 ),
             ) ?: return BridgeResult.Failure(
@@ -1077,7 +1130,7 @@ class JniBridgeClient private constructor(
                 is BridgeResult.Success -> decoded.value
                 is BridgeResult.CommittedAfterCancel -> decoded.value
             }
-            if (!handshakeResult.compatible) {
+            if (!handshakeResult.compatible || (scoped != null && handshakeResult.abiMinor < BridgeConstants.JNI_ABI_MINOR)) {
                 return BridgeResult.Failure(
                     BridgeError.local(BridgeErrorCode.ABI_MISMATCH, "Native bridge ABI is incompatible."),
                 )
@@ -1085,11 +1138,11 @@ class JniBridgeClient private constructor(
 
             val createReq = StrictJsonCodec.encodeObject(
                 mapOf(
-                    "schemaVersion" to BridgeConstants.DTO_SCHEMA_VERSION,
+                    "schemaVersion" to (if (scoped == null) BridgeConstants.DTO_SCHEMA_VERSION else 2),
                     "region" to config.region.wireName,
                     "maxConcurrentOps" to boundedMaxOps,
                     "maxMediaHandles" to config.maxMediaHandles,
-                ),
+                ) + (scoped?.let { mapOf("service" to it.service.name, "applicationId" to it.applicationId) } ?: emptyMap()),
             ) ?: return BridgeResult.Failure(
                 BridgeError.local(BridgeErrorCode.PAYLOAD_TOO_LARGE, "Create request exceeded 1 MiB."),
             )

@@ -53,8 +53,15 @@ android {
     }
 
     packaging {
+        jniLibs.keepDebugSymbols += "**/libandroidx.graphics.path.so"
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
+        }
+    }
+
+    sourceSets {
+        listOf("offlineDebug", "offlineRelease", "liveDebug", "liveRelease").forEach { variant ->
+            maybeCreate(variant).jniLibs.srcDir(layout.buildDirectory.dir("generated/contacts-jni/$variant"))
         }
     }
 
@@ -84,6 +91,9 @@ configurations.configureEach {
 
 dependencies {
     implementation(project(":design"))
+    implementation(project(":app-runtime"))
+    implementation(project(":jni-bridge"))
+    implementation(project(":secure-storage"))
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.lifecycle.runtime.ktx)

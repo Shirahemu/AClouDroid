@@ -11,7 +11,16 @@ description = "Audited JNI C-ABI cdylib bridge for AccountPhotosFacade and platf
 name = "icloud_jni"
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = []
+stage3-fixture = ["dep:icloud-drive", "dep:icloud-notes", "dep:icloud-calendar", "dep:icloud-contacts", "dep:icloud-reminders"]
+
 [dependencies]
+icloud-drive = { path = "../icloud-drive", features = ["scoped-runtime"], optional = true }
+icloud-notes = { path = "../icloud-notes", optional = true }
+icloud-calendar = { path = "../icloud-calendar", optional = true }
+icloud-contacts = { path = "../icloud-contacts", optional = true }
+icloud-reminders = { path = "../icloud-reminders", optional = true }
 bytes = "1.10"
 icloud-auth.workspace = true
 icloud-photos.workspace = true

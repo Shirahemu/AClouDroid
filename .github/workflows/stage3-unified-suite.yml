@@ -1,0 +1,75 @@
+name: Stage 3 unified synthetic suite
+on:
+  pull_request:
+    branches: [rust-suite]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: stage3-suite-${{ github.event.pull_request.head.ref || github.ref }}
+  cancel-in-progress: true
+jobs:
+  unified:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407
+        with:
+          cmdline-tools-version: '17093898'
+          packages: platform-tools
+          log-accepted-android-sdk-licenses: false
+      - name: Pinned SDK, NDK and actual native source builds
+        run: |
+          set -euo pipefail
+          sdkmanager 'platforms;android-37.0' 'build-tools;36.0.0' 'build-tools;37.0.0' 'ndk;28.2.13676358' 'emulator' 'system-images;android-35;default;x86_64'
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
+          cd rust-core
+          rustup show
+          cargo install --locked --version 3.5.4 cargo-ndk
+          cargo fmt --all -- --check
+          cargo test --workspace --locked
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --locked -p icloud-jni --features stage3-fixture
+          cargo build --locked -p icloud-jni --no-default-features
+          CARGO_TARGET_DIR="$PWD/target/stage3-host-fixture" cargo build --locked -p icloud-jni --no-default-features --features stage3-fixture
+          cd ..
+          bash scripts/build_stage3_native.sh
+      - name: Source privacy, contract and package audit regression
+        run: |
+          set -euo pipefail
+          python3 scripts/check_privacy.py
+          python3 -B -m unittest discover -s scripts -p 'test_*audit*.py' -v
+          python3 -B -m unittest discover -s scripts -p 'test_stage3_apk_paths.py' -v
+          python3 -B -m unittest discover -s scripts/stage3_apk_audit -p 'test_audit.py' -v
+          python3 scripts/qa/validate_protocol_fixtures.py
+      - name: Actual co-installed six-app verification on clean AOSP
+        env:
+          STAGE3_DISPOSABLE_CI: 'true'
+        run: |
+          set -euo pipefail
+          test -e /dev/kvm
+          sudo chgrp "$(id -g)" /dev/kvm
+          sudo chmod g+rw /dev/kvm
+          printf 'no\n' | avdmanager create avd -n stage3_ci -k 'system-images;android-35;default;x86_64'
+          "$ANDROID_HOME/emulator/emulator" -avd stage3_ci -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect >"$RUNNER_TEMP/stage3-emulator.log" 2>&1 &
+          trap 'adb emu kill >/dev/null 2>&1 || true' EXIT
+          timeout 300 adb wait-for-device
+          timeout 360 bash -c 'until [ "$(adb shell getprop sys.boot_completed | tr -d "\r")" = 1 ]; do sleep 2; done'
+          adb shell svc wifi disable
+          adb shell svc data disable
+          bash scripts/verify_stage3_suite.sh
+      - name: Upload exact audited and installed synthetic offline APKs only
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: stage3-six-offline-apps-${{ github.event.pull_request.head.sha || github.sha }}
+          path: stage3-dist/
+          if-no-files-found: error
+          retention-days: 14

@@ -18,17 +18,20 @@ import kotlinx.coroutines.Dispatchers
 
 class MainActivity : ComponentActivity() {
     private lateinit var sandboxCache: PhotosSandboxCache
+    private lateinit var activityBackend: app.acloudroid.suite.photos.data.PhotosBackendGateway
     private lateinit var controller: PhotosAppController
 
     private var activeHarness by mutableStateOf<PhotosActivityHarness?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
 
         sandboxCache = PhotosSandboxCache(
             cacheRootDir = File(cacheDir, PhotosSandboxCache.CACHE_SUBDIR_NAME),
         )
-        val backend = PlatformPhotosBackendFactory.create(sandboxCache)
+        val backend = PlatformPhotosBackendFactory.create(applicationContext,sandboxCache)
+        activityBackend = backend
         controller = PhotosAppController(
             scope = lifecycleScope,
             backend = backend,
@@ -50,6 +53,15 @@ class MainActivity : ComponentActivity() {
                 windowSizeOverride = harness.windowSizeOverride,
                 applyEdgeToEdge = harness.applyEdgeToEdge,
             )
+        }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        if (::activityBackend.isInitialized) {
+            val backend = activityBackend
+            // Bound by native close/quarantine and storage coordinator; never block Android main.
+            Thread({ backend.dispose() }, "photos-owner-dispose").start()
         }
     }
 

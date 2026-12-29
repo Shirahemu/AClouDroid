@@ -335,14 +335,31 @@ dependencies = [
 [[package]]
 name = "icloud-calendar"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "time",
+]
 
 [[package]]
 name = "icloud-contacts"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "icloud-drive"
 version = "0.1.0"
+dependencies = [
+ "icloud-policy",
+ "icloud-session",
+ "icloud-transport",
+ "icloud-types",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "icloud-jni"
@@ -350,9 +367,14 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "icloud-auth",
+ "icloud-calendar",
+ "icloud-contacts",
+ "icloud-drive",
+ "icloud-notes",
  "icloud-photos",
  "icloud-photos-facade",
  "icloud-policy",
+ "icloud-reminders",
  "icloud-session",
  "icloud-transport",
  "icloud-types",
@@ -365,6 +387,14 @@ dependencies = [
 [[package]]
 name = "icloud-notes"
 version = "0.1.0"
+dependencies = [
+ "base64",
+ "flate2",
+ "icloud-policy",
+ "icloud-types",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "icloud-photos"
@@ -407,6 +437,11 @@ dependencies = [
 [[package]]
 name = "icloud-reminders"
 version = "0.1.0"
+dependencies = [
+ "base64",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "icloud-session"

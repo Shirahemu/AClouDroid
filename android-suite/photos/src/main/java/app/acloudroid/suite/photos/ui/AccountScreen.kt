@@ -1,9 +1,5 @@
 package app.acloudroid.suite.photos.ui
 
-import android.app.Activity
-import android.content.Context
-import android.content.ContextWrapper
-import android.view.WindowManager
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -37,13 +33,11 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
@@ -86,7 +80,7 @@ fun AccountScreen(
     modifier: Modifier = Modifier,
 ) {
     // Protect credential and 2FA inputs against screenshots and recents previews.
-    SecureWindowEffect()
+    // FLAG_SECURE is set for the entire activity, including Gallery and Viewer.
 
     // Keep credential and 2FA inputs strictly in transient in-memory state (never persisted across saved state).
     var accountInput by remember { mutableStateOf("") }
@@ -601,22 +595,4 @@ private fun cleanupReasonMessageRes(reason: PhotosCleanupReason): Int = when (re
     PhotosCleanupReason.StartupCleanupFailed -> R.string.photos_cleanup_startup_failed_message
     PhotosCleanupReason.LogoutCleanupFailed -> R.string.photos_cleanup_pending_message
     PhotosCleanupReason.CommitUncertain -> R.string.photos_cleanup_commit_uncertain_message
-}
-
-@Composable
-private fun SecureWindowEffect() {
-    val context = LocalContext.current
-    DisposableEffect(context) {
-        val window = context.findActivity()?.window
-        window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        onDispose {
-            window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        }
-    }
-}
-
-private tailrec fun Context.findActivity(): Activity? = when (this) {
-    is Activity -> this
-    is ContextWrapper -> baseContext.findActivity()
-    else -> null
 }
