@@ -35,10 +35,8 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
-import app.acloudroid.suite.design.components.SuiteErrorState
 import app.acloudroid.suite.design.components.SuiteIconAction
 import app.acloudroid.suite.design.components.SuiteListCell
-import app.acloudroid.suite.design.components.SuiteLoadingState
 import app.acloudroid.suite.design.components.SuiteSectionHeader
 import app.acloudroid.suite.design.components.SuiteTopAppBar
 import app.acloudroid.suite.design.theme.SuiteSpacing
@@ -113,11 +111,12 @@ fun DriveItemDetailScreen(
                 ) {
                     when (val content = detail.content) {
                         is DrivePreviewContent.Loading -> {
-                            SuiteLoadingState(
+                            DriveInlineStatus(
+                        loading = true,
                                 title = stringResource(R.string.drive_preview_loading_title),
                                 message = stringResource(R.string.drive_preview_loading_message),
-                                onCancel = onCancelPreview,
-                                cancelLabelRes = R.string.drive_action_cancel,
+                                onAction = onCancelPreview,
+                                actionLabel = R.string.drive_action_cancel,
                             )
                         }
 
@@ -139,11 +138,11 @@ fun DriveItemDetailScreen(
                                         .testTag("drive_preview_image"),
                                 )
                             } else {
-                                SuiteErrorState(
+                                DriveInlineStatus(
                                     title = stringResource(R.string.drive_preview_error_title),
                                     message = stringResource(R.string.drive_error_preview_failed),
-                                    onRetry = onRetryPreview,
-                                    retryLabelRes = R.string.drive_action_retry,
+                                    onAction = onRetryPreview,
+                                    actionLabel = R.string.drive_action_retry,
                                 )
                             }
                         }
@@ -191,11 +190,11 @@ fun DriveItemDetailScreen(
                         }
 
                         is DrivePreviewContent.Error -> {
-                            SuiteErrorState(
+                            DriveInlineStatus(
                                 title = stringResource(R.string.drive_preview_error_title),
                                 message = stringResource(content.errorCode.toStringRes()),
-                                onRetry = onRetryPreview,
-                                retryLabelRes = R.string.drive_action_retry,
+                                onAction = onRetryPreview,
+                                actionLabel = R.string.drive_action_retry,
                             )
                         }
                     }

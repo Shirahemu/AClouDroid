@@ -6,6 +6,7 @@ import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToKey
 import androidx.compose.ui.test.performTextInput
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import app.acloudroid.suite.drive.data.SyntheticDebugDriveBackend
@@ -32,6 +33,11 @@ class DriveLauncherFixtureTest {
             screen.onAllNodesWithTag("drive_debug_fixture_controls").fetchSemanticsNodes().isNotEmpty() }
         screen.onNodeWithTag("suite_nav_item_files").performClick()
         screen.waitUntil(10_000) { screen.onAllNodesWithTag("drive_files_list").fetchSemanticsNodes().isNotEmpty() }
-        screen.onNodeWithTag("drive_files_list").assertIsDisplayed()
+        val list = screen.onNodeWithTag("drive_files_list")
+        list.assertIsDisplayed()
+        list.performScrollToKey(SyntheticDebugDriveBackend.FILE_README_ID)
+        screen.onNodeWithTag("drive_item_${SyntheticDebugDriveBackend.FILE_README_ID}").performClick()
+        screen.waitUntil(10_000) { screen.onAllNodesWithTag("drive_preview_text").fetchSemanticsNodes().isNotEmpty() }
+        screen.onNodeWithTag("drive_preview_text").performScrollTo().assertIsDisplayed()
     }
 }
