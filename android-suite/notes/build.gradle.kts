@@ -78,3 +78,13 @@ dependencies {
     androidTestImplementation(libs.androidx.espresso.core)
     androidTestImplementation(libs.androidx.compose.ui.test.junit4)
 }
+
+configurations.configureEach {
+    // Do not package preview tooling, test-manifest stub activities or ART benchmark receiver.
+    exclude(group = "androidx.profileinstaller", module = "profileinstaller")
+    if (name.contains("debug", ignoreCase = true) &&
+        (name.endsWith("RuntimeClasspath") || name.endsWith("CompileClasspath"))) {
+        exclude(group = "androidx.compose.ui", module = "ui-tooling")
+        exclude(group = "androidx.compose.ui", module = "ui-test-manifest")
+    }
+}
