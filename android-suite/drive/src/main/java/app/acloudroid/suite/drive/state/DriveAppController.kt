@@ -79,6 +79,7 @@ class DriveAppController(
     private var activePageJob: Job? = null
     private var activePreviewJob: Job? = null
     private var activeLogoutJob: Job? = null
+    private var cleanupRetryRunning = false
 
     private var seenCursorsForFolder: MutableSet<String> = mutableSetOf()
 
@@ -564,45 +565,56 @@ class DriveAppController(
 
     fun retryLogoutCleanup() {
         val pending = _uiState.value.session as? DriveSessionState.CleanupPending ?: return
-        val artifactOutcome = runCatching { backend.clearPreviousSessionArtifacts() }
-            .getOrElse { DriveCleanupOutcome.Uncertain }
-        val cacheClean = cache.clearAll() &&
-            cache.stats().fileCount == 0 &&
-            cache.orphanTempFileCount() == 0
-        val cleanupSucceeded = artifactOutcome == DriveCleanupOutcome.ConfirmedClean && cacheClean
-        val stats = cache.stats()
         synchronized(stateLock) {
-            if (_uiState.value.session !is DriveSessionState.CleanupPending) return
-            if (cleanupSucceeded) {
-                sessionEpoch += 1L
-                _uiState.update {
-                    it.copy(
-                        session = DriveSessionState.Disconnected,
-                        folderState = DriveFolderState.Disconnected,
-                        authError = null,
-                        cacheStats = stats,
-                        statusBanner = DriveStatusBanner.CacheCleared,
-                    )
+            if (cleanupRetryRunning) return
+            cleanupRetryRunning = true
+        }
+        scope.launch {
+            try {
+                val artifactOutcome = try { backend.retryPreviousSessionCleanup() }
+                    catch (cancelled: CancellationException) { throw cancelled }
+                    catch (_: Throwable) { DriveCleanupOutcome.Uncertain }
+                val cacheClean = cache.clearAll() &&
+                    cache.stats().fileCount == 0 &&
+                    cache.orphanTempFileCount() == 0
+                val cleanupSucceeded = artifactOutcome == DriveCleanupOutcome.ConfirmedClean && cacheClean
+                val stats = cache.stats()
+                synchronized(stateLock) {
+                    if (_uiState.value.session !is DriveSessionState.CleanupPending) return@launch
+                    if (cleanupSucceeded) {
+                        sessionEpoch += 1L
+                        _uiState.update {
+                            it.copy(
+                                session = DriveSessionState.Disconnected,
+                                folderState = DriveFolderState.Disconnected,
+                                authError = null,
+                                cacheStats = stats,
+                                statusBanner = DriveStatusBanner.CacheCleared,
+                            )
+                        }
+                    } else {
+                        val nextReason = if (artifactOutcome == DriveCleanupOutcome.Uncertain) {
+                            DriveCleanupReason.StartupStorageUncertain
+                        } else {
+                            pending.reason
+                        }
+                        val nextError = if (nextReason == DriveCleanupReason.StartupStorageUncertain) {
+                            DriveErrorCode.StartupStorageUncertain
+                        } else {
+                            DriveErrorCode.CleanupFailed
+                        }
+                        _uiState.update {
+                            it.copy(
+                                session = DriveSessionState.CleanupPending(reason = nextReason),
+                                folderState = DriveFolderState.Disconnected,
+                                authError = nextError,
+                                cacheStats = stats,
+                            )
+                        }
+                    }
                 }
-            } else {
-                val nextReason = if (artifactOutcome == DriveCleanupOutcome.Uncertain) {
-                    DriveCleanupReason.StartupStorageUncertain
-                } else {
-                    pending.reason
-                }
-                val nextError = if (nextReason == DriveCleanupReason.StartupStorageUncertain) {
-                    DriveErrorCode.StartupStorageUncertain
-                } else {
-                    DriveErrorCode.CleanupFailed
-                }
-                _uiState.update {
-                    it.copy(
-                        session = DriveSessionState.CleanupPending(reason = nextReason),
-                        folderState = DriveFolderState.Disconnected,
-                        authError = nextError,
-                        cacheStats = stats,
-                    )
-                }
+            } finally {
+                synchronized(stateLock) { cleanupRetryRunning = false }
             }
         }
     }
