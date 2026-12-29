@@ -30,6 +30,10 @@ jobs:
       - name: Build, lint and run JVM tests
         run: |
           ./gradlew -p android-suite --no-daemon --max-workers=2 :reminders:testDebugUnitTest :reminders:lintDebug :reminders:assembleDebug :reminders:assembleRelease :reminders:assembleDebugAndroidTest
+      - name: Show applicable lint findings
+        if: failure()
+        run: |
+          find android-suite/reminders/build/reports -name 'lint-results-*.txt' -type f -exec cat {} \;
       - name: Audit packaged apps
         run: |
           a=$(command -v apkanalyzer)
