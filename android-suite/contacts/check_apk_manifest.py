@@ -15,7 +15,12 @@ for permission in root:
     if permission.tag.startswith("uses-permission") or permission.tag == "permission":
         assert permission.get(ns + "name") == own, permission.attrib
         if permission.tag == "permission":
-            assert permission.get(ns + "protectionLevel") in ("signature", "0x00000002", "2")
+            level = permission.get(ns + "protectionLevel", "")
+            try:
+                is_signature = level == "signature" or int(level, 0) == 2
+            except ValueError:
+                is_signature = False
+            assert is_signature, f"Unexpected protectionLevel: {level!r}"
 exported = [c for c in application if c.get(ns + "exported") == "true"]
 # AndroidX ProfileInstallReceiver is not an app endpoint. If a dependency adds
 # it later, fail for review instead of silently expanding the exported surface.
