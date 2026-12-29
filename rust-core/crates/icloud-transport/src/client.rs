@@ -73,6 +73,7 @@ impl Transport {
         } = request;
 
         // Re-check scope/credential and body limits defensively before any network I/O.
+        crate::request::enforce_service_credentials(&url, credentials.as_ref())?;
         if !method.matches_read_operation(&url) {
             return Err(TransportError::InvalidRequest);
         }

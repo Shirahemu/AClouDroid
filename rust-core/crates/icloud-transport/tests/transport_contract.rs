@@ -419,7 +419,31 @@ fn typed_service_rejects_wrong_method_before_send() {
     ) else {
         panic!("scope")
     };
-    assert!(Request::get(url.clone()).build().is_err());
-    assert!(Request::head(url.clone()).build().is_err());
-    assert!(Request::post(url).build().is_ok());
+    let cookie = || match icloud_transport::SecretValue::new("session=fictional") {
+        Ok(cookie) => icloud_transport::SessionCredentials::new().with_cookie(cookie),
+        Err(_) => panic!("test cookie"),
+    };
+    assert!(
+        Request::get(url.clone())
+            .credentials(cookie())
+            .build()
+            .is_err()
+    );
+    assert!(
+        Request::head(url.clone())
+            .credentials(cookie())
+            .build()
+            .is_err()
+    );
+    assert!(Request::post(url.clone()).build().is_err());
+    let Ok(auth) = icloud_transport::SecretValue::new("fictional") else {
+        panic!("test auth")
+    };
+    assert!(
+        Request::post(url.clone())
+            .credentials(cookie().with_authorization(auth))
+            .build()
+            .is_err()
+    );
+    assert!(Request::post(url).credentials(cookie()).build().is_ok());
 }

@@ -91,3 +91,101 @@ fn invalid_roots() {
         }
     }
 }
+
+#[test]
+fn all_operations_are_service_bound_in_both_regions() {
+    use ReadOperation::*;
+    let ops = [
+        PhotosZones,
+        PhotosQuery,
+        PhotosChanges,
+        PhotosLookup,
+        DriveFolder,
+        DriveItem,
+        NotesZones,
+        NotesChanges,
+        NotesLookup,
+        CalendarCollections,
+        CalendarEvents,
+        ContactsStartup,
+        RemindersZones,
+        RemindersChanges,
+        RemindersLookup,
+    ];
+    for region in [Region::Global, Region::MainlandChina] {
+        let suffix = if region == Region::Global {
+            "icloud.com"
+        } else {
+            "icloud.com.cn"
+        };
+        for op in ops {
+            let service = op.service();
+            let kind = match service {
+                ServiceId::Drive => "drivews",
+                ServiceId::Calendar => "calendarws",
+                ServiceId::Contacts => "contactsws",
+                _ => "ckdatabasews",
+            };
+            let build = if matches!(service, ServiceId::Notes | ServiceId::Reminders) {
+                "2508Project51"
+            } else {
+                "2422Hotfix23"
+            };
+            let ck = [
+                ("clientBuildNumber", build),
+                ("clientMasteringNumber", build),
+                ("clientId", "id"),
+                ("dsid", "123"),
+                ("remapEnums", "true"),
+                ("getCurrentSyncToken", "true"),
+            ];
+            let cal = [
+                ("dsid", "123"),
+                ("usertz", "Asia/Yerevan"),
+                ("lang", "en-us"),
+                ("startDate", "2026-12-29"),
+                ("endDate", "2026-12-29"),
+            ];
+            let contacts = [
+                ("clientBuildNumber", "2422Hotfix23"),
+                ("clientMasteringNumber", "2422Hotfix23"),
+                ("clientId", "id"),
+                ("dsid", "123"),
+                ("clientVersion", "2.1"),
+                ("locale", "en_US"),
+                ("order", "last,first"),
+            ];
+            let q: &[(&str, &str)] = match service {
+                ServiceId::Drive => &[],
+                ServiceId::Calendar => &cal,
+                ServiceId::Contacts => &contacts,
+                _ => &ck,
+            };
+            let raw = format!("https://p123-{kind}.{suffix}/");
+            let Ok(root) = validate(&raw, RequestScope::Session(region)) else {
+                panic!("root")
+            };
+            let Ok(url) = service_read_url(service, op, region, &root, q) else {
+                panic!("scope")
+            };
+            assert_eq!(url.url().path(), op.path());
+            assert_eq!(url.read_operation(), Some(op));
+            assert!(url.redirect(op.path(), 0).is_err());
+            for other in [
+                ServiceId::Photos,
+                ServiceId::Drive,
+                ServiceId::Notes,
+                ServiceId::Calendar,
+                ServiceId::Contacts,
+                ServiceId::Reminders,
+            ] {
+                if service != other {
+                    assert!(service_read_url(other, op, region, &root, q).is_err());
+                }
+            }
+            let mut duplicate = q.to_vec();
+            duplicate.push(q.first().copied().unwrap_or(("arbitrary", "value")));
+            assert!(service_read_url(service, op, region, &root, &duplicate).is_err());
+        }
+    }
+}

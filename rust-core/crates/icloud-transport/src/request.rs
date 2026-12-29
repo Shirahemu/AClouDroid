@@ -204,6 +204,26 @@ impl fmt::Debug for Request {
     }
 }
 
+/// Service metadata permits only a regional session cookie and canonical Origin/Referer.
+pub(crate) fn enforce_service_credentials(
+    url: &ValidatedUrl,
+    credentials: Option<&SessionCredentials>,
+) -> Result<(), TransportError> {
+    if url.read_operation().is_none() {
+        return Ok(());
+    }
+    let Some(creds) = credentials else {
+        return Err(TransportError::InvalidRequest);
+    };
+    if creds.cookie().is_none() {
+        return Err(TransportError::InvalidRequest);
+    }
+    if creds.authorization().is_some() || !creds.apple_headers().is_empty() {
+        return Err(TransportError::CredentialsNotAllowedInScope);
+    }
+    Ok(())
+}
+
 /// Builder for [`Request`] enforcing method/body and scope/credential invariants before send.
 pub struct RequestBuilder {
     method: Method,
@@ -287,6 +307,7 @@ impl RequestBuilder {
 
     /// Validates all request invariants and builds the [`Request`].
     pub fn build(self) -> Result<Request, TransportError> {
+        enforce_service_credentials(&self.url, self.credentials.as_ref())?;
         if !self.method.matches_read_operation(&self.url) {
             return Err(TransportError::InvalidRequest);
         }
