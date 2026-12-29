@@ -29,7 +29,7 @@ android {
     }
 
     // Generated from this checkout by scripts/build_photos_native.sh; never source prebuilts.
-    sourceSets.getByName("main").jniLibs.srcDir(layout.buildDirectory.dir("generated/photos-jni"))
+    sourceSets.getByName("main").jniLibs.srcDir("build/generated/photos-jni")
 
     flavorDimensions += "transport"
     productFlavors {
