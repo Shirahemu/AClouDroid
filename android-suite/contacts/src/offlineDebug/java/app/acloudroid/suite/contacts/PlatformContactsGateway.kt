@@ -57,6 +57,7 @@ private class NativeContactsGateway(private val context: Context) : ContactsGate
             if (bridge.logoutBlocking() !is BridgeResult.Success) {
                 if (bridge.closeBridge() !is BridgeResult.Success) return false
                 client = null
+                // Native teardown is proven; local cleanup still needs confirmation.
                 return false
             }
             if (bridge.closeBridge() !is BridgeResult.Success) return false
@@ -66,6 +67,12 @@ private class NativeContactsGateway(private val context: Context) : ContactsGate
         return secure.coordinator.logout().isSuccess.also { if (it) cancellationRequested.set(false) }
     }
     override fun close() {
-        try { cleanup() } finally { storage?.close(); storage = null }
+        // Never release a Kotlin store owner while native close has not proven drain:
+        // the callback and scope stay quarantined until safe recovery/process restart.
+        val clean = cleanup()
+        if (client != null) return
+        if (!clean && storage?.coordinator?.retryCleanup()?.isSuccess != true) return
+        storage?.close()
+        storage = null
     }
 }

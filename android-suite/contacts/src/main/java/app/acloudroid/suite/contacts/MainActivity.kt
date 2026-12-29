@@ -22,6 +22,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        window.decorView.importantForAutofill = android.view.View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
         controller = ContactsController(PlatformContactsGateway.create(applicationContext))
         setContent { SuiteTheme(applyEdgeToEdge = true) { Surface(Modifier.fillMaxSize()) { ContactsScreen(controller) } } }
     }
