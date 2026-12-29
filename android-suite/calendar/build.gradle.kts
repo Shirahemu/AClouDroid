@@ -10,6 +10,7 @@ android {
         applicationId = "app.acloudroid.suite.calendar"
         minSdk = 29
         targetSdk = 37
+        ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
         versionCode = 1
         versionName = "0.1.0-preview"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -19,6 +20,7 @@ android {
         targetCompatibility = JavaVersion.VERSION_11
     }
     buildFeatures { compose = true }
+    packaging.jniLibs.keepDebugSymbols += "**/libandroidx.graphics.path.so"
     sourceSets.getByName("debug").assets.srcDir("../../rust-core/crates/icloud-calendar/fixtures")
 }
 

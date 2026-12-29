@@ -45,7 +45,8 @@ jobs:
           unzip -Z1 "$apk" | grep '^lib/' || true  # inventory before enforcement below
           python3 android-suite/calendar/audit_manifest.py "$RUNNER_TEMP/calendar-manifest.xml"
           "$tools/aapt" dump badging "$apk" | grep "package: name='app.acloudroid.suite.calendar'"
-          test "$(unzip -Z1 "$apk" | grep -c '^lib/' || true)" = 0
+          "$tools/zipalign" -c -P 16 4 "$apk"
+          python3 android-suite/calendar/audit_native.py "$apk"
           (cd "$(dirname "$apk")" && sha256sum calendar-debug.apk | tee calendar-debug.apk.sha256)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
