@@ -42,6 +42,7 @@ jobs:
           "$tools/aapt" dump permissions "$apk" | tee permissions.txt
           if grep -E "android.permission.(INTERNET|.*CALENDAR|.*STORAGE|.*MEDIA|.*ACCOUNT|ACCESS_NETWORK_STATE)" permissions.txt; then exit 1; fi
           apkanalyzer manifest print "$apk" > "$RUNNER_TEMP/calendar-manifest.xml"
+          unzip -Z1 "$apk" | grep '^lib/' || true  # inventory before enforcement below
           python3 android-suite/calendar/audit_manifest.py "$RUNNER_TEMP/calendar-manifest.xml"
           "$tools/aapt" dump badging "$apk" | grep "package: name='app.acloudroid.suite.calendar'"
           test "$(unzip -Z1 "$apk" | grep -c '^lib/' || true)" = 0

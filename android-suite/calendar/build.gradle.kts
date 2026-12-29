@@ -26,6 +26,17 @@ androidComponents {
     beforeVariants(selector().withBuildType("release")) { it.enable = false }
 }
 
+// The design module's debug tooling/test manifest supplies exported preview
+// activities. Neither is part of the standalone APK; instrumentation launches
+// our own MainActivity. The optional profile installer registers an exported
+// shell receiver and is not used in this debug-only preview.
+configurations.configureEach {
+    for (moduleName in listOf("ui-tooling", "ui-tooling-android", "ui-test-manifest", "ui-test-manifest-android")) {
+        exclude(group = "androidx.compose.ui", module = moduleName)
+    }
+    exclude(group = "androidx.profileinstaller", module = "profileinstaller")
+}
+
 dependencies {
     implementation(project(":design"))
     implementation(libs.androidx.activity.compose)
