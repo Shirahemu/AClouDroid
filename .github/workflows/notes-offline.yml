@@ -1,0 +1,52 @@
+name: Notes offline verification
+on:
+  pull_request:
+    paths:
+      - 'android-suite/notes/**'
+      - 'rust-core/crates/icloud-notes/**'
+      - '.github/workflows/notes-offline.yml'
+permissions:
+  contents: read
+jobs:
+  notes:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
+        with:
+          cmdline-tools-version: '17093898'
+          packages: platform-tools
+          log-accepted-android-sdk-licenses: false
+      - name: Install pinned Android SDK packages
+        run: sdkmanager 'platforms;android-37.0' 'build-tools;36.0.0' 'build-tools;37.0.0'
+      - name: Verify Rust projection and packaged sample
+        run: |
+          cd rust-core
+          cargo test --locked -p icloud-notes
+          cargo run --locked -q -p icloud-notes --bin notes-fixture | diff - ../android-suite/notes/src/main/res/raw/notes_sample.tsv
+      - name: Build read-only app and tests
+        run: |
+          ./gradlew -p android-suite --no-daemon :notes:testDebugUnitTest :notes:lintDebug :notes:assembleDebug :notes:assembleRelease :notes:assembleDebugAndroidTest
+      - name: Verify final APK metadata and signature
+        run: |
+          set -euo pipefail
+          apk=android-suite/notes/build/outputs/apk/debug/notes-debug.apk
+          tool="$ANDROID_HOME/build-tools/37.0.0"
+          "$tool/apksigner" verify --verbose --print-certs "$apk"
+          "$tool/aapt" dump badging "$apk" | grep -F "package: name='app.acloudroid.suite.notes'"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" manifest print "$apk" > "$RUNNER_TEMP/notes-manifest.xml"
+          python3 android-suite/notes/verify_manifest.py "$RUNNER_TEMP/notes-manifest.xml"
+          cd "$(dirname "$apk")"
+          sha256sum notes-debug.apk > notes-debug.apk.sha256
+      - name: Store installable offline preview
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: notes-offline-debug
+          path: android-suite/notes/build/outputs/apk/debug/notes-debug.apk*
+          if-no-files-found: error
