@@ -29,6 +29,15 @@ impl Method {
         }
     }
 
+    pub(crate) fn matches_read_operation(self, url: &ValidatedUrl) -> bool {
+        use icloud_policy::ReadMethod;
+        match url.read_operation().map(|op| op.method()) {
+            None => true,
+            Some(ReadMethod::Get) => self == Self::Get,
+            Some(ReadMethod::Post) => self == Self::Post,
+        }
+    }
+
     pub(crate) const fn allows_body(self) -> bool {
         matches!(self, Self::Post)
     }
@@ -269,6 +278,9 @@ impl RequestBuilder {
 
     /// Validates all request invariants and builds the [`Request`].
     pub fn build(self) -> Result<Request, TransportError> {
+        if !self.method.matches_read_operation(&self.url) {
+            return Err(TransportError::InvalidRequest);
+        }
         if matches!(self.url.scope(), RequestScope::Auth) {
             return Err(TransportError::AuthScopeRequiresAuthRequest);
         }

@@ -73,6 +73,9 @@ impl Transport {
         } = request;
 
         // Re-check scope/credential and body limits defensively before any network I/O.
+        if !method.matches_read_operation(&url) {
+            return Err(TransportError::InvalidRequest);
+        }
         if matches!(url.scope(), RequestScope::Auth) {
             return Err(TransportError::AuthScopeRequiresAuthRequest);
         }
