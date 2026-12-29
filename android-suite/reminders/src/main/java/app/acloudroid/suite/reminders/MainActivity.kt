@@ -18,7 +18,7 @@ import androidx.compose.ui.unit.dp
 import app.acloudroid.suite.design.theme.SuiteTheme
 import java.time.DateTimeException
 import java.time.ZoneId
-import java.util.Locale
+import androidx.compose.ui.platform.LocalConfiguration
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -35,6 +35,7 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 private fun RemindersScreen(data: List<Entry>?) {
+    val locale = LocalConfiguration.current.locales[0]
     val titles = listOf(R.string.item_plant, R.string.item_label, R.string.item_shift_one,
         R.string.item_shift_two, R.string.item_notebook).map { stringResource(it) }
     val groups = listOf(R.string.group_studio, R.string.group_workshop).map { stringResource(it) }
@@ -72,7 +73,7 @@ private fun RemindersScreen(data: List<Entry>?) {
                             Text(titles[row.title], style = MaterialTheme.typography.titleMedium)
                             Text(stringResource(R.string.breadcrumb, groups[row.group], lists[row.list]))
                             Text(stringResource(if (row.done) R.string.completed else R.string.open))
-                            val whenDue = row.due.display(ZoneId.systemDefault(), Locale.getDefault())
+                            val whenDue = row.due.display(ZoneId.systemDefault(), locale)
                             Text(when {
                                 whenDue == null -> stringResource(R.string.no_due)
                                 row.due is Due.AllDay -> stringResource(R.string.all_day, whenDue)
