@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/icloud-reminders",
     "crates/icloud-types",
     "crates/icloud-policy",
     "crates/icloud-transport",
