@@ -92,7 +92,7 @@ val fixtureBridge = tasks.register<Exec>("buildRemindersFixtureBridge") {
     commandLine("bash", script.asFile.absolutePath, sdkDirectory.get().asFile.absolutePath,
         generatedJni.get().asFile.absolutePath)
 }
-android.sourceSets["main"].jniLibs.srcDir(generatedJni)
+android.sourceSets["main"].jniLibs.srcDir(generatedJni.get().asFile)
 tasks.configureEach {
     if (name.startsWith("merge") && name.endsWith("JniLibFolders")) dependsOn(fixtureBridge)
 }
