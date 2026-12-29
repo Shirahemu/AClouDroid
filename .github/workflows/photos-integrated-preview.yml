@@ -2,6 +2,9 @@ name: Photos integrated offline preview
 on:
   push:
     branches: [dot/photos-20261229]
+concurrency:
+  group: photos-integrated-preview-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
@@ -56,7 +59,8 @@ jobs:
         run: |
           set -euo pipefail
           test -e /dev/kvm
-          sudo chmod 666 /dev/kvm
+          sudo chgrp "$(id -g)" /dev/kvm
+          sudo chmod g+rw /dev/kvm
           printf 'no\n' | avdmanager create avd -n photos_ci -k 'system-images;android-35;default;x86_64'
           "$ANDROID_HOME/emulator/emulator" -avd photos_ci -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect >/tmp/photos-emulator.log 2>&1 &
           trap 'adb emu kill >/dev/null 2>&1 || true' EXIT

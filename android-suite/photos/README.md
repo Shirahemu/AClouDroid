@@ -15,6 +15,14 @@ Two `transport` product flavors isolate network permissions:
   - Reserved for direct Apple transport once the JNI bridge and Secure Storage contracts pass the integration gate.
   - Binds `PhotosIntegrationBridgeAdapter` with fail-closed unwired ports (`UnwiredPhotosNativeBridgePort` / `UnwiredPhotosSessionCleanupPort`) until both bridges are integrated. Performs **zero live Apple requests**, contains zero synthetic fixtures, and never claims real JNI/Keystore readiness.
 
+## Try the separate app without an account
+
+Use the **Photos integrated offline preview** check on this branch. A successful run uploads **Photos-offline-preview-<commit>**. Inside it are the debug-signed `Photos-offline-debug.apk`, `SOURCE_COMMIT`, and `SHA256SUMS`. Verify the checksum before installing. A missing artifact means that the integrated build, binary audit, device test, or upload has not succeeded; a green Rust-only check is not sufficient.
+
+Open **Photos → Account**, enable the demo consent switch, tap **Open sample library**, then **Continue demo**. In **Gallery** tap a sample photo to open the read-only viewer. No real identifier, password, Apple Account or 2FA code is needed. Offline Photos cannot access the Internet or your system photo library.
+
+The JNI and Secure branches are included unchanged. The Photos-specific `PhotosBridgeStore` maps attempt-bound initial persistence and generation-bound refresh into Secure; it never restores sessions. The integrated device test uses the packaged JNI library and isolated Android Keystore test scope. This is not a real-cloud release: the production JNI media method currently returns `PolicyViolation` until generation-bound staging/publication is connected. Live UI stays disconnected; do not use a personal account.
+
 ## Narrow Integration Interfaces & State Machine Guarantees
 
 - **Narrow boundary ports (`PhotosIntegrationPorts.kt`)**:
@@ -40,8 +48,14 @@ Run from the repository root with pinned JDK 25 and Android SDK (`platforms;andr
 python3 -m unittest discover -s scripts -p 'test_audit_photos_release.py' -v
 python3 scripts/audit_photos_release.py --repo-root .
 
-# Full reproducible build, lint, unit tests, APK/ELF/signature audit, and instrumentation smoke
-bash scripts/build_photos_pipeline.sh
+# Integrated two-ABI build (Linux, pinned Rust from rust-core/rust-toolchain.toml).
+# Install ndk;28.2.13676358 with sdkmanager first.
+cargo install --locked --version 3.5.4 cargo-ndk
+export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
+bash scripts/build_photos_native.sh
+REQUIRE_NATIVE_LIBS=true bash scripts/build_photos_pipeline.sh
+# For the explicit emulator/ART + per-ABI JNI-symbol gate see
+# .github/workflows/photos-integrated-preview.yml.
 ```
 
 To generate or enforce Gradle dependency lockfiles:
