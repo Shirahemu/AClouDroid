@@ -398,3 +398,28 @@ fn auth_request_enforces_endpoint_method_frame_id_and_scope_separation() -> Test
     );
     Ok(())
 }
+
+#[test]
+fn typed_service_rejects_wrong_method_before_send() {
+    use icloud_policy::{ReadOperation, ServiceId, service_read_url};
+    use icloud_transport::Request;
+    use icloud_types::Region;
+    let Ok(root) = icloud_policy::validate(
+        "https://p12-drivews.icloud.com/",
+        icloud_policy::RequestScope::Session(Region::Global),
+    ) else {
+        panic!("root")
+    };
+    let Ok(url) = service_read_url(
+        ServiceId::Drive,
+        ReadOperation::DriveFolder,
+        Region::Global,
+        &root,
+        &[],
+    ) else {
+        panic!("scope")
+    };
+    assert!(Request::get(url.clone()).build().is_err());
+    assert!(Request::head(url.clone()).build().is_err());
+    assert!(Request::post(url).build().is_ok());
+}

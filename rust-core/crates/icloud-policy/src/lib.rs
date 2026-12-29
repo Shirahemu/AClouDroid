@@ -248,7 +248,11 @@ fn validate_parsed(url: Url, scope: RequestScope) -> Result<ValidatedUrl, Violat
         }
         RequestScope::CookieFree => {}
     }
-    Ok(ValidatedUrl { url, scope, operation: None })
+    Ok(ValidatedUrl {
+        url,
+        scope,
+        operation: None,
+    })
 }
 
 /// Accept only explicitly allowed HTTPS destinations. No production test-host bypass.

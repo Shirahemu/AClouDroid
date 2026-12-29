@@ -1,6 +1,7 @@
 package app.acloudroid.suite.notes
 
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -17,13 +18,13 @@ import app.acloudroid.suite.design.theme.SuiteTheme
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val index = resources.openRawResource(R.raw.notes_sample).bufferedReader().use { NotesIndex.parse(it.readText()) }
-        setContent { SuiteTheme { NotesScreen(index) } }
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        setContent { SuiteTheme { NotesEntry(lifecycle) } }
     }
 }
 
 @Composable
-internal fun NotesScreen(index: NotesIndex?) {
+internal fun NotesScreen(index: NotesIndex?, onClose: () -> Unit) {
     // Ephemeral state only: no saved-state, cache, login, or cross-app data.
     var folder by remember { mutableStateOf<String?>(null) }
     var query by remember { mutableStateOf("") }
@@ -35,26 +36,35 @@ internal fun NotesScreen(index: NotesIndex?) {
             verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(stringResource(R.string.heading), style = MaterialTheme.typography.headlineLarge)
             Text(stringResource(R.string.offline), style = MaterialTheme.typography.labelLarge)
+            OutlinedButton(onClick=onClose) { Text(stringResource(R.string.logout)) }
+            if(index?.more==true) Text(stringResource(R.string.partial))
             if (index == null) {
                 Text(stringResource(R.string.unavailable))
             } else if (detail != null) {
                 OutlinedButton(onClick = { selected = null }) { Text(stringResource(R.string.back)) }
-                Text(detail.title, style = MaterialTheme.typography.headlineSmall)
-                Text(stringResource(R.string.folder_label, detail.folder))
-                Text(detail.body)
+                Text(detail.title.ifEmpty { stringResource(R.string.untitled) }, style = MaterialTheme.typography.headlineSmall)
+                Text(stringResource(R.string.folder_label,index.folders.firstOrNull { it.id==detail.folderId }?.title.orEmpty()))
+                when(detail.state) {
+                    "locked" -> Text(stringResource(R.string.locked))
+                    "unsupported" -> Text(stringResource(R.string.unsupported))
+                    else -> {
+                        if(detail.state=="plainFormattingOmitted") Text(stringResource(R.string.formatting_omitted))
+                        Text(detail.body.orEmpty())
+                    }
+                }
             } else {
                 OutlinedTextField(value = query, onValueChange = { query = it.take(128) },
                     modifier = Modifier.fillMaxWidth(), singleLine = true,
                     label = { Text(stringResource(R.string.search)) })
                 FilterChip(selected = folder == null, onClick = { folder = null },
                     label = { Text(stringResource(R.string.all_folders)) })
-                index.folders.forEach { name ->
-                    FilterChip(selected = folder == name, onClick = { folder = name }, label = { Text(name) })
+                index.folders.forEach { item ->
+                    FilterChip(selected = folder == item.id, onClick = { folder = item.id }, label = { Text(item.title.ifEmpty { stringResource(R.string.untitled) }) })
                 }
                 val matches = index.search(folder, query)
                 if (matches.isEmpty()) Text(stringResource(R.string.no_results))
                 matches.forEach { note ->
-                    OutlinedButton(onClick = { selected = note.id }, modifier = Modifier.fillMaxWidth()) { Text(note.title) }
+                    OutlinedButton(onClick = { selected = note.id }, modifier = Modifier.fillMaxWidth()) { Text(if(note.state=="locked") stringResource(R.string.locked) else note.title.ifEmpty { stringResource(R.string.untitled) }) }
                 }
             }
         }

@@ -1,29 +1,46 @@
 package app.acloudroid.suite.notes
 
-internal data class Note(val id: String, val folder: String, val title: String, val body: String)
+import org.json.JSONObject
 
-/** Accepts the packaged synthetic resource only. No external Intent or storage input. */
-internal class NotesIndex private constructor(private val records: List<Note>) {
-    val folders = records.map { it.folder }.distinct()
-    fun detail(id: String?): Note? = records.firstOrNull { it.id == id }
-    fun search(folder: String?, query: String): List<Note> {
-        val term = query.trim()
-        return records.filter { (folder == null || it.folder == folder) &&
-            (it.title.contains(term, ignoreCase = true) || it.body.contains(term, ignoreCase = true)) }
+internal data class Note(val id:String,val folderId:String,val title:String,val body:String?,val state:String)
+internal data class Folder(val id:String,val title:String)
+internal class NotesIndex internal constructor(val folders:List<Folder>,private val records:List<Note>,val more:Boolean) {
+    fun detail(id:String?):Note? = records.firstOrNull { it.id==id }
+    fun search(folder:String?,query:String):List<Note> = records.filter {
+        (folder==null || it.folderId==folder) &&
+            (it.title.contains(query.trim(),ignoreCase=true) || it.body?.contains(query.trim(),ignoreCase=true)==true)
     }
     companion object {
-        fun parse(sample: String): NotesIndex? {
-            if (sample.length !in 1..16384) return null
-            val lines = sample.removeSuffix("\n").split('\n')
-            if (lines.size > 64) return null
-            val seen = mutableSetOf<String>()
-            val notes = lines.map { line ->
-                val f = line.split('\t')
-                if (f.size != 4 || f.any { it.isBlank() || it.any(Char::isISOControl) } ||
-                    !f[0].matches(Regex("sample-[0-9]+")) || !seen.add(f[0])) return null
-                Note(f[0], f[1], f[2], f[3])
+        // Shared native gateway emits a bounded service DTO, not raw wire records.
+        fun decode(bytes:ByteArray):NotesIndex? = try {
+            require(bytes.size in 1..262144)
+            val root=JSONObject(bytes.decodeToString(throwOnInvalidSequence=true))
+            require(root.keys().asSequence().toSet()==setOf("folders","notes","moreAvailable"))
+            val fa=root.getJSONArray("folders")
+            val na=root.getJSONArray("notes")
+            require(fa.length()+na.length()<=100)
+            val ids=mutableSetOf<String>()
+            val folders=(0 until fa.length()).map {
+                val row=fa.getJSONObject(it)
+                val id=row.getString("id")
+                require(id.length in 1..256 && ids.add(id))
+                Folder(id,row.getString("title").also { require(it.length<=1024) })
             }
-            return NotesIndex(notes)
-        }
+            val folderIds=folders.map { it.id }.toSet()
+            val notes=(0 until na.length()).map {
+                val row=na.getJSONObject(it)
+                val id=row.getString("id")
+                val folder=row.getString("folderId")
+                val state=row.getString("state")
+                require(id.length in 1..256 && ids.add(id) && folder in folderIds)
+                require(state in setOf("plain","locked","unsupported","plainFormattingOmitted"))
+                val body=if(row.isNull("body")) null else row.getString("body")
+                require((body==null)==(state=="locked" || state=="unsupported") && (body?.length?:0)<=65536)
+                val title=row.getString("title")
+                require(title.length<=1024 && (state!="locked" || title.isEmpty()))
+                Note(id,folder,title,body,state)
+            }
+            NotesIndex(folders,notes,root.getBoolean("moreAvailable"))
+        } catch (_:Exception) { null }
     }
 }

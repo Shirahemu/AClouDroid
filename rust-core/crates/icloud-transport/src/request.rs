@@ -167,6 +167,15 @@ impl Request {
         &self.url
     }
 
+    /// Bounded payload inspection for trusted synthetic executors. Never log it.
+    pub fn body(&self) -> &RequestBody {
+        &self.body
+    }
+
+    pub fn max_response_bytes(&self) -> Option<u64> {
+        self.max_response_bytes
+    }
+
     pub fn headers(&self) -> &SafeHeaders {
         &self.headers
     }

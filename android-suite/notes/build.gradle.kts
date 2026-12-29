@@ -13,9 +13,20 @@ android {
         applicationId = "app.acloudroid.suite.notes"
         minSdk = 29
         targetSdk = 37
+        ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
         versionCode = 1
         versionName = "0.1.0-offline"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    flavorDimensions += "transport"
+    productFlavors {
+        create("offline") { dimension = "transport"; isDefault = true }
+        create("live") { dimension = "transport"; applicationIdSuffix = ".live" }
+    }
+
+    listOf("offlineDebug", "offlineRelease", "liveDebug", "liveRelease").forEach { variant ->
+        sourceSets.maybeCreate(variant).jniLibs.srcDir("build/generated/notes-jni/$variant")
     }
 
     buildTypes {
@@ -43,8 +54,10 @@ android {
     }
 
     packaging {
+        jniLibs { useLegacyPackaging = false }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
+            excludes += "/META-INF/*.version"
         }
     }
 
@@ -63,6 +76,8 @@ android {
 
 dependencies {
     implementation(project(":design"))
+    implementation(project(":jni-bridge"))
+    implementation(project(":secure-storage"))
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.lifecycle.runtime.ktx)
