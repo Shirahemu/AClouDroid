@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/icloud-types",
+    "crates/icloud-contacts",
     "crates/icloud-policy",
     "crates/icloud-transport",
     "crates/icloud-session",
