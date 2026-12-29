@@ -6,6 +6,8 @@ import app.acloudroid.suite.securestorage.integration.*
 import app.acloudroid.suite.securestorage.SessionRegion
 import java.time.LocalDate
 import java.time.ZoneId
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import org.json.JSONObject
@@ -22,6 +24,8 @@ private class NativeCalendarGateway(private val context: Context) : CalendarGate
     @Volatile private var bridge: JniBridgeClient? = null
     @Volatile private var generation: Long = 0
     private val lock = Any()
+    private val openingFinished = CountDownLatch(1)
+    private var openingStarted = false
 
     private fun <T> integration(result: IntegrationResult<T>): T = when (result) {
         is IntegrationResult.Success -> result.value
@@ -33,8 +37,12 @@ private class NativeCalendarGateway(private val context: Context) : CalendarGate
         is BridgeResult.Failure -> error("Calendar operation unavailable")
     }
 
-    override fun open() = synchronized(lock) {
-        check(!closing.get() && bridge == null && store == null)
+    override fun open() {
+        synchronized(lock) {
+            check(!closing.get() && !openingStarted)
+            openingStarted = true
+        }
+        try {
         val scoped = integration(ScopedSecureStorage.create(context, SecureService.CALENDAR, SessionRegion.GLOBAL))
         store = scoped
         val epoch = integration(scoped.coordinator.runColdStartCleanup())
@@ -48,6 +56,7 @@ private class NativeCalendarGateway(private val context: Context) : CalendarGate
         check(!closing.get())
         generation = result(client.openFixtureSessionBlocking(attempt.value)).summary.generation
         check(generation > 0 && !closing.get())
+        } finally { openingFinished.countDown() }
     }
 
     override fun read(day: LocalDate, zone: ZoneId): List<CalendarRow> {
@@ -109,22 +118,21 @@ private class NativeCalendarGateway(private val context: Context) : CalendarGate
     }
 
     override fun close() {
-        closing.set(true)
-        cancel()
-        synchronized(lock) {
-            val client = bridge
-            generation = 0
-            try {
-                if (client != null) {
-                    // Native closes/revokes authority even if explicit logout is
-                    // not yet active (e.g. close during sign-in).
-                    result(client.closeBridge())
-                }
-                store?.let { integration(it.coordinator.logout()); it.close() }
-            } finally {
-                bridge = null
-                store = null
-            }
+        val started = synchronized(lock) {
+            closing.set(true)
+            openingStarted
         }
+        cancel()
+        // Never hold a Kotlin lock over blocking native calls or Keystore.
+        // Invalidate native auth immediately if the bridge already exists.
+        val first = bridge
+        first?.let { result(it.closeBridge()) }
+        if (started) check(openingFinished.await(10, TimeUnit.SECONDS)) { "Calendar cleanup pending" }
+        val later = bridge
+        if (later !== first) later?.let { result(it.closeBridge()) }
+        generation = 0
+        store?.let { integration(it.coordinator.logout()); it.close() }
+        bridge = null
+        store = null
     }
 }
