@@ -16,7 +16,8 @@ for node in root:
     if node.tag in {"permission", "uses-permission", "uses-permission-sdk-23"}:
         assert node.get(ANDROID + "name") == INTERNAL, node.attrib
         if node.tag == "permission":
-            assert node.get(ANDROID + "protectionLevel") == "signature", node.attrib
+            signatures = {"signature", "0x2", "2"}  # PackageManager.PROTECTION_SIGNATURE only
+            assert node.get(ANDROID + "protectionLevel") in signatures, node.attrib
     assert node.tag not in {"permission-tree", "permission-group", "queries"}, node.tag
 exported = [x.get(ANDROID + "name") for x in app if x.get(ANDROID + "exported") == "true"]
 assert exported in [[PACKAGE + ".MainActivity"], [".MainActivity"]], exported
