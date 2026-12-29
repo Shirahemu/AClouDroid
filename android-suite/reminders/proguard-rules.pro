@@ -1,0 +1,1 @@
+-keep class app.acloudroid.suite.reminders.ReminderNative { native <methods>; }
