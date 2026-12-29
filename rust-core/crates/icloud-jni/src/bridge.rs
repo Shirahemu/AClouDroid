@@ -331,6 +331,13 @@ const STATE_CLOSED: u8 = 3;
 /// and Tokio runtime shutdown).
 pub const DEFAULT_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
+struct BridgeRegistration {
+    scope: ServiceScope,
+    fixture: bool,
+    max_concurrent_ops: usize,
+    max_media_handles: usize,
+}
+
 /// Owned per-bridge runtime, facade, handle tables, and blocking store worker.
 pub struct BridgeInstance {
     owner_id: u64,
@@ -345,6 +352,7 @@ pub struct BridgeInstance {
     ops: Mutex<OperationTable>,
     auth_attempts: Mutex<AuthAttemptTable>,
     media_handles: Mutex<MediaHandleTable>,
+    scoped_cursors: Mutex<crate::scoped::ScopedCursors>,
     store_worker: StoreWorkerHandle,
     store_proxy: StoreWorkerProxy,
 }
@@ -381,11 +389,8 @@ impl Drop for OpRegistrationGuard<'_> {
 impl BridgeInstance {
     fn new(
         owner_id: u64,
-        scope: ServiceScope,
-        fixture: bool,
+        config: BridgeRegistration,
         facade: Arc<dyn FacadeOps>,
-        max_concurrent_ops: usize,
-        max_media_handles: usize,
         store_worker: StoreWorkerHandle,
         store_proxy: StoreWorkerProxy,
     ) -> Result<Self, BridgeErrorDto> {
@@ -399,17 +404,18 @@ impl BridgeInstance {
 
         Ok(Self {
             owner_id,
-            scope,
-            fixture,
+            scope: config.scope,
+            fixture: config.fixture,
             lifecycle: AtomicU8::new(STATE_OPEN),
             active_calls_lock: Mutex::new(0),
             active_calls_cvar: Condvar::new(),
             facade,
             runtime: Mutex::new(Some(runtime)),
-            op_semaphore: Arc::new(Semaphore::new(max_concurrent_ops)),
+            op_semaphore: Arc::new(Semaphore::new(config.max_concurrent_ops)),
             ops: Mutex::new(OperationTable::new()),
             auth_attempts: Mutex::new(AuthAttemptTable::new(owner_id)),
-            media_handles: Mutex::new(MediaHandleTable::new(owner_id, max_media_handles)),
+            media_handles: Mutex::new(MediaHandleTable::new(owner_id, config.max_media_handles)),
+            scoped_cursors: Mutex::new(crate::scoped::ScopedCursors::new()),
             store_worker,
             store_proxy,
         })
@@ -518,6 +524,9 @@ impl BridgeInstance {
         }
         if let Ok(mut handles) = self.media_handles.lock() {
             handles.clear();
+        }
+        if let Ok(mut cursors) = self.scoped_cursors.lock() {
+            cursors.clear();
         }
         self.store_worker.begin_shutdown();
 
@@ -704,11 +713,12 @@ impl BridgeRegistry {
         };
 
         self.register_instance(
-            ServiceScope::photos_legacy(region.into()),
-            false,
-            region,
-            max_concurrent_ops,
-            limits.max_media_handles,
+            BridgeRegistration {
+                scope: ServiceScope::photos_legacy(region.into()),
+                fixture: false,
+                max_concurrent_ops,
+                max_media_handles: limits.max_media_handles,
+            },
             facade,
             store_worker,
             store_proxy,
@@ -761,11 +771,12 @@ impl BridgeRegistry {
         };
 
         self.register_instance(
-            ServiceScope::photos_legacy(region.into()),
-            false,
-            region,
-            max_concurrent_ops,
-            limits.max_media_handles,
+            BridgeRegistration {
+                scope: ServiceScope::photos_legacy(region.into()),
+                fixture: false,
+                max_concurrent_ops,
+                max_media_handles: limits.max_media_handles,
+            },
             facade,
             store_worker,
             store_proxy,
@@ -813,11 +824,12 @@ impl BridgeRegistry {
                     }
                 };
             self.register_instance(
-                scope,
-                true,
-                Region::Global,
-                max_ops,
-                limits.max_media_handles,
+                BridgeRegistration {
+                    scope,
+                    fixture: true,
+                    max_concurrent_ops: max_ops,
+                    max_media_handles: limits.max_media_handles,
+                },
                 facade,
                 store_worker,
                 store_proxy,
@@ -863,6 +875,9 @@ impl BridgeRegistry {
             Ok(v) => v,
             Err(e) => return encode_error_envelope(e),
         };
+        if !instance.fixture {
+            return encode_error_envelope(BridgeErrorDto::simple(BridgeErrorCode::PolicyViolation));
+        }
         let req: ScopedRead = match decode_scoped(request) {
             Ok(v) => v,
             Err(e) => return encode_error_envelope(e),
@@ -876,34 +891,59 @@ impl BridgeRegistry {
         ) {
             return encode_error_envelope(e);
         }
-        // Until server cursors can be bound to the exact owner/generation/parent, reject
-        // caller-supplied tokens; direct metadata reads use bounded initial pages only.
+        use crate::scoped::PageContext;
+        let mut pagination = None;
         let response = match req.operation {
             ScopedOperation::PhotosPrimaryZone {} => self.check_primary_zone(owner_id, op_id),
-            ScopedOperation::PhotosLibraryPage { cursor: None } => {
-                let bytes =
-                    serde_json::json!({"schemaVersion":DTO_SCHEMA_VERSION,"resultsLimit":50});
-                match serde_json::to_vec(&bytes) {
-                    Ok(b) => self.fetch_library_page(owner_id, op_id, &b),
-                    Err(_) => {
-                        encode_error_envelope(BridgeErrorDto::simple(BridgeErrorCode::Unknown))
-                    }
-                }
-            }
             ScopedOperation::PhotosAlbums {} => {
                 self.fetch_albums(owner_id, op_id, br#"{"schemaVersion":1}"#)
             }
-            ScopedOperation::PhotosAlbumAssets {
-                album_id,
-                cursor: None,
-            } => {
-                let bytes = serde_json::json!({"schemaVersion":DTO_SCHEMA_VERSION,"resultsLimit":50,"albumId":album_id});
-                match serde_json::to_vec(&bytes) {
-                    Ok(b) => self.fetch_album_assets(owner_id, op_id, &b),
-                    Err(_) => {
-                        encode_error_envelope(BridgeErrorDto::simple(BridgeErrorCode::Unknown))
+            operation @ (ScopedOperation::PhotosLibraryPage { .. }
+            | ScopedOperation::PhotosAlbumAssets { .. }) => {
+                let (context, token) = match operation {
+                    ScopedOperation::PhotosLibraryPage { cursor } => (PageContext::Library, cursor),
+                    ScopedOperation::PhotosAlbumAssets { album_id, cursor } => {
+                        (PageContext::Album(album_id), cursor)
                     }
+                    _ => {
+                        return encode_error_envelope(BridgeErrorDto::simple(
+                            BridgeErrorCode::InvalidRequest,
+                        ));
+                    }
+                };
+                let chain = match instance.scoped_cursors.lock() {
+                    Ok(mut t) => match t.consume(req.generation, &context, token) {
+                        Ok(x) => x,
+                        Err(e) => return encode_error_envelope(e),
+                    },
+                    Err(_) => {
+                        return encode_error_envelope(BridgeErrorDto::simple(
+                            BridgeErrorCode::Unknown,
+                        ));
+                    }
+                };
+                let mut body =
+                    serde_json::json!({"schemaVersion":DTO_SCHEMA_VERSION,"resultsLimit":50});
+                if let Some(marker) = chain.marker.as_ref() {
+                    body["continuationMarker"] = serde_json::json!(marker);
                 }
+                if let PageContext::Album(ref id) = context {
+                    body["albumId"] = serde_json::json!(id);
+                }
+                let bytes = match serde_json::to_vec(&body) {
+                    Ok(x) => x,
+                    Err(_) => {
+                        return encode_error_envelope(BridgeErrorDto::simple(
+                            BridgeErrorCode::Unknown,
+                        ));
+                    }
+                };
+                let res = match context {
+                    PageContext::Library => self.fetch_library_page(owner_id, op_id, &bytes),
+                    PageContext::Album(_) => self.fetch_album_assets(owner_id, op_id, &bytes),
+                };
+                pagination = Some((context, chain));
+                res
             }
             other => {
                 #[cfg(feature = "stage3-fixture")]
@@ -947,16 +987,55 @@ impl BridgeRegistry {
                 BridgeErrorCode::SessionInvalidated,
             ));
         }
+        // Remove raw synchronization/continuation tokens from scoped responses.
+        if let Some((context, chain)) = pagination {
+            let mut envelope: serde_json::Value = match serde_json::from_slice(&response) {
+                Ok(x) => x,
+                Err(_) => {
+                    return encode_error_envelope(BridgeErrorDto::simple(BridgeErrorCode::Parse));
+                }
+            };
+            if envelope["ok"] == true {
+                let Some(data) = envelope["data"].as_object_mut() else {
+                    return encode_error_envelope(BridgeErrorDto::simple(BridgeErrorCode::Parse));
+                };
+                data.remove("syncToken");
+                let marker = data
+                    .remove("continuationMarker")
+                    .and_then(|v| v.as_str().map(str::to_owned));
+                if let Some(marker) = marker {
+                    let token = match instance.scoped_cursors.lock() {
+                        Ok(mut t) => {
+                            match t.issue(owner_id, req.generation, context, chain, marker) {
+                                Ok(x) => x,
+                                Err(e) => return encode_error_envelope(e),
+                            }
+                        }
+                        Err(_) => {
+                            return encode_error_envelope(BridgeErrorDto::simple(
+                                BridgeErrorCode::Unknown,
+                            ));
+                        }
+                    };
+                    data.insert(
+                        "continuationMarker".to_owned(),
+                        serde_json::Value::String(token),
+                    );
+                }
+            }
+            return match serde_json::to_vec(&envelope) {
+                Ok(b) if b.len() <= MAX_DTO_JSON_BYTES => b,
+                _ => {
+                    encode_error_envelope(BridgeErrorDto::simple(BridgeErrorCode::PayloadTooLarge))
+                }
+            };
+        }
         response
     }
 
     fn register_instance(
         &self,
-        scope: ServiceScope,
-        fixture: bool,
-        region: Region,
-        max_concurrent_ops: usize,
-        max_media_handles: usize,
+        config: BridgeRegistration,
         facade: Arc<dyn FacadeOps>,
         store_worker: StoreWorkerHandle,
         store_proxy: StoreWorkerProxy,
@@ -982,26 +1061,20 @@ impl BridgeRegistry {
             return encode_error_envelope(BridgeErrorDto::simple(BridgeErrorCode::QueueFull));
         }
         guard.next_owner_id += 1;
-        let instance = match BridgeInstance::new(
-            owner_id,
-            scope,
-            fixture,
-            facade,
-            max_concurrent_ops,
-            max_media_handles,
-            store_worker,
-            store_proxy,
-        ) {
-            Ok(inst) => Arc::new(inst),
-            Err(err) => return encode_error_envelope(err),
-        };
+        let region = config.scope.region();
+        let max_concurrent_ops = config.max_concurrent_ops;
+        let instance =
+            match BridgeInstance::new(owner_id, config, facade, store_worker, store_proxy) {
+                Ok(inst) => Arc::new(inst),
+                Err(err) => return encode_error_envelope(err),
+            };
         let status = instance.status_dto();
         guard.instances.insert(owner_id, instance);
 
         encode_success_envelope(
             CreateBridgeResponseDto {
                 owner_id,
-                region: region.into(),
+                region,
                 max_concurrent_ops,
                 status,
             },
@@ -1391,6 +1464,9 @@ impl BridgeRegistry {
         };
         if let Ok(mut attempts) = instance.auth_attempts.lock() {
             attempts.clear();
+        }
+        if let Ok(mut cursors) = instance.scoped_cursors.lock() {
+            cursors.clear();
         }
         if let Ok(mut handles) = instance.media_handles.lock() {
             handles.clear();

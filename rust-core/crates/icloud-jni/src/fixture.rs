@@ -143,7 +143,7 @@ impl FixtureTransport {
                     Some("CPLAssetAndMasterByAssetDateWithoutHiddenOrDeleted") if json.get("continuationMarker").is_some()=>include_bytes!("../../../../docs/protocol/photos/fixtures/compatibility/library_page_paginated_terminal_empty.wire.json"),
                     Some("CPLAssetAndMasterByAssetDateWithoutHiddenOrDeleted")=>include_bytes!("../../../../docs/protocol/photos/fixtures/compatibility/library_page_minimal_still_ok.wire.json"),
                     Some("CPLAlbumByPositionLive")=>include_bytes!("../../../../docs/protocol/photos/fixtures/compatibility/albums_list_filters_roots_and_dedups.wire.json"),
-                    Some("CPLContainerRelationLiveByAssetDate")=>include_bytes!("../../../../docs/protocol/photos/fixtures/compatibility/album_assets_triplets_ok.wire.json"),
+                    Some("CPLContainerRelationLiveByAssetDate") if json.pointer("/query/filterBy/0/fieldValue/value").and_then(serde_json::Value::as_str)==Some("SYNTH-ALBUM-1") && json.get("continuationMarker").is_none()=>include_bytes!("../../../../docs/protocol/photos/fixtures/compatibility/album_assets_triplets_ok.wire.json"),
                     _=>return Err(TransportError::ProtocolError)
                 };
                 return wrapped(case);

@@ -142,6 +142,15 @@ internal class NativePreviewPhotosBackend(private val context:Context): PhotosBa
                 }
             }
             append(page)
+            var current=page
+            val visited=mutableSetOf<String>()
+            while(current.optBoolean("hasMore")){
+                val marker=current.optString("continuationMarker")
+                require(marker.isNotEmpty() && visited.size<16 && visited.add(marker))
+                current=read(ScopedReadOperation.PhotosLibraryPage(marker))
+                    ?:return PhotosLibraryLoadResult.Failure(PhotosErrorCode.LoadFailed)
+                append(current)
+            }
             val albums=mutableListOf<PhotosAlbum>()
             val listed=read(ScopedReadOperation.PhotosAlbums)?.getJSONArray("albums")?:return PhotosLibraryLoadResult.Failure(PhotosErrorCode.LoadFailed)
             require(listed.length()<=100)

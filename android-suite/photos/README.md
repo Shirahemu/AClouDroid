@@ -64,3 +64,7 @@ To generate or enforce Gradle dependency lockfiles:
 ./gradlew -p android-suite -PenableDependencyLocking=true dependencies --write-locks
 ENABLE_DEPENDENCY_LOCKING=true bash scripts/build_photos_pipeline.sh
 ```
+
+
+### Stage 3 runtime (native fixture build)
+The installed offlineDebug launcher now obtains actual scoped shared Rust authentication (fixture SRP/2FA), encrypted Keystore callback, in-process read-only transport, and domain-projected Photos metadata. It follows the bounded one-shot native gallery cursor to the terminal page. No real credentials need to be entered. Media bytes are intentionally unavailable until the common trusted staging/permit gate passes. Viewer shows metadata and uncached status, not a claim that original photo content is accessible. The verified fixture contains one album membership page only; unsupported continuation and counts are not claimed complete. Only synthetic GLOBAL region currently works; Mainland China remains unsupported and all live variants remain disconnected. Existing shell fixture backend is retained for isolated regression tests.

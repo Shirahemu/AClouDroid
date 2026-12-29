@@ -236,6 +236,83 @@ fn valid_iso_day(s: &str) -> bool {
     };
     year > 0 && day > 0 && day <= days
 }
+/// Single-use pagination handle table. Raw server markers stay native and are tied
+/// to one exact owner/generation and gallery/album context.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub(crate) enum PageContext {
+    Library,
+    Album(String),
+}
+pub(crate) struct PageChain {
+    pub marker: Option<String>,
+    seen: Vec<String>,
+}
+pub(crate) struct ScopedCursors {
+    next: u64,
+    entries: std::collections::HashMap<String, (u64, PageContext, PageChain)>,
+}
+impl ScopedCursors {
+    pub fn new() -> Self {
+        Self {
+            next: 1,
+            entries: std::collections::HashMap::new(),
+        }
+    }
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+    pub fn consume(
+        &mut self,
+        generation: u64,
+        context: &PageContext,
+        token: Option<String>,
+    ) -> Result<PageChain, BridgeErrorDto> {
+        self.entries.retain(|_, (g, _, _)| *g == generation);
+        let Some(token) = token else {
+            return Ok(PageChain {
+                marker: None,
+                seen: vec![],
+            });
+        };
+        let entry = self
+            .entries
+            .get(&token)
+            .ok_or_else(|| err(BridgeErrorCode::InvalidHandle))?;
+        if entry.0 != generation || &entry.1 != context {
+            return Err(err(BridgeErrorCode::InvalidHandle));
+        }
+        self.entries
+            .remove(&token)
+            .map(|(_, _, chain)| chain)
+            .ok_or_else(|| err(BridgeErrorCode::InvalidHandle))
+    }
+    pub fn issue(
+        &mut self,
+        owner: u64,
+        generation: u64,
+        context: PageContext,
+        mut chain: PageChain,
+        marker: String,
+    ) -> Result<String, BridgeErrorDto> {
+        if marker.is_empty()
+            || marker.len() > 4096
+            || chain.seen.len() >= 16
+            || chain.seen.contains(&marker)
+            || self.entries.len() >= 32
+            || !valid_long(self.next)
+        {
+            return Err(err(BridgeErrorCode::PolicyViolation));
+        }
+        chain.seen.push(marker.clone());
+        chain.marker = Some(marker);
+        let token = format!("p{owner}-{generation}-{}", self.next);
+        self.next += 1;
+        self.entries
+            .insert(token.clone(), (generation, context, chain));
+        Ok(token)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

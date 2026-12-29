@@ -71,6 +71,22 @@ fn each_service_uses_its_own_attempt_and_authenticated_read_capability()
                 .is_empty(),
             "{name} empty fixture"
         );
+        if name == "photos" {
+            let token = read["data"]["continuationMarker"]
+                .as_str()
+                .ok_or("opaque photo cursor")?;
+            assert_ne!(token, "SYNTH-CURSOR-PAGE-2");
+            assert!(read["data"].get("syncToken").is_none());
+            let next = encode(
+                json!({"schemaVersion":2,"generation":generation,"operation":{"kind":"PHOTOS_LIBRARY_PAGE","cursor":token}}),
+            )?;
+            let wrong_context=reply(registry.scoped_read(owner,20,&encode(json!({"schemaVersion":2,"generation":generation,"operation":{"kind":"PHOTOS_ALBUM_ASSETS","albumId":"SYNTH-ALBUM-1","cursor":token}}))?))?;
+            assert_eq!(wrong_context["ok"], false);
+            let page = reply(registry.scoped_read(owner, 21, &next))?;
+            assert_eq!(page["ok"], true, "next page: {page}");
+            assert_eq!(page["data"]["hasMore"], false);
+            assert_eq!(reply(registry.scoped_read(owner, 22, &next))?["ok"], false);
+        }
         let wrong = if name == "contacts" {
             "NOTES_SNAPSHOT"
         } else {
