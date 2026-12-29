@@ -719,4 +719,76 @@ class ReviewP1RegressionAndStagingLeaseTest {
             }
         }
     }
+
+    @Test
+    fun preparedTokenAndPathsAreNotTransferableAcrossIndependentCacheInstances() {
+        openHarness(scope = "stage3-drive-left").use { left ->
+            openHarness(scope = "stage3-drive-right").use { right ->
+                fun lease(h: Harness): TrustedMediaStagingLease {
+                    assertTrue(h.coordinator.runColdStartCleanup().isSuccess)
+                    val attempt = h.coordinator.authorizeSignInAttempt().getOrNull()!!
+                    val active = h.coordinator.commitSignIn(
+                        attempt, 1, "100001-synth".toByteArray(), 3L,
+                        "SYNTH_COOKIE=fixture".toByteArray(), "client-stage3",
+                    ).getOrNull()!!
+                    return h.mediaCache.acquireStagingLease(MediaStagingLeaseRequest(
+                        epoch = active.epoch,
+                        generation = active.generation,
+                        assetKey = TrustedMediaAssetKey.create("fixture-asset", MediaVariantKind.THUMBNAIL)!!,
+                        expectedKind = MediaExpectedKind.PREVIEW_IMAGE,
+                        expectedLength = 80L,
+                    )).getOrNull()!!
+                }
+                lease(left).use { a ->
+                    lease(right).use { b ->
+                        // Both caches allocate local scalar id=1 and process the same bytes.
+                        // Neither allows obtaining another instance's trusted paths.
+                        assertEquals(null, left.mediaCache.trustedPathsFor(b))
+                        assertEquals(null, right.mediaCache.trustedPathsFor(a))
+                        val ap = left.mediaCache.trustedPathsFor(a)!!
+                        val bp = right.mediaCache.trustedPathsFor(b)!!
+                        val bytes = jpegBytes(80)
+                        Files.write(ap.tempPath, bytes)
+                        Files.write(bp.tempPath, bytes)
+                        val proofA = a.prepareForRustPublish().getOrNull()!!
+                        val proofB = b.prepareForRustPublish().getOrNull()!!
+                        assertEquals(proofA.leaseId, proofB.leaseId)
+                        assertEquals(null, right.mediaCache.trustedPathsFor(b))
+                        Files.move(bp.tempPath, bp.finalPath, StandardCopyOption.ATOMIC_MOVE)
+                        assertEquals(IntegrationResult.Failure(IntegrationErrorCode.INVALID_INPUT), b.confirmRustPublished(proofA))
+                        assertTrue(b.confirmRustPublished(proofB).isSuccess)
+                        assertEquals(IntegrationResult.Failure(IntegrationErrorCode.INVALID_INPUT), b.confirmRustPublished(proofB))
+                        Files.move(ap.tempPath, ap.finalPath, StandardCopyOption.ATOMIC_MOVE)
+                        a.abort()
+                        assertFalse(Files.exists(ap.finalPath))
+                        assertEquals(0L, left.mediaCache.totalActiveReservedBytesForTest())
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun scopedCallbackRejectsWrongRegionAndLegacySaveBeforeMutation() {
+        openHarness().use { h ->
+            assertTrue(h.coordinator.runColdStartCleanup().isSuccess)
+            val attempt = h.coordinator.authorizeSignInAttempt().getOrNull()!!
+            val scoped = RegionBoundStore(SessionRegion.GLOBAL, h.nativeCallback)
+            fun fresh() = arrayOf("1234".toByteArray(), "fixture=value".toByteArray(), "fixture-id".toByteArray())
+            val wrong = fresh()
+            assertEquals(NativeCallbackStatus.WRITE_FAILED, scoped.saveAtomicForAttempt(
+                attempt.value, SessionRegion.MAINLAND_CHINA.wireCode.toInt(), 3L, wrong[0], wrong[1], wrong[2]))
+            assertTrue(wrong.all { data -> data.all { it == 0.toByte() } })
+            val legacy = fresh()
+            assertEquals(NativeCallbackStatus.WRITE_FAILED, scoped.saveAtomic(
+                SessionRegion.GLOBAL.wireCode.toInt(), 3L, legacy[0], legacy[1], legacy[2]))
+            assertTrue(legacy.all { data -> data.all { it == 0.toByte() } })
+            assertEquals(LifecycleGateState.READY_FOR_SIGN_IN, h.coordinator.currentSnapshot().state)
+            val allowed = fresh()
+            assertEquals(NativeCallbackStatus.OK, scoped.saveAtomicForAttempt(
+                attempt.value, SessionRegion.GLOBAL.wireCode.toInt(), 3L, allowed[0], allowed[1], allowed[2]))
+            assertTrue(allowed.all { data -> data.all { it == 0.toByte() } })
+            assertTrue(h.coordinator.logout() is IntegrationResult.Success)
+        }
+    }
 }

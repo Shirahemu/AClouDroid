@@ -3,6 +3,8 @@
 //! it never requests, parses or logs a live service response, opens a file, or
 //! manufactures a server-side cursor. Callers must cap bytes before decoding.
 
+pub mod wire;
+
 use std::collections::HashSet;
 use std::num::NonZeroUsize;
 
@@ -17,6 +19,9 @@ pub enum Error {
     InvalidMetadata,
     ScopeMismatch,
     Unsupported,
+    AuthExpired,
+    NotFound,
+    RateLimited,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,11 +30,13 @@ pub enum Region {
     MainlandChina,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Kind {
     File,
     Folder,
     AppLibrary,
+    Unsupported,
 }
 
 /// No Debug implementation: opaque identifiers and names must not enter logs.

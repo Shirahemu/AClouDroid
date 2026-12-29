@@ -382,7 +382,10 @@ class DriveAppController(
                         is DriveAuthStepResult.Failure -> {
                             _uiState.update {
                                 it.copy(
-                                    session = DriveSessionState.TwoFactorRequired(region),
+                                    session = if (result.errorCode == DriveErrorCode.CleanupFailed || result.errorCode == DriveErrorCode.StartupStorageUncertain) {
+                                        DriveSessionState.CleanupPending(DriveCleanupReason.LogoutCleanupFailed)
+                                    } else if (result.errorCode == DriveErrorCode.InvalidTwoFactorCode) DriveSessionState.TwoFactorRequired(region)
+                                    else DriveSessionState.Disconnected,
                                     authError = result.errorCode,
                                 )
                             }
@@ -443,19 +446,9 @@ class DriveAppController(
         }
         jobToCancel?.cancel()
         if (shouldUpdate) {
-            _uiState.update { current ->
-                if (current.session is DriveSessionState.LoggingOut ||
-                    current.session is DriveSessionState.CleanupPending
-                ) {
-                    current
-                } else {
-                    current.copy(
-                        session = DriveSessionState.Disconnected,
-                        authError = null,
-                        statusBanner = DriveStatusBanner.Cancelled,
-                    )
-                }
-            }
+            // Cancellation can race an irrevocable native store commit. Start the same
+            // verified logout/cleanup gate rather than claiming disconnected.
+            confirmLogout()
         }
     }
 

@@ -99,7 +99,7 @@
     <string name="drive_auth_loading_title">Signing in</string>
     <string name="drive_auth_loading_message">Starting read-only session…</string>
     <string name="drive_auth_disabled_notice">Sign-in is disabled in this build. Offline release and unwired live builds stay strictly disconnected with no synthetic fixtures and no network access.</string>
-    <string name="drive_debug_hint_auth">Synthetic offlineDemo only: enter any non-empty identifier and password, then submit code 123456.</string>
+    <string name="drive_debug_hint_auth">Synthetic offline demo only: enter syn-demo / syn-pass, then local code 123456. Never enter real account information.</string>
     <string name="drive_2fa_title">Two-factor verification</string>
     <string name="drive_2fa_message">Enter the 6-digit verification code to continue.</string>
     <string name="drive_2fa_code_label">6-digit code</string>

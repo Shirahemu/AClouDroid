@@ -495,8 +495,11 @@ class PreparedRustPublishToken internal constructor(
     internal val leaseId: Long,
     internal val expectedActualSize: Long,
     internal val detectedMagic: MediaMagicKind,
-    internal val expectedSha256: ByteArray,
-)
+    expectedSha256: ByteArray,
+) {
+    private val digest = expectedSha256.copyOf()
+    internal fun matchesDigest(actual: ByteArray): Boolean = MessageDigest.isEqual(digest, actual)
+}
 
 /**
  * Owner-, epoch-, and generation-bound staging lease for Rust `BoundedMediaDestination::StagedFile`.

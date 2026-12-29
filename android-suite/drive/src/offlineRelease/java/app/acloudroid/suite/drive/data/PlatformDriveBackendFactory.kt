@@ -15,7 +15,7 @@ import app.acloudroid.suite.drive.storage.DriveSandboxCache
 object PlatformDriveBackendFactory {
     const val isSyntheticFixtureBuild: Boolean = false
 
-    fun create(cache: DriveSandboxCache): DriveBackendGateway = DisconnectedReleaseDriveBackend
+    fun create(cache: DriveSandboxCache, context: android.content.Context? = null): DriveBackendGateway = DisconnectedReleaseDriveBackend
 }
 
 private data object DisconnectedReleaseDriveBackend : DriveBackendGateway {

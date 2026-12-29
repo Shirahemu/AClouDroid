@@ -40,3 +40,25 @@ Package: `app.acloudroid.suite.securestorage.integration` (in `android-suite/sec
   - `load()` wire frames (`0x00`, `0x01` reserved/no-restore, `0x02` `READ_FAILED`, empty/trailing/unknown).
   - `clientId` unified policy (`1–64` ASCII `[A-Za-z0-9_-]`, no truncation, trimming, case-folding, or normalization; Photos Core unchanged).
   - `saveAtomic` input zeroization across all exit paths.
+
+## Stage 3 scoped storage (A2)
+
+`ScopedSecureStorage.create(context, SecureService, SessionRegion)` checks the exact
+installed package against the immutable service (base or .live). The same per-service
+scope is used across region choices so a change cannot bypass cleaning stale local state.
+The OS application UID still isolates all installed packages. New owners do not restore
+previous records. The region-bound callback only accepts explicit attempt-bound initial
+save and explicit generation-bound refresh, rejecting the legacy callback and wiping
+owned byte arrays on all outcomes.
+
+The staging proof is now the **exact issued object**, not a local scalar lease ID.
+The SHA-256 proof is privately copied. Another cache instance cannot access the lease's
+trusted paths or redeem a coincidentally matching numeric ID. Preparation and confirmation
+are single-use; writer drain callbacks run after scope/cache/lease locks are released.
+Cancellation after rename removes only that unconfirmed lease's unique target. The existing
+whole-path cleanup gate remains mandatory; media is not encrypted at rest.
+
+Neither this change nor the fixture UI enables download publication. Native trusted lease
+registry, per-operation bound permit and race-safe filesystem identity (including hardlink
+and TOCTOU proof) have not yet been accepted. Existing native Photos/Drive download remains
+fail-closed. Do not expose or reconstruct internal staging paths in Kotlin feature/UI code.
