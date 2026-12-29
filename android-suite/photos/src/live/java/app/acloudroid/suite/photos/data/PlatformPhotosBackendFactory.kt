@@ -11,6 +11,8 @@ import app.acloudroid.suite.photos.storage.PhotosSandboxCache
  * Performs zero live Apple requests and contains zero synthetic fixtures.
  */
 object PlatformPhotosBackendFactory {
+    internal val previewExample: Triple<String, String, String>? = null
+
     fun create(cache: PhotosSandboxCache): PhotosBackendGateway =
         DisconnectedReleasePhotosBackendFactory.create()
 }

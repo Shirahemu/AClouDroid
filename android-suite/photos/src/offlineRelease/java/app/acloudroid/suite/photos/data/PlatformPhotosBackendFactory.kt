@@ -9,6 +9,8 @@ import app.acloudroid.suite.photos.storage.PhotosSandboxCache
  * fixtures, forbids fake login) until the integration gate passes.
  */
 object PlatformPhotosBackendFactory {
+    internal val previewExample: Triple<String, String, String>? = null
+
     fun create(cache: PhotosSandboxCache): PhotosBackendGateway =
         DisconnectedReleasePhotosBackendFactory.create()
 }

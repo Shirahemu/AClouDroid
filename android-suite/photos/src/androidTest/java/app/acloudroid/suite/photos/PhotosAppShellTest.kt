@@ -5,6 +5,7 @@ import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -217,14 +218,18 @@ class PhotosAppShellTest {
         composeRule.onNodeWithTag("suite_navigation_rail").assertIsDisplayed()
         composeRule.onNodeWithTag("suite_nav_item_account").performClick()
 
-        composeRule.onNodeWithTag("photos_consent_switch").performClick()
-        composeRule.onNodeWithTag("photos_auth_account_input").performTextInput("syn-demo")
-        composeRule.onNodeWithTag("photos_auth_password_input").performTextInput("syn-pass")
-        composeRule.onNodeWithTag("photos_auth_submit_button").performClick()
+        composeRule.onNodeWithTag("photos_consent_switch").performScrollTo().performClick()
+        if (app.acloudroid.suite.photos.data.PlatformPhotosBackendFactory.previewExample == null) {
+            composeRule.onNodeWithTag("photos_auth_account_input").performTextInput("syn-demo")
+            composeRule.onNodeWithTag("photos_auth_password_input").performTextInput("syn-pass")
+        }
+        composeRule.onNodeWithTag("photos_auth_submit_button").performScrollTo().performClick()
 
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("photos_2fa_input").performTextInput("123456")
-        composeRule.onNodeWithTag("photos_2fa_submit_button").performClick()
+        if (app.acloudroid.suite.photos.data.PlatformPhotosBackendFactory.previewExample == null) {
+            composeRule.onNodeWithTag("photos_2fa_input").performTextInput("123456")
+        }
+        composeRule.onNodeWithTag("photos_2fa_submit_button").performScrollTo().performClick()
 
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("suite_nav_item_gallery").performClick()

@@ -181,7 +181,10 @@
     <string name="photos_debug_scenario_error">Error fixture</string>
     <string name="photos_debug_scenario_offline">Offline fixture</string>
     <string name="photos_debug_scenario_slow">Slow load (test cancel)</string>
-    <string name="photos_debug_hint_auth">Debug fixture sign-in accepts any non-blank synthetic identifier and password, then prompts for 6-digit code 123456.</string>
+    <string name="photos_preview_start">Open sample library</string>
+    <string name="photos_preview_challenge">This is a simulated verification step. No message was sent.</string>
+    <string name="photos_preview_continue">Continue demo</string>
+    <string name="photos_debug_hint_auth">Explore sample photos stored on this device. No Apple Account, password, or verification code is needed.</string>
 
     <!-- Sanitized domain errors (never raw exceptions or server payloads) -->
     <string name="photos_error_backend_unavailable">The native Photos service is not connected in this shell build yet.</string>

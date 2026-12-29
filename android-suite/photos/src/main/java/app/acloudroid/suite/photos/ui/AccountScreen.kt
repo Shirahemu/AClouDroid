@@ -60,6 +60,7 @@ import app.acloudroid.suite.design.components.SuiteSwitchCell
 import app.acloudroid.suite.design.theme.SuiteContrastMode
 import app.acloudroid.suite.design.theme.SuiteSpacing
 import app.acloudroid.suite.design.theme.SuiteThemeMode
+import app.acloudroid.suite.photos.data.PlatformPhotosBackendFactory
 import app.acloudroid.suite.photos.R
 import app.acloudroid.suite.photos.model.PhotosCleanupReason
 import app.acloudroid.suite.photos.model.PhotosDebugScenario
@@ -92,6 +93,8 @@ fun AccountScreen(
     var passwordInput by remember { mutableStateOf("") }
     var passwordVisible by remember { mutableStateOf(false) }
     var twoFactorInput by remember { mutableStateOf("") }
+
+    val preview = PlatformPhotosBackendFactory.previewExample.takeIf { uiState.isDebugFixtureBackend }
 
     val accountCardState = when (val session = uiState.session) {
         is PhotosSessionState.Initializing,
@@ -205,13 +208,13 @@ fun AccountScreen(
                     twoFactorInput = input.filter { it.isDigit() }.take(6)
                 },
                 onSubmitSignIn = {
-                    val submittedAccount = accountInput
-                    val submittedPassword = passwordInput
+                    val submittedAccount = preview?.first ?: accountInput
+                    val submittedPassword = preview?.second ?: passwordInput
                     passwordInput = ""
                     onStartSignIn(submittedAccount, submittedPassword)
                 },
                 onSubmitTwoFactor = {
-                    val submittedCode = twoFactorInput
+                    val submittedCode = preview?.third ?: twoFactorInput
                     twoFactorInput = ""
                     onSubmitTwoFactor(submittedCode)
                 },
@@ -316,6 +319,7 @@ private fun AuthSectionCard(
     onCancelAuth: () -> Unit,
     onRetryLogoutCleanup: () -> Unit,
 ) {
+    val preview = uiState.isDebugFixtureBackend && PlatformPhotosBackendFactory.previewExample != null
     OutlinedCard(
         modifier = Modifier
             .fillMaxWidth()
@@ -392,11 +396,11 @@ private fun AuthSectionCard(
                         style = MaterialTheme.typography.titleMedium,
                     )
                     Text(
-                        text = stringResource(R.string.photos_2fa_message),
+                        text = stringResource(if (preview) R.string.photos_preview_challenge else R.string.photos_2fa_message),
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    OutlinedTextField(
+                    if (!preview) OutlinedTextField(
                         value = twoFactorInput,
                         onValueChange = onTwoFactorChange,
                         label = { Text(text = stringResource(R.string.photos_2fa_code_label)) },
@@ -412,12 +416,12 @@ private fun AuthSectionCard(
                     Row(horizontalArrangement = Arrangement.spacedBy(SuiteSpacing.xs)) {
                         Button(
                             onClick = onSubmitTwoFactor,
-                            enabled = twoFactorInput.length == 6,
+                            enabled = preview || twoFactorInput.length == 6,
                             modifier = Modifier
                                 .sizeIn(minHeight = SuiteSpacing.minTouchTarget)
                                 .testTag("photos_2fa_submit_button"),
                         ) {
-                            Text(text = stringResource(R.string.photos_2fa_submit))
+                            Text(text = stringResource(if (preview) R.string.photos_preview_continue else R.string.photos_2fa_submit))
                         }
                         OutlinedButton(
                             onClick = onCancelAuth,
@@ -446,7 +450,7 @@ private fun AuthSectionCard(
                         )
                     }
 
-                    OutlinedTextField(
+                    if (!preview) OutlinedTextField(
                         value = accountInput,
                         onValueChange = onAccountChange,
                         enabled = uiState.isDebugFixtureBackend && uiState.consentGranted,
@@ -457,7 +461,7 @@ private fun AuthSectionCard(
                             .testTag("photos_auth_account_input"),
                     )
 
-                    OutlinedTextField(
+                    if (!preview) OutlinedTextField(
                         value = passwordInput,
                         onValueChange = onPasswordChange,
                         enabled = uiState.isDebugFixtureBackend && uiState.consentGranted,
@@ -510,7 +514,7 @@ private fun AuthSectionCard(
                             .sizeIn(minHeight = SuiteSpacing.minTouchTarget)
                             .testTag("photos_auth_submit_button"),
                     ) {
-                        Text(text = stringResource(R.string.photos_auth_submit))
+                        Text(text = stringResource(if (preview) R.string.photos_preview_start else R.string.photos_auth_submit))
                     }
                 }
             }
