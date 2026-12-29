@@ -43,10 +43,24 @@ jobs:
           "$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" manifest print "$apk" > "$RUNNER_TEMP/notes-manifest.xml"
           python3 android-suite/notes/verify_manifest.py "$RUNNER_TEMP/notes-manifest.xml"
           cd "$(dirname "$apk")"
-          sha256sum notes-debug.apk > notes-debug.apk.sha256
+          sha256sum notes-debug.apk | tee notes-debug.apk.sha256
       - name: Store installable offline preview
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: notes-offline-debug
           path: android-suite/notes/build/outputs/apk/debug/notes-debug.apk*
           if-no-files-found: error
+      - name: Exercise launcher on a clean signed-out x86_64 emulator
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          sdkmanager "emulator" "system-images;android-35;default;x86_64"
+          echo no | avdmanager create avd --name notes-ci --package "system-images;android-35;default;x86_64"
+          "$ANDROID_HOME/emulator/emulator" @notes-ci -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > "$RUNNER_TEMP/notes-emulator.log" 2>&1 &
+          emulator_pid=$!
+          trap 'kill "$emulator_pid" 2>/dev/null || true' EXIT
+          timeout 420 bash -c 'adb wait-for-device; until [[ "$(adb shell getprop sys.boot_completed | tr -d "\r")" == "1" ]]; do sleep 2; done'
+          adb shell svc wifi disable
+          adb shell svc data disable
+          adb shell input keyevent 82
+          ./gradlew -p android-suite :notes:connectedDebugAndroidTest --no-daemon

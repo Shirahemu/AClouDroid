@@ -8,6 +8,8 @@
         <activity android:name=".MainActivity" android:exported="true" android:windowSoftInputMode="adjustResize">
             <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
         </activity>
+        <activity android:name="androidx.compose.ui.tooling.PreviewActivity" tools:node="remove"/>
+        <activity android:name="androidx.activity.ComponentActivity" tools:node="remove"/>
         <receiver android:name="androidx.profileinstaller.ProfileInstallReceiver" tools:node="remove"/>
     </application>
 </manifest>
