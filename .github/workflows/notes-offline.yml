@@ -44,6 +44,7 @@ jobs:
           "$tool/apksigner" verify --verbose --print-certs "$apk"
           "$tool/aapt" dump badging "$apk" | grep -F "package: name='app.acloudroid.suite.notes'"
           "$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" manifest print "$apk" > "$RUNNER_TEMP/notes-manifest.xml"
+          cat "$RUNNER_TEMP/notes-manifest.xml"
           python3 android-suite/notes/verify_manifest.py "$RUNNER_TEMP/notes-manifest.xml"
           cd "$(dirname "$apk")"
           sha256sum notes-debug.apk | tee notes-debug.apk.sha256

@@ -12,7 +12,10 @@ for tag in ("uses-permission", "uses-permission-sdk-23", "uses-permission-sdk-m"
 own = package + ".DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION"
 for elem in root.findall("permission"):
     assert elem.get(ns + "name") == own
-    assert elem.get(ns + "protectionLevel") == "signature"
+    level = elem.get(ns + "protectionLevel", "")
+    if level != "signature":
+        # apkanalyzer can emit the numeric Android PROTECTION_SIGNATURE constant.
+        assert int(level, 0) == 2, level
 assert not root.findall("permission-group") and not root.findall("permission-tree")
 app = root.find("application")
 assert app is not None and app.get(ns + "allowBackup") == "false"
