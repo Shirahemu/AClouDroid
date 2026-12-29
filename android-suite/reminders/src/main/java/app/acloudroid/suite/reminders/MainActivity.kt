@@ -17,6 +17,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import app.acloudroid.suite.design.theme.SuiteTheme
 import java.time.ZoneId
+import java.time.Instant
 import java.util.concurrent.Executors
 
 class MainActivity:ComponentActivity() {
@@ -111,6 +112,7 @@ class MainActivity:ComponentActivity() {
 @Composable
 private fun RemindersScreen(catalog:Catalog,onLogout:()->Unit){
     val locale=LocalConfiguration.current.locales[0]
+    val now=remember{Instant.now()}
     var group by remember{mutableStateOf<String?>(null)}
     var list by remember{mutableStateOf<String?>(null)}
     var status by remember{mutableStateOf(Status.ALL)}
@@ -128,8 +130,15 @@ private fun RemindersScreen(catalog:Catalog,onLogout:()->Unit){
         if(selected!=null){
             item{
                 TextButton(onClick={detail=null}){Text(stringResource(R.string.back))}
-                ReminderCard(selected,catalog,locale)
+                ReminderCard(selected,catalog,locale,now)
                 selected.notes?.let{Text(it)}
+                selected.priority?.let{Text(stringResource(R.string.priority_value,it))}
+                selected.completedAt?.let{
+                    val stamp=Due.Timed(it,null).display(ZoneId.systemDefault(),locale).orEmpty()
+                    Text(stringResource(R.string.completed_at,stamp))
+                }
+                val deadline=selected.due
+                if(deadline is Due.Timed && !deadline.validSourceZone())Text(stringResource(R.string.source_zone_unsupported))
                 if(selected.recurrenceUnsupported)Text(stringResource(R.string.recurrence_unsupported))
             }
         }else{
@@ -143,17 +152,18 @@ private fun RemindersScreen(catalog:Catalog,onLogout:()->Unit){
             }
             if(entries.isEmpty())item{Text(stringResource(R.string.empty))}
             items(entries,key={it.id}){entry->
-                Card(onClick={detail=entry.id},modifier=Modifier.fillMaxWidth()){ReminderCard(entry,catalog,locale)}
+                Card(onClick={detail=entry.id},modifier=Modifier.fillMaxWidth()){ReminderCard(entry,catalog,locale,now)}
             }
         }
     }
 }
 @Composable
-private fun ReminderCard(entry:Entry,catalog:Catalog,locale:java.util.Locale){
+private fun ReminderCard(entry:Entry,catalog:Catalog,locale:java.util.Locale,now:Instant){
     Column(Modifier.padding(16.dp),verticalArrangement=Arrangement.spacedBy(4.dp)){
         Text(entry.title,style=MaterialTheme.typography.titleMedium)
         Text(catalog.lists.firstOrNull{it.id==entry.list}?.name.orEmpty())
         Text(stringResource(if(entry.done)R.string.completed else R.string.open))
+        if(entry.overdue(now,ZoneId.systemDefault()))Text(stringResource(R.string.overdue))
         val due=entry.due.display(ZoneId.systemDefault(),locale)
         Text(when{due==null->stringResource(R.string.no_due);entry.due is Due.AllDay->stringResource(R.string.all_day,due);else->stringResource(R.string.due_at,due)})
     }

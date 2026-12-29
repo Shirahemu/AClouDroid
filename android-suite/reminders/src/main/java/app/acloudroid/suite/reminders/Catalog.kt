@@ -15,7 +15,8 @@ internal sealed interface Due {
 }
 internal data class ReminderList(val id:String, val name:String, val group:Boolean, val parent:String?)
 internal data class Entry(val id:String, val title:String, val list:String, val done:Boolean,
-                          val due:Due, val notes:String?, val recurrenceUnsupported:Boolean)
+                          val due:Due, val notes:String?, val recurrenceUnsupported:Boolean,
+                          val completedAt:Instant?=null,val priority:Long?=null)
 internal data class Catalog(val lists:List<ReminderList>, val entries:List<Entry>)
 internal enum class Status { ALL, OPEN, COMPLETED }
 
@@ -40,7 +41,9 @@ internal fun decodeCatalog(bytes:ByteArray):Catalog {
                 "allDay"->Due.AllDay(LocalDate.ofEpochDay(due.getLong("epochDay")))
                 "instant"->Due.Timed(Instant.ofEpochMilli(due.getLong("epochMillis")),due.optionalString("zone"))
                 else->error("deadline")
-            },obj.optionalString("notes"),obj.getBoolean("recurrenceUnsupported"))
+            },obj.optionalString("notes"),obj.getBoolean("recurrenceUnsupported"),
+            if(obj.isNull("completedAtMillis"))null else Instant.ofEpochMilli(obj.getLong("completedAtMillis")),
+            if(obj.isNull("priority"))null else obj.getLong("priority"))
     }
     require(list.map{it.id}.distinct().size==list.size && entries.map{it.id}.distinct().size==entries.size)
     require(entries.all{e->list.any{it.id==e.list&&!it.group}})
@@ -72,3 +75,10 @@ internal fun Due.display(zone:ZoneId,locale:Locale):String?=when(this){
         "$local (${zoned.offset.id})"
     }
 }
+
+internal fun Entry.overdue(now:Instant,zone:ZoneId):Boolean = !done && when(val deadline=due){
+    Due.None->false
+    is Due.AllDay->deadline.date.isBefore(now.atZone(zone).toLocalDate())
+    is Due.Timed->deadline.instant.isBefore(now)
+}
+internal fun Due.Timed.validSourceZone():Boolean = sourceZone==null || runCatching{ZoneId.of(sourceZone)}.isSuccess

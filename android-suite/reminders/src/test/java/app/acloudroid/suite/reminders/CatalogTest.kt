@@ -31,6 +31,17 @@ class CatalogTest {
         assertTrue(early.orEmpty().endsWith("(-04:00)"))
         assertTrue(late.orEmpty().endsWith("(-05:00)"))
     }
+    @Test fun overdueUsesCivilDayAndCompletedNeverOverdue() {
+        val now=Instant.parse("2026-11-01T02:00:00Z")
+        val task=Entry("id","Sample","list",false,Due.AllDay(LocalDate.parse("2026-10-31")),null,false)
+        assertTrue(task.overdue(now,ZoneOffset.UTC))
+        assertFalse(task.overdue(now,ZoneId.of("America/New_York")))
+        assertFalse(task.copy(done=true).overdue(now,ZoneOffset.UTC))
+    }
+    @Test fun unknownSourceZoneDoesNotInventOffset() {
+        assertFalse(Due.Timed(Instant.EPOCH,"Unknown/Zone").validSourceZone())
+        assertTrue(Due.Timed(Instant.EPOCH,"Asia/Kathmandu").validSourceZone())
+    }
     @Test fun cyclicListProjectionTerminates() {
         val c=Catalog(listOf(ReminderList("a","A",true,"b"),ReminderList("b","B",true,"a")),
             listOf(Entry("1","Sample","a",false,Due.None,null,false)))

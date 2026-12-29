@@ -19,4 +19,8 @@
     <string name="completed">Completed</string>
     <string name="no_due">No due date</string><string name="all_day">All day · %1$s</string>
     <string name="due_at">Due · %1$s</string>
+    <string name="priority_value">Priority value: %1$d</string>
+    <string name="completed_at">Completed · %1$s</string>
+    <string name="overdue">Overdue</string>
+    <string name="source_zone_unsupported">Original time zone not supported. Showing the absolute deadline in this device’s time zone.</string>
 </resources>
