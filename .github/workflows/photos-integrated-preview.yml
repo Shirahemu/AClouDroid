@@ -33,6 +33,53 @@ jobs:
           cd rust-core
           cargo test --workspace --locked
           cargo build --locked -p icloud-jni
+      - name: Verify on a clean emulator and launch real offline entry point
+        run: |
+          set -euo pipefail
+          ./gradlew -p android-suite --no-daemon --max-workers=1 :photos:assembleOfflineDebug :photos:assembleOfflineDebugAndroidTest
+          test -e /dev/kvm
+          sudo chgrp "$(id -g)" /dev/kvm
+          sudo chmod g+rw /dev/kvm
+          printf 'no\n' | avdmanager create avd -n photos_ci -k 'system-images;android-35;default;x86_64'
+          "$ANDROID_HOME/emulator/emulator" -avd photos_ci -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect >/tmp/photos-emulator.log 2>&1 &
+          trap 'adb emu kill >/dev/null 2>&1 || true' EXIT
+          timeout 300 adb wait-for-device
+          timeout 300 bash -c 'until [ "$(adb shell getprop sys.boot_completed | tr -d "\r")" = 1 ]; do sleep 2; done'
+          adb shell input keyevent 82
+          for setting in window_animation_scale transition_animation_scale animator_duration_scale; do
+            adb shell settings put global "$setting" 0
+          done
+          apk=$(find android-suite/photos/build/outputs/apk/offline/debug -name '*.apk' -print -quit)
+          adb install -r "$apk"
+          adb shell am start -W -n app.acloudroid.suite.photos/.MainActivity | grep -F 'Status: ok'
+          if ! ./gradlew -p android-suite --no-daemon --max-workers=1 :photos:connectedOfflineDebugAndroidTest; then
+            python3 - <<'PYTRACE'
+          import pathlib, xml.etree.ElementTree as ET
+          for p in pathlib.Path("android-suite/photos/build/outputs/androidTest-results").rglob("*.xml"):
+              root=ET.parse(p).getroot()
+              print(p.name, root.attrib.get("tests"), "tests;", root.attrib.get("failures"), "failures")
+              for case in root.iter("testcase"):
+                  for status in ("failure","error","skipped"):
+                      e=case.find(status)
+                      if e is not None:
+                          print(case.get("classname"),case.get("name"),status,
+                                (e.get("message","")+" "+(e.text or ""))[:1700])
+          PYTRACE
+            # Disposable runner and synthetic account only; do not collect unrestricted device logs.
+            adb logcat -d -t 1500 -s AndroidRuntime:E TestRunner:E | tail -65
+            exit 1
+          fi
+          # The native integration test must have run, not just compiled or been skipped.
+          python3 - <<'PY'
+          import pathlib, xml.etree.ElementTree as ET
+          cases=[c for p in pathlib.Path('android-suite/photos/build/outputs/androidTest-results').rglob('*.xml') for c in ET.parse(p).iter('testcase')]
+          for name in ('PhotosIntegratedNativeTest','PhotosOfflineDebugSmokeTest'):
+              assert any(c.get('classname','').endswith(name) and not list(c) for c in cases), name
+          PY
+          mkdir -p dist
+          cp "$apk" dist/Photos-offline-debug.apk
+          (cd dist && sha256sum Photos-offline-debug.apk > SHA256SUMS)
+          git rev-parse HEAD > dist/SOURCE_COMMIT
       - name: Host JNI and secure storage regression tests
         run: ./gradlew -p android-suite --no-daemon --max-workers=1 :jni-bridge:testDebugUnitTest :secure-storage:testDebugUnitTest -Pacloudroid.jni.hostLibDir="$PWD/rust-core/target/debug"
       - name: Audit source and build all flavors
@@ -55,33 +102,6 @@ jobs:
                       errs=verify_elf64_bytes(z.read(key),abi,key,require_jni_symbols=True)
                       assert not errs, errs
           PY
-      - name: Verify on a clean emulator and launch real offline entry point
-        run: |
-          set -euo pipefail
-          test -e /dev/kvm
-          sudo chgrp "$(id -g)" /dev/kvm
-          sudo chmod g+rw /dev/kvm
-          printf 'no\n' | avdmanager create avd -n photos_ci -k 'system-images;android-35;default;x86_64'
-          "$ANDROID_HOME/emulator/emulator" -avd photos_ci -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect >/tmp/photos-emulator.log 2>&1 &
-          trap 'adb emu kill >/dev/null 2>&1 || true' EXIT
-          timeout 300 adb wait-for-device
-          timeout 300 bash -c 'until [ "$(adb shell getprop sys.boot_completed | tr -d "\r")" = 1 ]; do sleep 2; done'
-          adb shell input keyevent 82
-          ./gradlew -p android-suite --no-daemon --max-workers=1 :photos:connectedOfflineDebugAndroidTest
-          # The native integration test must have run, not just compiled or been skipped.
-          python3 - <<'PY'
-          import pathlib, xml.etree.ElementTree as ET
-          cases=[c for p in pathlib.Path('android-suite/photos/build/outputs/androidTest-results').rglob('*.xml') for c in ET.parse(p).iter('testcase')]
-          for name in ('PhotosIntegratedNativeTest','PhotosOfflineDebugSmokeTest'):
-              assert any(c.get('classname','').endswith(name) and not list(c) for c in cases), name
-          PY
-          apk=$(find android-suite/photos/build/outputs/apk/offline/debug -name '*.apk' -print -quit)
-          adb install -r "$apk"
-          adb shell am start -W -n app.acloudroid.suite.photos/.MainActivity | grep -F 'Status: ok'
-          mkdir -p dist
-          cp "$apk" dist/Photos-offline-debug.apk
-          (cd dist && sha256sum Photos-offline-debug.apk > SHA256SUMS)
-          git rev-parse HEAD > dist/SOURCE_COMMIT
       - name: Publish only verified signed offline preview
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
