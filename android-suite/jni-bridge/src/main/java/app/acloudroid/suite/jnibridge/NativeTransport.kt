@@ -9,6 +9,9 @@ package app.acloudroid.suite.jnibridge
 interface NativeBridgeTransport {
     fun handshake(requestJson: ByteArray): ByteArray
     fun createBridge(requestJson: ByteArray, storeCallback: SessionStoreNativeCallback): ByteArray
+    fun scopedRead(ownerId: Long, opId: Long, requestJson: ByteArray): ByteArray = error("Scoped ABI unavailable")
+    fun beginFixture(ownerId: Long, opId: Long, requestJson: ByteArray): ByteArray = error("Fixture ABI unavailable")
+    fun verifyFixture(ownerId: Long, opId: Long, requestJson: ByteArray): ByteArray = error("Fixture ABI unavailable")
     fun closeBridge(ownerId: Long): ByteArray
     fun cancelOperation(ownerId: Long, opId: Long): ByteArray
     fun getStatus(ownerId: Long): ByteArray
@@ -62,6 +65,10 @@ class JniNativeTransport : NativeBridgeTransport {
         requestJson: ByteArray,
         storeCallback: SessionStoreNativeCallback,
     ): ByteArray = nativeCreateBridge(requestJson, storeCallback)
+
+    override fun scopedRead(ownerId: Long, opId: Long, requestJson: ByteArray) = nativeScopedRead(ownerId,opId,requestJson)
+    override fun beginFixture(ownerId: Long, opId: Long, requestJson: ByteArray) = nativeBeginFixture(ownerId,opId,requestJson)
+    override fun verifyFixture(ownerId: Long, opId: Long, requestJson: ByteArray) = nativeVerifyFixture(ownerId,opId,requestJson)
 
     override fun closeBridge(ownerId: Long): ByteArray = nativeCloseBridge(ownerId)
 
@@ -272,6 +279,10 @@ class JniNativeTransport : NativeBridgeTransport {
             opId: Long,
             requestJson: ByteArray,
         ): ByteArray
+
+        @JvmStatic external fun nativeScopedRead(ownerId:Long,opId:Long,requestJson:ByteArray):ByteArray
+        @JvmStatic external fun nativeBeginFixture(ownerId:Long,opId:Long,requestJson:ByteArray):ByteArray
+        @JvmStatic external fun nativeVerifyFixture(ownerId:Long,opId:Long,requestJson:ByteArray):ByteArray
 
         @JvmStatic
         external fun nativeDownloadMedia(

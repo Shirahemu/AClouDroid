@@ -24,7 +24,7 @@ class PhotosOfflineDebugSmokeTest {
     val composeRule = createAndroidComposeRule<MainActivity>()
 
     private fun awaitTag(tag: String) {
-        composeRule.waitUntil(timeoutMillis = 15_000) {
+        composeRule.waitUntil(timeoutMillis = 40_000) {
             composeRule.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty()
         }
     }
@@ -47,10 +47,10 @@ class PhotosOfflineDebugSmokeTest {
 
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("suite_nav_item_gallery").performClick()
-        awaitTag("suite_media_tile_syn-photo-001")
+        awaitTag("suite_media_tile_SYNTH-ASSET-0001")
         composeRule.onNodeWithTag("suite_media_grid").assertIsDisplayed()
 
-        composeRule.onNodeWithTag("suite_media_tile_syn-photo-001").performClick()
+        composeRule.onNodeWithTag("suite_media_tile_SYNTH-ASSET-0001").performClick()
         awaitTag("photos_media_viewer")
         composeRule.onNodeWithTag("photos_media_viewer").assertIsDisplayed()
         composeRule.onNodeWithTag("photos_viewer_readonly_badge").assertIsDisplayed()

@@ -5,7 +5,7 @@ package app.acloudroid.suite.jnibridge
  */
 object BridgeConstants {
     const val JNI_ABI_MAJOR: Int = 1
-    const val JNI_ABI_MINOR: Int = 0
+    const val JNI_ABI_MINOR: Int = 1
     const val DTO_SCHEMA_VERSION: Int = 1
 
     const val MAX_DTO_JSON_BYTES: Int = 1_048_576 // 1 MiB

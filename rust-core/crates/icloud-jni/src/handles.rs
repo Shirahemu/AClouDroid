@@ -92,7 +92,7 @@ impl AuthAttemptTable {
         store_attempt_id: u64,
         session_generation: u64,
     ) -> Result<(), BridgeErrorDto> {
-        if store_attempt_id == 0 {
+        if !crate::scoped::valid_long(store_attempt_id) {
             return Err(BridgeErrorDto::simple(BridgeErrorCode::InvalidRequest));
         }
         if self.used_store_attempts.contains(&store_attempt_id) {
@@ -303,7 +303,7 @@ impl OperationTable {
         if self.closed {
             return Err(BridgeErrorDto::simple(BridgeErrorCode::HandleClosed));
         }
-        if op_id == 0 {
+        if !crate::scoped::valid_long(op_id) {
             return Err(BridgeErrorDto::simple(BridgeErrorCode::InvalidRequest));
         }
         if self.is_completed(op_id) || self.active.contains_key(&op_id) {
@@ -335,7 +335,7 @@ impl OperationTable {
         if self.closed {
             return Err(BridgeErrorDto::simple(BridgeErrorCode::HandleClosed));
         }
-        if op_id == 0 {
+        if !crate::scoped::valid_long(op_id) {
             return Err(BridgeErrorDto::simple(BridgeErrorCode::InvalidRequest));
         }
         if let Some(token) = self.active.get(&op_id) {

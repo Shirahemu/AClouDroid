@@ -36,7 +36,9 @@ thread_local! {
 }
 
 use bytes::Bytes;
-use icloud_policy::{RequestScope, ValidatedUrl, validate};
+use icloud_policy::{
+    ReadMethod, ReadOperation, RequestScope, ServiceId, ValidatedUrl, service_read_url, validate,
+};
 use icloud_transport::{
     CancellationToken, Method, Request, RequestBody, SafeHeaderName, SecretValue,
     SessionCredentials,
@@ -1008,7 +1010,7 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
         body: RequestBody,
         cancel: CancellationToken,
     ) -> Result<SessionHttpResponse, SessionError> {
-        self.execute_account_request_inner(binding, method, raw_url, body, None, cancel)
+        self.execute_account_request_inner(binding, method, raw_url, None, body, None, cancel)
             .await
     }
 
@@ -1027,6 +1029,7 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
             binding,
             method,
             raw_url,
+            None,
             body,
             Some(max_response_bytes),
             cancel,
@@ -1034,11 +1037,76 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
         .await
     }
 
+    /// Metadata-only service read using the currently authenticated discovery capability.
+    /// The endpoint and method are selected from the immutable operation scope, not its caller.
+    // Separate parameters preserve typed scope, bounded payload and cancellation at call sites.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_service_read(
+        &self,
+        binding: &SessionBinding,
+        service: ServiceId,
+        operation: ReadOperation,
+        query: &[(&str, &str)],
+        body: RequestBody,
+        max_response_bytes: u64,
+        cancel: CancellationToken,
+    ) -> Result<SessionHttpResponse, SessionError> {
+        let snapshot = self.active_snapshot()?;
+        if &snapshot.binding != binding {
+            return Err(SessionError::SessionInvalidated);
+        }
+        let endpoint = match service {
+            ServiceId::Photos | ServiceId::Notes | ServiceId::Reminders => {
+                snapshot.endpoints.ck_database
+            }
+            ServiceId::Drive => snapshot.endpoints.drive,
+            ServiceId::Calendar => snapshot.endpoints.calendar,
+            ServiceId::Contacts => snapshot.endpoints.contacts,
+        }
+        .ok_or(SessionError::InvalidValidationResponse)?;
+        let mut scoped_query = Vec::with_capacity(query.len() + 2);
+        for &(name, value) in query {
+            if (name == "dsid" && value != snapshot.binding.dsid().as_str())
+                || (name == "clientId" && value != snapshot.client_id)
+            {
+                return Err(SessionError::AccountMismatch);
+            }
+            scoped_query.push((name, value));
+        }
+        if service != ServiceId::Drive && !scoped_query.iter().any(|(k, _)| *k == "dsid") {
+            scoped_query.push(("dsid", snapshot.binding.dsid().as_str()));
+        }
+        let url = service_read_url(
+            service,
+            operation,
+            snapshot.summary.region,
+            &endpoint,
+            &scoped_query,
+        )?;
+        let method = match operation.method() {
+            ReadMethod::Get => Method::Get,
+            ReadMethod::Post => Method::Post,
+        };
+        self.execute_account_request_inner(
+            binding,
+            method,
+            "",
+            Some(url),
+            body,
+            Some(max_response_bytes),
+            cancel,
+        )
+        .await
+    }
+
+    // One shared authenticated path for legacy and marked service URLs.
+    #[allow(clippy::too_many_arguments)]
     async fn execute_account_request_inner(
         &self,
         binding: &SessionBinding,
         method: Method,
         raw_url: &str,
+        scoped_url: Option<ValidatedUrl>,
         body: RequestBody,
         max_response_bytes: Option<u64>,
         cancel: CancellationToken,
@@ -1065,7 +1133,16 @@ impl<C: SessionHttpClient, S: SessionStore> SessionHandle<C, S> {
             )
         };
 
-        let validated_url = validate(raw_url, RequestScope::Session(region))?;
+        let validated_url = match scoped_url {
+            Some(url)
+                if url.scope() == RequestScope::Session(region)
+                    && url.read_operation().is_some() =>
+            {
+                url
+            }
+            Some(_) => return Err(SessionError::RegionMismatch),
+            None => validate(raw_url, RequestScope::Session(region))?,
+        };
         let req_cancel = CancellationToken::new();
         let mut builder = Request::builder(method, validated_url.clone())
             .header(SafeHeaderName::UserAgent, DEFAULT_USER_AGENT)?
