@@ -23,6 +23,9 @@ class ContactsFlowTest {
         }
         app.onNodeWithText("Open sample contacts").performClick()
         app.waitUntil(30000) { app.onAllNodesWithText("Search contacts").fetchSemanticsNodes().isNotEmpty() }
+        app.onNodeWithText("All contacts").performClick()
+        app.onNodeWithText("Friends").performClick()
+        app.onNodeWithText("Cedar Vale").assertDoesNotExist()
         app.onNodeWithText("Search contacts").performTextInput("Brook")
         app.onNodeWithText("Amber Finch").assertDoesNotExist()
         app.onNodeWithText("Brook Reed").performClick()
@@ -41,6 +44,12 @@ class ContactsFlowTest {
             app.onNodeWithText("Retry cleanup").performClick()
             app.waitUntil(15000) { app.onAllNodesWithText("Open sample contacts").fetchSemanticsNodes().isNotEmpty() }
         }
+        app.onNodeWithText("Brook Reed").assertDoesNotExist()
+        app.onNodeWithText("Open sample contacts").performClick()
+        app.waitUntil(30000) { app.onAllNodesWithText("Brook Reed").fetchSemanticsNodes().isNotEmpty() }
+        app.activityRule.scenario.moveToState(androidx.lifecycle.Lifecycle.State.CREATED)
+        app.activityRule.scenario.moveToState(androidx.lifecycle.Lifecycle.State.RESUMED)
+        app.waitUntil(15000) { app.onAllNodesWithText("Open sample contacts").fetchSemanticsNodes().isNotEmpty() }
         app.onNodeWithText("Brook Reed").assertDoesNotExist()
     }
 }
