@@ -40,9 +40,36 @@ struct CollectionPayload {
     rows: Vec<WireCollection>,
 }
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct WireCollection {
     guid: String,
     title: String,
+    #[serde(rename = "color", default)]
+    _metadata0: Option<serde_json::Value>,
+    #[serde(rename = "symbolicColor", default)]
+    _metadata1: Option<serde_json::Value>,
+    #[serde(rename = "ctag", default)]
+    _metadata2: Option<serde_json::Value>,
+    #[serde(rename = "etag", default)]
+    _metadata3: Option<serde_json::Value>,
+    #[serde(rename = "order", default)]
+    _metadata4: Option<serde_json::Value>,
+    #[serde(rename = "isDefault", default)]
+    _metadata5: Option<serde_json::Value>,
+    #[serde(rename = "isFamily", default)]
+    _metadata6: Option<serde_json::Value>,
+    #[serde(rename = "isPrivatelyShared", default)]
+    _metadata7: Option<serde_json::Value>,
+    #[serde(rename = "isPublished", default)]
+    _metadata8: Option<serde_json::Value>,
+    #[serde(rename = "readOnly", default)]
+    _metadata9: Option<serde_json::Value>,
+    #[serde(rename = "enabled", default)]
+    _metadata10: Option<serde_json::Value>,
+    #[serde(rename = "objectType", default)]
+    _metadata11: Option<serde_json::Value>,
+    #[serde(rename = "supportedType", default)]
+    _metadata12: Option<serde_json::Value>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -58,7 +85,7 @@ struct EventPayload {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct WireEvent {
     guid: String,
     #[serde(rename = "pGuid")]
@@ -76,6 +103,34 @@ struct WireEvent {
     recurrence_exception: bool,
     recurrence_group_id: Option<String>,
     recurrence: Option<serde_json::Value>,
+    #[serde(rename = "etag", default)]
+    _metadata0: Option<serde_json::Value>,
+    #[serde(rename = "location", default)]
+    _metadata1: Option<serde_json::Value>,
+    #[serde(rename = "description", default)]
+    _metadata2: Option<serde_json::Value>,
+    #[serde(rename = "url", default)]
+    _metadata3: Option<serde_json::Value>,
+    #[serde(rename = "organizer", default)]
+    _metadata4: Option<serde_json::Value>,
+    #[serde(rename = "duration", default)]
+    _metadata5: Option<serde_json::Value>,
+    #[serde(rename = "localStartDate", default)]
+    _metadata6: Option<serde_json::Value>,
+    #[serde(rename = "localEndDate", default)]
+    _metadata7: Option<serde_json::Value>,
+    #[serde(rename = "readOnly", default)]
+    _metadata8: Option<serde_json::Value>,
+    #[serde(rename = "transparent", default)]
+    _metadata9: Option<serde_json::Value>,
+    #[serde(rename = "hasAttachments", default)]
+    _metadata10: Option<serde_json::Value>,
+    #[serde(rename = "alarms", default)]
+    _metadata11: Option<serde_json::Value>,
+    #[serde(rename = "invitees", default)]
+    _metadata12: Option<serde_json::Value>,
+    #[serde(rename = "attachments", default)]
+    _metadata13: Option<serde_json::Value>,
 }
 
 fn validate_id(value: &str) -> Result<()> {
