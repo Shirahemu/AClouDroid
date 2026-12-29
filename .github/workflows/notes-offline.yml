@@ -58,11 +58,17 @@ jobs:
         timeout-minutes: 20
         run: |
           set -euo pipefail
+          # Ephemeral single-tenant runner: grant KVM access only to this job's uid.
+          if [[ -e /dev/kvm && ! -w /dev/kvm ]]; then
+            sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          fi
           sdkmanager "emulator" "system-images;android-35;default;x86_64"
           echo no | avdmanager create avd --name notes-ci --package "system-images;android-35;default;x86_64"
-          "$ANDROID_HOME/emulator/emulator" @notes-ci -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > "$RUNNER_TEMP/notes-emulator.log" 2>&1 &
+          "$ANDROID_HOME/emulator/emulator" @notes-ci -no-window -no-audio -no-boot-anim -no-snapshot -accel on -gpu software > "$RUNNER_TEMP/notes-emulator.log" 2>&1 &
           emulator_pid=$!
-          trap 'kill "$emulator_pid" 2>/dev/null || true' EXIT
+          trap 'rc=$?; if [[ $rc != 0 ]]; then tail -100 "$RUNNER_TEMP/notes-emulator.log"; fi; kill "$emulator_pid" 2>/dev/null || true' EXIT
+          sleep 6
+          kill -0 "$emulator_pid"
           timeout 420 bash -c 'adb wait-for-device; until [[ "$(adb shell getprop sys.boot_completed | tr -d "\r")" == "1" ]]; do sleep 2; done'
           adb shell svc wifi disable
           adb shell svc data disable
