@@ -333,6 +333,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "icloud-jni"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "icloud-auth",
+ "icloud-photos",
+ "icloud-photos-facade",
+ "icloud-policy",
+ "icloud-session",
+ "icloud-transport",
+ "icloud-types",
+ "serde",
+ "serde_json",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "icloud-photos"
 version = "0.1.0"
 dependencies = [
