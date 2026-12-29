@@ -1,0 +1,30 @@
+{
+  "schema_version": "1.0.0",
+  "case_id": "list_folder_unknown_node_type",
+  "status": "ok",
+  "http_status": 200,
+  "page": {
+    "folder_id": "FOLDER::com.apple.CloudDocs::SYNTH-UNKNOWN-TYPE",
+    "scope": {
+      "service": "drive",
+      "region": "Global"
+    },
+    "folder_version": null,
+    "next_cursor": null,
+    "items": [
+      {
+        "id": "PACKAGE::com.apple.CloudDocs::SYNTH-PKG-0001",
+        "parent_id": "FOLDER::com.apple.CloudDocs::SYNTH-UNKNOWN-TYPE",
+        "kind": "unsupported",
+        "is_app_library": false,
+        "display_name": "Mystery.bundle",
+        "display_name_is_filesystem_path": false,
+        "size_bytes": null,
+        "mime_type": null,
+        "mtime_iso8601": null,
+        "version": "u1",
+        "direct_children_count": null
+      }
+    ]
+  }
+}

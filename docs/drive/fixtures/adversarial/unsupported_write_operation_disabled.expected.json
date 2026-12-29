@@ -1,0 +1,8 @@
+{
+  "schema_version": "1.0.0",
+  "case_id": "unsupported_write_operation_disabled",
+  "status": "error",
+  "http_status": 0,
+  "error_code": "UNSUPPORTED_OPERATION",
+  "notes": "Read-only contract prohibits all cloud mutations; request must never be transmitted."
+}

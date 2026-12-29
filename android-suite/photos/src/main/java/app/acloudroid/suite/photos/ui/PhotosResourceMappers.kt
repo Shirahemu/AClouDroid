@@ -16,22 +16,20 @@ fun PhotosErrorCode.toStringRes(): Int = when (this) {
     PhotosErrorCode.ConsentRequired -> R.string.photos_error_consent_required
     PhotosErrorCode.InvalidCredentials -> R.string.photos_error_invalid_credentials
     PhotosErrorCode.InvalidTwoFactorCode -> R.string.photos_error_invalid_two_factor
+    PhotosErrorCode.StaleAuthAttempt -> R.string.photos_error_stale_auth_attempt
+    PhotosErrorCode.SessionExpired -> R.string.photos_error_session_expired
     PhotosErrorCode.Offline -> R.string.photos_error_network_offline
     PhotosErrorCode.LoadFailed -> R.string.photos_error_load_failed
-    PhotosErrorCode.ExportFailed -> R.string.photos_error_export_failed
     PhotosErrorCode.Cancelled -> R.string.photos_error_cancelled
     PhotosErrorCode.LogoutInProgress -> R.string.photos_error_logout_in_progress
     PhotosErrorCode.CleanupFailed -> R.string.photos_error_cleanup_failed
     PhotosErrorCode.StartupStorageUncertain -> R.string.photos_error_startup_storage_uncertain
+    PhotosErrorCode.CommitUncertain -> R.string.photos_error_commit_uncertain
 }
 
 @StringRes
 fun PhotosStatusBanner.toStringRes(): Int = when (this) {
     PhotosStatusBanner.Cancelled -> R.string.photos_cancelled_banner
-    PhotosStatusBanner.ExportSuccess -> R.string.photos_export_success
-    PhotosStatusBanner.ExportCancelled -> R.string.photos_export_cancelled
-    PhotosStatusBanner.ExportNotCached -> R.string.photos_export_not_cached
-    PhotosStatusBanner.ExportFailed -> R.string.photos_export_failed
     PhotosStatusBanner.CacheCleared -> R.string.photos_cache_cleared_message
 }
 

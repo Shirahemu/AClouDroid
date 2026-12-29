@@ -1,0 +1,7 @@
+{
+  "schema_version": "1.0.0",
+  "case_id": "cdn_download_stale_etag_version",
+  "status": "error",
+  "http_status": 206,
+  "error_code": "STALE_VALIDATOR"
+}

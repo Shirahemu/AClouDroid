@@ -1,0 +1,25 @@
+{
+  "schema_version": "1.0.0",
+  "case_id": "policy_redirect_host_mismatch",
+  "operation": "fetch_app_icon",
+  "region": "Global",
+  "credential_scope": "Session(Global)",
+  "request": {
+    "method": "GET",
+    "url": "https://p101-drivews.icloud.com/getIcons?id=com.apple.Keynote&field=icon120x120_iOS",
+    "headers": {
+      "User-Agent": "AClouDroid-Synthetic-Test/1.0",
+      "Accept": "*/*",
+      "Origin": "https://www.icloud.com",
+      "Referer": "https://www.icloud.com/",
+      "Cookie": "SYNTH_SESSION_COOKIE=synthetic-redacted-placeholder"
+    }
+  },
+  "response": {
+    "http_status": 302,
+    "headers": {
+      "Location": "https://evil.example.invalid/steal-icon.png"
+    },
+    "redirect_location": "https://evil.example.invalid/steal-icon.png"
+  }
+}

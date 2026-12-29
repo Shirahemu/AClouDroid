@@ -398,3 +398,52 @@ fn auth_request_enforces_endpoint_method_frame_id_and_scope_separation() -> Test
     );
     Ok(())
 }
+
+#[test]
+fn typed_service_rejects_wrong_method_before_send() {
+    use icloud_policy::{ReadOperation, ServiceId, service_read_url};
+    use icloud_transport::Request;
+    use icloud_types::Region;
+    let Ok(root) = icloud_policy::validate(
+        "https://p12-drivews.icloud.com/",
+        icloud_policy::RequestScope::Session(Region::Global),
+    ) else {
+        panic!("root")
+    };
+    let Ok(url) = service_read_url(
+        ServiceId::Drive,
+        ReadOperation::DriveFolder,
+        Region::Global,
+        &root,
+        &[],
+    ) else {
+        panic!("scope")
+    };
+    let cookie = || match icloud_transport::SecretValue::new("session=fictional") {
+        Ok(cookie) => icloud_transport::SessionCredentials::new().with_cookie(cookie),
+        Err(_) => panic!("test cookie"),
+    };
+    assert!(
+        Request::get(url.clone())
+            .credentials(cookie())
+            .build()
+            .is_err()
+    );
+    assert!(
+        Request::head(url.clone())
+            .credentials(cookie())
+            .build()
+            .is_err()
+    );
+    assert!(Request::post(url.clone()).build().is_err());
+    let Ok(auth) = icloud_transport::SecretValue::new("fictional") else {
+        panic!("test auth")
+    };
+    assert!(
+        Request::post(url.clone())
+            .credentials(cookie().with_authorization(auth))
+            .build()
+            .is_err()
+    );
+    assert!(Request::post(url).credentials(cookie()).build().is_ok());
+}

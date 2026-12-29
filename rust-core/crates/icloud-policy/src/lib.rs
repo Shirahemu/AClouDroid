@@ -52,6 +52,7 @@ pub enum Violation {
     WrongRegion,
     DisallowedAuthTarget,
     RedirectLimit,
+    DisallowedServiceTarget,
 }
 
 impl Violation {
@@ -72,6 +73,7 @@ impl std::fmt::Display for Violation {
             Self::WrongRegion => "Destination is outside the account region",
             Self::DisallowedAuthTarget => "Destination is not an allowed authentication endpoint",
             Self::RedirectLimit => "Too many redirects",
+            Self::DisallowedServiceTarget => "Service operation not permitted",
         })
     }
 }
@@ -83,6 +85,8 @@ impl std::error::Error for Violation {}
 pub struct ValidatedUrl {
     url: Url,
     scope: RequestScope,
+    operation: Option<ReadOperation>,
+    canonical_root: bool,
 }
 
 impl std::fmt::Debug for ValidatedUrl {
@@ -113,6 +117,9 @@ impl ValidatedUrl {
     /// and `RequestScope::Auth` never survives any redirect (even same-origin).
     /// The caller passes the number of redirects already followed (zero initially).
     pub fn redirect(&self, location: &str, followed: usize) -> Result<Self, Violation> {
+        if self.operation.is_some() {
+            return Err(Violation::DisallowedServiceTarget);
+        }
         if followed >= MAX_REDIRECTS {
             return Err(Violation::RedirectLimit);
         }
@@ -242,10 +249,30 @@ fn validate_parsed(url: Url, scope: RequestScope) -> Result<ValidatedUrl, Violat
         }
         RequestScope::CookieFree => {}
     }
-    Ok(ValidatedUrl { url, scope })
+    Ok(ValidatedUrl {
+        url,
+        scope,
+        operation: None,
+        canonical_root: false,
+    })
 }
 
 /// Accept only explicitly allowed HTTPS destinations. No production test-host bypass.
 pub fn validate(raw: &str, scope: RequestScope) -> Result<ValidatedUrl, Violation> {
-    validate_parsed(parse_absolute(raw)?, scope)
+    let mut parsed = validate_parsed(parse_absolute(raw)?, scope)?;
+    if let Some((_, rest)) = raw.split_once("://") {
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        parsed.canonical_root = matches!(&rest[authority_end..], "" | "/");
+    }
+    Ok(parsed)
+}
+
+mod service;
+pub use service::{ReadMethod, ReadOperation, ServiceId, service_read_url};
+
+impl ValidatedUrl {
+    /// Immutable marker consumed by the transport method/redirect checks.
+    pub const fn read_operation(&self) -> Option<ReadOperation> {
+        self.operation
+    }
 }

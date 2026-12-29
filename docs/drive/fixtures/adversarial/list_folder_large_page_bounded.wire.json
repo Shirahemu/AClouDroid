@@ -1,0 +1,324 @@
+{
+  "schema_version": "1.0.0",
+  "case_id": "list_folder_large_page_bounded",
+  "operation": "list_folder",
+  "region": "Global",
+  "credential_scope": "Session(Global)",
+  "request": {
+    "method": "POST",
+    "url": "https://p101-drivews.icloud.com/retrieveItemDetailsInFolders",
+    "headers": {
+      "User-Agent": "AClouDroid-Synthetic-Test/1.0",
+      "Accept": "*/*",
+      "Content-Type": "application/json",
+      "Origin": "https://www.icloud.com",
+      "Referer": "https://www.icloud.com/",
+      "Cookie": "SYNTH_SESSION_COOKIE=synthetic-redacted-placeholder"
+    },
+    "body": [
+      {
+        "drivewsid": "FOLDER::com.apple.CloudDocs::SYNTH-LARGE-0001",
+        "partialData": false,
+        "includeHierarchy": false
+      }
+    ],
+    "context": {
+      "page_limit": 20,
+      "cursor": null
+    }
+  },
+  "response": {
+    "http_status": 200,
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "body": [
+      {
+        "drivewsid": "FOLDER::com.apple.CloudDocs::SYNTH-LARGE-0001",
+        "docwsid": "SYNTH-LARGE-0001",
+        "zone": "com.apple.CloudDocs",
+        "name": "LargeFolder",
+        "etag": "bulk-v1",
+        "type": "FOLDER",
+        "directChildrenCount": 25,
+        "items": [
+          {
+            "drivewsid": "FILE::com.apple.CloudDocs::SYNTH-BULK-0000",
+            "docwsid": "SYNTH-BULK-0000",
+            "zone": "com.apple.CloudDocs",
+            "name": "entry_0000.txt",
+            "extension": "txt",
+            "parentId": "FOLDER::com.apple.CloudDocs::SYNTH-LARGE-0001",
+            "size": 100,
+            "etag": "ev0",
+            "type": "FILE"
+          },
+          {
+            "drivewsid": "FILE::com.apple.CloudDocs::SYNTH-BULK-0001",
+            "docwsid": "SYNTH-BULK-0001",
+            "zone": "com.apple.CloudDocs",
+            "name": "entry_0001.txt",
+            "extension": "txt",
+            "parentId": "FOLDER::com.apple.CloudDocs::SYNTH-LARGE-0001",
+            "size": 101,
+            "etag": "ev1",
+            "type": "FILE"
+          },
+          {
+            "drivewsid": "FILE::com.apple.CloudDocs::SYNTH-BULK-0002",
+            "docwsid": "SYNTH-BULK-0002",
+            "zone": "com.apple.CloudDocs",
+            "name": "entry_0002.txt",
+            "extension": "txt",
+            "parentId": "FOLDER::com.apple.CloudDocs::SYNTH-LARGE-0001",
+            "size": 102,
+            "etag": "ev2",
+            "type": "FILE"
+          },
+          {
+            "drivewsid": "FILE::com.apple.CloudDocs::SYNTH-BULK-0003",
+            "docwsid": "SYNTH-BULK-0003",
+            "zone": "com.apple.CloudDocs",
+            "name": "entry_0003.txt",
+            "extension": "txt",
+            "parentId": "FOLDER::com.apple.CloudDocs::SYNTH-LARGE-0001",
+            "size": 103,
+            "etag": "ev3",
+            "type": "FILE"
+          },
+          {
+            "drivewsid": "FILE::com.apple.CloudDocs::SYNTH-BULK-0004",
+            "docwsid": "SYNTH-BULK-0004",
+            "zone": "com.apple.CloudDocs",
+            "name": "entry_0004.txt",
+            "extension": "txt",
+            "parentId": "FOLDER::com.apple.CloudDocs::SYNTH-LARGE-0001",
+            "size": 104,
+            "etag": "ev4",
+            "type": "FILE"
+          },
+          {
+            "drivewsid": "FILE::com.apple.CloudDocs::SYNTH-BULK-0005",
+            "docwsid": "SYNTH-BULK-0005",
+            "zone": "com.apple.CloudDocs",
+            "name": "entry_0005.txt",
+            "extension": "txt",
+            "parentId": "FOLDER::com.apple.CloudDocs::SYNTH-LARGE-0001",
+            "size": 105,
+            "etag": "ev5",
+            "type": "FILE"
+          },
+          {
+            "drivewsid": "FILE::com.apple.CloudDocs::SYNTH-BULK-0006",
+            "docwsid": "SYNTH-BULK-0006",
+            "zone": "com.apple.CloudDocs",
+            "name": "entry_0006.txt",
+            "extension": "txt",
+            "parentId": "FOLDER::com.apple.CloudDocs::SYNTH-LARGE-0001",
+            "size": 106,
+            "etag": "ev6",
+            "type": "FILE"
+          },
+          {
+            "drivewsid": "FILE::com.apple.CloudDocs::SYNTH-BULK-0007",
+            "docwsid": "SYNTH-BULK-0007",
+            "zone": "com.apple.CloudDocs",
+            "name": "entry_0007.txt",
+            "extension": "txt",
+            "parentId": "FOLDER::com.apple.CloudDocs::SYNTH-LARGE-0001",
+            "size": 107,
+            "etag": "ev7",
+            "type": "FILE"
+          },
+          {
+            "drivewsid": "FILE::com.apple.CloudDocs::SYNTH-BULK-0008",
+            "docwsid": "SYNTH-BULK-0008",
+            "zone": "com.apple.CloudDocs",
+            "name": "entry_0008.txt",
+            "extension": "txt",
+            "parentId": "FOLDER::com.apple.CloudDocs::SYNTH-LARGE-0001",
+            "size": 108,
+            "etag": "ev8",
+            "type": "FILE"
+          },
+          {
+            "drivewsid": "FILE::com.apple.CloudDocs::SYNTH-BULK-0009",
+            "docwsid": "SYNTH-BULK-0009",
+            "zone": "com.apple.CloudDocs",
+            "name": "entry_0009.txt",
+            "extension": "txt",
+            "parentId": "FOLDER::com.apple.CloudDocs::SYNTH-LARGE-0001",
+            "size": 109,
+            "etag": "ev9",
+            "type": "FILE"
+          },
+          {
+            "drivewsid": "FILE::com.apple.CloudDocs::SYNTH-BULK-0010",
+            "docwsid": "SYNTH-BULK-0010",
+            "zone": "com.apple.CloudDocs",
+            "name": "entry_0010.txt",
+            "extension": "txt",
+            "parentId": "FOLDER::com.apple.CloudDocs::SYNTH-LARGE-0001",
+            "size": 110,
+            "etag": "ev10",
+            "type": "FILE"
+          },
+          {
+            "drivewsid": "FILE::com.apple.CloudDocs::SYNTH-BULK-0011",
+            "docwsid": "SYNTH-BULK-0011",
+            "zone": "com.apple.CloudDocs",
+            "name": "entry_0011.txt",
+            "extension": "txt",
+            "parentId": "FOLDER::com.apple.CloudDocs::SYNTH-LARGE-0001",
+            "size": 111,
+            "etag": "ev11",
+            "type": "FILE"
+          },
+          {
+            "drivewsid": "FILE::com.apple.CloudDocs::SYNTH-BULK-0012",
+            "docwsid": "SYNTH-BULK-0012",
+            "zone": "com.apple.CloudDocs",
+            "name": "entry_0012.txt",
+            "extension": "txt",
+            "parentId": "FOLDER::com.apple.CloudDocs::SYNTH-LARGE-0001",
+            "size": 112,
+            "etag": "ev12",
+            "type": "FILE"
+          },
+          {
+            "drivewsid": "FILE::com.apple.CloudDocs::SYNTH-BULK-0013",
+            "docwsid": "SYNTH-BULK-0013",
+            "zone": "com.apple.CloudDocs",
+            "name": "entry_0013.txt",
+            "extension": "txt",
+            "parentId": "FOLDER::com.apple.CloudDocs::SYNTH-LARGE-0001",
+            "size": 113,
+            "etag": "ev13",
+            "type": "FILE"
+          },
+          {
+            "drivewsid": "FILE::com.apple.CloudDocs::SYNTH-BULK-0014",
+            "docwsid": "SYNTH-BULK-0014",
+            "zone": "com.apple.CloudDocs",
+            "name": "entry_0014.txt",
+            "extension": "txt",
+            "parentId": "FOLDER::com.apple.CloudDocs::SYNTH-LARGE-0001",
+            "size": 114,
+            "etag": "ev14",
+            "type": "FILE"
+          },
+          {
+            "drivewsid": "FILE::com.apple.CloudDocs::SYNTH-BULK-0015",
+            "docwsid": "SYNTH-BULK-0015",
+            "zone": "com.apple.CloudDocs",
+            "name": "entry_0015.txt",
+            "extension": "txt",
+            "parentId": "FOLDER::com.apple.CloudDocs::SYNTH-LARGE-0001",
+            "size": 115,
+            "etag": "ev15",
+            "type": "FILE"
+          },
+          {
+            "drivewsid": "FILE::com.apple.CloudDocs::SYNTH-BULK-0016",
+            "docwsid": "SYNTH-BULK-0016",
+            "zone": "com.apple.CloudDocs",
+            "name": "entry_0016.txt",
+            "extension": "txt",
+            "parentId": "FOLDER::com.apple.CloudDocs::SYNTH-LARGE-0001",
+            "size": 116,
+            "etag": "ev16",
+            "type": "FILE"
+          },
+          {
+            "drivewsid": "FILE::com.apple.CloudDocs::SYNTH-BULK-0017",
+            "docwsid": "SYNTH-BULK-0017",
+            "zone": "com.apple.CloudDocs",
+            "name": "entry_0017.txt",
+            "extension": "txt",
+            "parentId": "FOLDER::com.apple.CloudDocs::SYNTH-LARGE-0001",
+            "size": 117,
+            "etag": "ev17",
+            "type": "FILE"
+          },
+          {
+            "drivewsid": "FILE::com.apple.CloudDocs::SYNTH-BULK-0018",
+            "docwsid": "SYNTH-BULK-0018",
+            "zone": "com.apple.CloudDocs",
+            "name": "entry_0018.txt",
+            "extension": "txt",
+            "parentId": "FOLDER::com.apple.CloudDocs::SYNTH-LARGE-0001",
+            "size": 118,
+            "etag": "ev18",
+            "type": "FILE"
+          },
+          {
+            "drivewsid": "FILE::com.apple.CloudDocs::SYNTH-BULK-0019",
+            "docwsid": "SYNTH-BULK-0019",
+            "zone": "com.apple.CloudDocs",
+            "name": "entry_0019.txt",
+            "extension": "txt",
+            "parentId": "FOLDER::com.apple.CloudDocs::SYNTH-LARGE-0001",
+            "size": 119,
+            "etag": "ev19",
+            "type": "FILE"
+          },
+          {
+            "drivewsid": "FILE::com.apple.CloudDocs::SYNTH-BULK-0020",
+            "docwsid": "SYNTH-BULK-0020",
+            "zone": "com.apple.CloudDocs",
+            "name": "entry_0020.txt",
+            "extension": "txt",
+            "parentId": "FOLDER::com.apple.CloudDocs::SYNTH-LARGE-0001",
+            "size": 120,
+            "etag": "ev20",
+            "type": "FILE"
+          },
+          {
+            "drivewsid": "FILE::com.apple.CloudDocs::SYNTH-BULK-0021",
+            "docwsid": "SYNTH-BULK-0021",
+            "zone": "com.apple.CloudDocs",
+            "name": "entry_0021.txt",
+            "extension": "txt",
+            "parentId": "FOLDER::com.apple.CloudDocs::SYNTH-LARGE-0001",
+            "size": 121,
+            "etag": "ev21",
+            "type": "FILE"
+          },
+          {
+            "drivewsid": "FILE::com.apple.CloudDocs::SYNTH-BULK-0022",
+            "docwsid": "SYNTH-BULK-0022",
+            "zone": "com.apple.CloudDocs",
+            "name": "entry_0022.txt",
+            "extension": "txt",
+            "parentId": "FOLDER::com.apple.CloudDocs::SYNTH-LARGE-0001",
+            "size": 122,
+            "etag": "ev22",
+            "type": "FILE"
+          },
+          {
+            "drivewsid": "FILE::com.apple.CloudDocs::SYNTH-BULK-0023",
+            "docwsid": "SYNTH-BULK-0023",
+            "zone": "com.apple.CloudDocs",
+            "name": "entry_0023.txt",
+            "extension": "txt",
+            "parentId": "FOLDER::com.apple.CloudDocs::SYNTH-LARGE-0001",
+            "size": 123,
+            "etag": "ev23",
+            "type": "FILE"
+          },
+          {
+            "drivewsid": "FILE::com.apple.CloudDocs::SYNTH-BULK-0024",
+            "docwsid": "SYNTH-BULK-0024",
+            "zone": "com.apple.CloudDocs",
+            "name": "entry_0024.txt",
+            "extension": "txt",
+            "parentId": "FOLDER::com.apple.CloudDocs::SYNTH-LARGE-0001",
+            "size": 124,
+            "etag": "ev24",
+            "type": "FILE"
+          }
+        ]
+      }
+    ]
+  }
+}

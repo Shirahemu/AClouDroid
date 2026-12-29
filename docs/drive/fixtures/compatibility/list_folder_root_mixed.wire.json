@@ -1,0 +1,87 @@
+{
+  "schema_version": "1.0.0",
+  "case_id": "list_folder_root_mixed",
+  "operation": "list_folder",
+  "region": "Global",
+  "credential_scope": "Session(Global)",
+  "request": {
+    "method": "POST",
+    "url": "https://p101-drivews.icloud.com/retrieveItemDetailsInFolders",
+    "headers": {
+      "User-Agent": "AClouDroid-Synthetic-Test/1.0",
+      "Accept": "*/*",
+      "Content-Type": "application/json",
+      "Origin": "https://www.icloud.com",
+      "Referer": "https://www.icloud.com/",
+      "Cookie": "SYNTH_SESSION_COOKIE=synthetic-redacted-placeholder"
+    },
+    "body": [
+      {
+        "drivewsid": "FOLDER::com.apple.CloudDocs::root",
+        "partialData": false,
+        "includeHierarchy": false
+      }
+    ]
+  },
+  "response": {
+    "http_status": 200,
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "body": [
+      {
+        "drivewsid": "FOLDER::com.apple.CloudDocs::root",
+        "docwsid": "root",
+        "zone": "com.apple.CloudDocs",
+        "name": "",
+        "etag": "synth-root-v1",
+        "type": "FOLDER",
+        "directChildrenCount": 3,
+        "items": [
+          {
+            "drivewsid": "FILE::com.apple.CloudDocs::SYNTH-FILE-0001",
+            "docwsid": "SYNTH-FILE-0001",
+            "zone": "com.apple.CloudDocs",
+            "name": "Quarterly",
+            "extension": "pdf",
+            "parentId": "FOLDER::com.apple.CloudDocs::root",
+            "item_id": "CKH_SYNTH_0001",
+            "dateCreated": "2026-04-06T13:25:03Z",
+            "dateModified": "2026-04-06T13:25:03Z",
+            "size": 2540192,
+            "etag": "gqp::gm9",
+            "type": "FILE"
+          },
+          {
+            "drivewsid": "FOLDER::com.apple.CloudDocs::SYNTH-FOLDER-0001",
+            "docwsid": "SYNTH-FOLDER-0001",
+            "zone": "com.apple.CloudDocs",
+            "name": "Documents",
+            "parentId": "FOLDER::com.apple.CloudDocs::root",
+            "dateCreated": "2026-02-05T05:57:15Z",
+            "etag": "npq",
+            "type": "FOLDER",
+            "directChildrenCount": 2
+          },
+          {
+            "drivewsid": "FOLDER::com.apple.Keynote::documents",
+            "docwsid": "documents",
+            "zone": "com.apple.Keynote",
+            "name": "Keynote",
+            "parentId": "FOLDER::com.apple.CloudDocs::root",
+            "dateCreated": "2025-09-07T13:00:14Z",
+            "etag": "b6",
+            "type": "APP_LIBRARY",
+            "icons": [
+              {
+                "url": "https://p101-drivews.icloud.com/getIcons?id=com.apple.Keynote&field=icon120x120_iOS",
+                "type": "IOS",
+                "size": 120
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

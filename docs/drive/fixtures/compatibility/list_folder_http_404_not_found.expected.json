@@ -1,0 +1,7 @@
+{
+  "schema_version": "1.0.0",
+  "case_id": "list_folder_http_404_not_found",
+  "status": "error",
+  "http_status": 404,
+  "error_code": "NOT_FOUND"
+}

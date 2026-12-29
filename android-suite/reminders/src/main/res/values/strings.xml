@@ -1,0 +1,26 @@
+<resources>
+    <string name="app_name">AClouDroid Reminders</string>
+    <string name="offline">Offline sample · Read only. No Apple Account connection.</string>
+    <string name="disconnected">Connection not enabled.</string>
+    <string name="unavailable">The sample could not be opened. No network connection was attempted.</string>
+    <string name="loading">Opening sample…</string>
+    <string name="cleanup">Clearing session…</string>
+    <string name="cleanup_pending">Cleanup is pending. Sign-in remains blocked.</string>
+    <string name="retry_cleanup">Retry cleanup</string>
+    <string name="open_sample">Open offline sample</string>
+    <string name="cancel">Cancel</string>
+    <string name="logout">Close sample session</string>
+    <string name="back">Back to reminders</string>
+    <string name="recurrence_unsupported">Repeating reminder. Recurrence details are not supported.</string>
+    <string name="search">Search reminder titles</string>
+    <string name="empty">No reminders match these filters.</string>
+    <string name="all_groups">All groups</string><string name="all_lists">All lists</string>
+    <string name="any_status">Any status</string><string name="open">Open</string>
+    <string name="completed">Completed</string>
+    <string name="no_due">No due date</string><string name="all_day">All day · %1$s</string>
+    <string name="due_at">Due · %1$s</string>
+    <string name="priority_value">Priority value: %1$d</string>
+    <string name="completed_at">Completed · %1$s</string>
+    <string name="overdue">Overdue</string>
+    <string name="source_zone_unsupported">Original time zone not supported. Showing the absolute deadline in this device’s time zone.</string>
+</resources>

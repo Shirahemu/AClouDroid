@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!--
+        Live transport flavor manifest:
+        - Declares INTERNET exclusively for direct Apple transport once the JNI + Secure Storage
+          integration gate passes.
+        - Cleartext traffic remains disabled, backup remains disabled, and zero storage/media
+          permissions or telemetry providers are added.
+        - Offline flavor never merges this file and remains strictly permissionless.
+    -->
+    <uses-permission android:name="android.permission.INTERNET" />
+</manifest>

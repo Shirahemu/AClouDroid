@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0.0",
+  "case_id": "list_folder_nested",
+  "status": "ok",
+  "http_status": 200,
+  "page": {
+    "folder_id": "FOLDER::com.apple.CloudDocs::SYNTH-FOLDER-0001",
+    "scope": {
+      "service": "drive",
+      "region": "Global"
+    },
+    "folder_version": "npq",
+    "next_cursor": null,
+    "items": [
+      {
+        "id": "FILE::com.apple.CloudDocs::SYNTH-FILE-0002",
+        "parent_id": "FOLDER::com.apple.CloudDocs::SYNTH-FOLDER-0001",
+        "kind": "file",
+        "is_app_library": false,
+        "display_name": "notes.txt",
+        "display_name_is_filesystem_path": false,
+        "size_bytes": 512,
+        "mime_type": "text/plain",
+        "mtime_iso8601": "2026-05-01T10:00:00Z",
+        "version": "e2",
+        "direct_children_count": null
+      },
+      {
+        "id": "FOLDER::com.apple.CloudDocs::SYNTH-FOLDER-0002",
+        "parent_id": "FOLDER::com.apple.CloudDocs::SYNTH-FOLDER-0001",
+        "kind": "fldr",
+        "is_app_library": false,
+        "display_name": "Archive",
+        "display_name_is_filesystem_path": false,
+        "size_bytes": null,
+        "mime_type": null,
+        "mtime_iso8601": null,
+        "version": "e3",
+        "direct_children_count": 0
+      }
+    ]
+  }
+}

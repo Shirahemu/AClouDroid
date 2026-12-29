@@ -55,9 +55,9 @@ fun SandboxMediaPreview(
     ) {
         value = if (item.isCachedLocally) {
             withContext(Dispatchers.IO) {
-                val file = cache.getReadOnlyFile(item.cacheKey) ?: return@withContext null
+                val bytes = cache.openReadOnlyBytes(item.cacheKey) ?: return@withContext null
                 runCatching {
-                    BitmapFactory.decodeFile(file.absolutePath)?.asImageBitmap()
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
                 }.getOrNull()
             }
         } else {

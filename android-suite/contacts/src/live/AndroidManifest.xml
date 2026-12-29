@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Live package remains disconnected; this permission is reserved for reviewed future transport. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+</manifest>

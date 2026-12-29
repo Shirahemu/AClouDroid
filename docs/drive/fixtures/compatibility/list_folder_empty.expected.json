@@ -1,0 +1,16 @@
+{
+  "schema_version": "1.0.0",
+  "case_id": "list_folder_empty",
+  "status": "ok",
+  "http_status": 200,
+  "page": {
+    "folder_id": "FOLDER::com.apple.CloudDocs::SYNTH-FOLDER-0002",
+    "scope": {
+      "service": "drive",
+      "region": "Global"
+    },
+    "folder_version": "e3",
+    "next_cursor": null,
+    "items": []
+  }
+}

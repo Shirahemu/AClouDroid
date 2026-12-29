@@ -1,0 +1,7 @@
+{
+  "schema_version": "1.0.0",
+  "case_id": "list_folder_invalid_json",
+  "status": "error",
+  "http_status": 200,
+  "error_code": "PARSE"
+}

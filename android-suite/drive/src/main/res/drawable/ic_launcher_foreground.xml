@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Original geometric layered folder-vault motif for AClouDroid Drive, visually distinct from Photos and Apple icons. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#E4F7F4"
+        android:pathData="M28,36 C28,32.69 30.69,30 34,30 L49,30 L55,36 L74,36 C77.31,36 80,38.69 80,42 L80,72 C80,75.31 77.31,78 74,78 L34,78 C30.69,78 28,75.31 28,72 Z" />
+    <path
+        android:fillColor="#6EE0D4"
+        android:pathData="M34,46 L74,46 L74,52 L34,52 Z" />
+    <path
+        android:fillColor="#0F5C58"
+        android:pathData="M38,59 L62,59 L62,64 L38,64 Z M38,68 L54,68 L54,72 L38,72 Z" />
+</vector>

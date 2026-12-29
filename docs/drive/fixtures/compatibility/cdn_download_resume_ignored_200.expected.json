@@ -1,0 +1,8 @@
+{
+  "schema_version": "1.0.0",
+  "case_id": "cdn_download_resume_ignored_200",
+  "status": "error",
+  "http_status": 200,
+  "error_code": "STALE_VALIDATOR",
+  "notes": "Server ignored Range header on resume; refuse append and restart cleanly from byte 0."
+}

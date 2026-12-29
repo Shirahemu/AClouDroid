@@ -1,0 +1,15 @@
+{
+  "schema_version": "1.0.0",
+  "case_id": "retrieve_download_url_app_library_zone",
+  "status": "ok",
+  "http_status": 200,
+  "download_descriptor": {
+    "internal_only": true,
+    "node_id": "FILE::com.apple.Keynote::SYNTH-DECK-0001",
+    "credential_scope": "CookieFree",
+    "signed_url": "https://cvws.icloud-content.com/B/SYNTHETIC_DECK_0001/deck.pdf?o=SYNTH_FAKE_SIG",
+    "thumbnail_url": null,
+    "expected_size_bytes": null,
+    "expected_version": null
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "schema_version": "1.0.0",
+  "case_id": "retrieve_download_url_clouddocs",
+  "status": "ok",
+  "http_status": 200,
+  "download_descriptor": {
+    "internal_only": true,
+    "node_id": "FILE::com.apple.CloudDocs::SYNTH-FILE-0001",
+    "credential_scope": "CookieFree",
+    "signed_url": "https://cvws.icloud-content.com/B/SYNTHETIC_DATA_0001/payload.bin?o=SYNTH_FAKE_SIG",
+    "thumbnail_url": "https://cvws.icloud-content.com/B/SYNTHETIC_THUMB_0001/thumb.jpg?o=SYNTH_FAKE_SIG",
+    "expected_size_bytes": null,
+    "expected_version": "gqp::gm9"
+  }
+}

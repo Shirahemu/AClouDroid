@@ -1,0 +1,23 @@
+{
+  "schema_version": "1.0.0",
+  "case_id": "cdn_download_cancelled",
+  "operation": "cdn_download",
+  "region": "Global",
+  "credential_scope": "CookieFree",
+  "request": {
+    "method": "GET",
+    "url": "https://cvws.icloud-content.com/B/SYNTHETIC_DATA_0001/payload.bin?o=SYNTH_FAKE_SIG",
+    "headers": {
+      "User-Agent": "AClouDroid-Synthetic-Test/1.0",
+      "Accept": "*/*"
+    },
+    "context": {
+      "cancelled": true
+    }
+  },
+  "response": {
+    "http_status": 0,
+    "headers": {},
+    "transport_event": "cancelled"
+  }
+}

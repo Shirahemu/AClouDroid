@@ -184,30 +184,20 @@ class PhotosSandboxCacheTest {
     }
 
     @Test
-    fun sanitizeExportFilenameStripsUnsafeCharactersAndPreservesSafeExtension() {
-        assertEquals(
-            "SYN_PHOTO_001.png",
-            PhotosSandboxCache.sanitizeExportFilename("SYN_PHOTO_001.png"),
+    fun validateCachedImageAcceptsValidPngAndRejectsCorruptOrHtmlPayloads() {
+        val cache = PhotosSandboxCache(tempDir)
+        val validPng = byteArrayOf(
+            0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
         )
-        assertEquals(
-            "__etc_passwd.png",
-            PhotosSandboxCache.sanitizeExportFilename("../etc/passwd"),
-        )
-        assertEquals(
-            "photo_export.png",
-            PhotosSandboxCache.sanitizeExportFilename("..."),
-        )
-        assertEquals(
-            "photo_export.png",
-            PhotosSandboxCache.sanitizeExportFilename("///\\\\.."),
-        )
-        assertEquals(
-            "trailing_dot.png",
-            PhotosSandboxCache.sanitizeExportFilename("trailing_dot."),
-        )
-        assertEquals(
-            "my_photo_2026.jpg",
-            PhotosSandboxCache.sanitizeExportFilename("my..photo..2026.jpg"),
-        )
+        cache.putReadOnly("valid.png", validPng)
+        assertTrue(cache.validateCachedImage("valid.png"))
+
+        val htmlError = "<html>410 Gone</html>".toByteArray(Charsets.UTF_8)
+        cache.putReadOnly("corrupt.png", htmlError)
+        assertFalse("HTML error payload must fail image cache validation", cache.validateCachedImage("corrupt.png"))
+
+        cache.putReadOnly("tiny.png", byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47))
+        assertFalse("Truncated payload must fail image cache validation", cache.validateCachedImage("tiny.png"))
     }
 }

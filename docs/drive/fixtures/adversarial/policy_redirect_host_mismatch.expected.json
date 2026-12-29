@@ -1,0 +1,8 @@
+{
+  "schema_version": "1.0.0",
+  "case_id": "policy_redirect_host_mismatch",
+  "status": "policy_violation",
+  "http_status": 302,
+  "error_code": "POLICY_VIOLATION",
+  "policy_violation": "UntrustedHost"
+}

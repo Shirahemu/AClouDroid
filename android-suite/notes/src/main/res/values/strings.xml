@@ -1,0 +1,19 @@
+<resources>
+    <string name="app_name">AClouDroid Notes</string>
+    <string name="heading">Notes</string>
+    <string name="offline">Offline sample · Read only</string>
+    <string name="search">Search notes</string>
+    <string name="all_folders">All folders</string>
+    <string name="folder_label">Folder: %1$s</string>
+    <string name="back">Back to notes</string>
+    <string name="no_results">No matching notes</string>
+    <string name="unavailable">Connection is not enabled.</string>
+    <string name="sample_open">Open sample notes</string>
+    <string name="logout">Close sample notes</string>
+    <string name="locked">Locked note</string>
+    <string name="unsupported">Note content unavailable</string>
+    <string name="formatting_omitted">Formatting not available</string>
+    <string name="untitled">Untitled</string>
+    <string name="partial">Only loaded notes are searchable. More notes may exist.</string>
+    <string name="cleanup_failed">Cleanup could not be confirmed. Reopen the app to retry.</string>
+</resources>

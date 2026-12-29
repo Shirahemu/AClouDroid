@@ -1,0 +1,8 @@
+{
+  "schema_version": "1.0.0",
+  "case_id": "list_folder_duplicate_node_ids",
+  "status": "error",
+  "http_status": 200,
+  "error_code": "PARSE",
+  "notes": "Duplicate DriveNodeId within one page must be rejected fail-closed."
+}

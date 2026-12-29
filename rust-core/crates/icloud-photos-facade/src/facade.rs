@@ -195,6 +195,12 @@ where
         })
     }
 
+    /// The common bridge's service-scoped composition root reuses this exact authenticated session.
+    /// No raw credentials are exposed; all network operations use SessionHandle policy/cancellation.
+    pub fn service_session(&self) -> SessionHandle<C, St> {
+        self.session.clone()
+    }
+
     pub const fn region(&self) -> Region {
         self.region
     }
