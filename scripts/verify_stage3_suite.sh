@@ -61,6 +61,7 @@ for app in "${apps[@]}"; do
     fi
   done
 done
+python3 scripts/stage3_dependency_inventory.py --root "$root" --gradle-cache "$GRADLE_USER_HOME/caches/modules-2/files-2.1" --output stage3-dist/dependency-inventory.json
 # All six packages installed simultaneously; no personal account and all networking disabled.
 timeout 300 adb wait-for-device
 timeout 360 bash -c 'until [ "$(adb shell getprop sys.boot_completed | tr -d "\r")" = 1 ]; do sleep 2; done'
