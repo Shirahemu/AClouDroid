@@ -64,5 +64,43 @@ jobs:
           timeout 360 bash -c 'adb wait-for-device; until [ "$(adb shell getprop sys.boot_completed | tr -d "\r")" = 1 ]; do sleep 2; done'
           adb shell svc wifi disable
           adb shell svc data disable
+          adb shell wm size 1080x2400
+          adb shell wm density 360
+          adb shell settings put global window_animation_scale 0
+          adb shell settings put global transition_animation_scale 0
+          adb shell settings put global animator_duration_scale 0
           adb shell input keyevent 82
+          adb install -r android-suite/drive/build/outputs/apk/offline/debug/drive-offline-debug.apk
+          adb shell am start -W -n app.acloudroid.suite.drive/.MainActivity | tee "$RUNNER_TEMP/drive-launch.txt"
+          grep -F 'Status: ok' "$RUNNER_TEMP/drive-launch.txt"
+          adb shell pidof app.acloudroid.suite.drive
+          adb shell am force-stop app.acloudroid.suite.drive
           ./gradlew -I "$PWD/android-suite/drive/scripts/register-drive.init.gradle" -p android-suite --max-workers=2 :drive:connectedOfflineDebugAndroidTest :drive:connectedLiveDebugAndroidTest
+      - name: Report synthetic instrumentation test results even on failure
+        if: always()
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          for p in Path('android-suite/drive/build/outputs/androidTest-results').rglob('*.xml'):
+              try:
+                  root = ET.parse(p).getroot()
+              except ET.ParseError:
+                  continue
+              for case in root.iter('testcase'):
+                  failure = case.find('failure')
+                  if failure is None: failure = case.find('error')
+                  print(case.get('classname'), case.get('name'), 'PASS' if failure is None else 'FAIL')
+                  if failure is not None:
+                      print((failure.get('message') or '')[:3000])
+                      print((failure.text or '')[:3500])
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: Drive-instrumentation-results-${{ github.event.pull_request.head.sha }}
+          retention-days: 7
+          if-no-files-found: warn
+          path: |
+            android-suite/drive/build/outputs/androidTest-results/**/TEST-*.xml
+            android-suite/drive/build/reports/androidTests/connected/**/index.html
