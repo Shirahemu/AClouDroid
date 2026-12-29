@@ -107,7 +107,9 @@ internal class ScopedNativeDriveBackend(private val context: Context) : DriveBac
             bridge.logoutBlocking()
             bridge.closeBridge() is BridgeResult.Success
         }
-        val localOk=owner==null || owner.coordinator.logout().isSuccess
+        val localOk=owner==null || if(owner.coordinator.currentSnapshot().state == LifecycleGateState.CLEANUP_PENDING) {
+            owner.coordinator.retryCleanup().isSuccess
+        } else owner.coordinator.logout().isSuccess
         if(nativeOk && localOk){
             client=null;store=null;owner?.close()
             cleanup=DriveCleanupOutcome.ConfirmedClean
@@ -116,6 +118,16 @@ internal class ScopedNativeDriveBackend(private val context: Context) : DriveBac
         cleanup=DriveCleanupOutcome.Uncertain
         return false
     }
+
+    override suspend fun retryPreviousSessionCleanup(): DriveCleanupOutcome =
+        withContext(Dispatchers.IO + NonCancellable) {
+            mutex.withLock {
+                if (store != null || client != null) {
+                    cleanupLocked()
+                    cleanup
+                } else clearPreviousSessionArtifacts()
+            }
+        }
 
     override suspend fun signOut() { withContext(Dispatchers.IO + NonCancellable) { mutex.withLock { cleanupLocked() } } }
 
