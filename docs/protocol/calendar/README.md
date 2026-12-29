@@ -7,3 +7,5 @@ Supported staged subset: bounded day query, collection IDs, event ID + parent, t
 Budgets: max 64 KiB JSON, 256 records, ID 128 ASCII letters/digits/underscore/hyphen, title 256 UTF-8 bytes; civil dates 1900..2100. Strict structural fields, validated unique IDs, no external URL/attachment use. Real routes and credentials only under central reviewed scoped transport; not a standalone HTTP stack.
 
 Current supported Rust timed subset: UTC/fixed offset only; named-zone local clocks, including DST ambiguity/gaps, fail closed pending reviewed timezone rules. The offline fixture contains UTC instants spanning a viewer-zone DST transition. Android may display those instants in its local IANA display zone, without interpreting remote civil clocks. No named-zone protocol support is claimed.
+
+Negative tests also cover 128 deterministic malformed UTF-8 mutations, record cap, non-hour fixed offset, unapproved authority field, orphan membership, duplicate keys, leap day, invalid query zone, and date bounds. Recurrence references are matched by source pGuid; no expansion is implemented.

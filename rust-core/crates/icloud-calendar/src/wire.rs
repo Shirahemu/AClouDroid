@@ -77,11 +77,18 @@ struct EventPayload {
     #[serde(rename = "Event")]
     rows: Vec<WireEvent>,
     #[serde(rename = "Recurrence", default)]
-    recurrence: Vec<serde_json::Value>,
+    recurrence: Vec<WireRecurrence>,
     #[serde(rename = "Alarm", default)]
     _alarms: Vec<serde_json::Value>,
     #[serde(rename = "Invitee", default)]
     _invitees: Vec<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct WireRecurrence {
+    guid: String,
+    #[serde(rename = "pGuid")]
+    p_guid: String,
 }
 
 #[derive(Deserialize)]
@@ -233,7 +240,12 @@ pub fn decode_events(bytes: &[u8], collections: &[Collection]) -> Result<Vec<Eve
     // unsupported. Fixed offsets and UTC are unambiguous even through DST in
     // the viewer's display zone. No missing-zone fallback.
     let mut ids = BTreeSet::new();
-    let recurrence_present = !p.recurrence.is_empty();
+    let mut recurring = BTreeSet::new();
+    for item in &p.recurrence {
+        validate_id(&item.guid)?;
+        validate_id(&item.p_guid)?;
+        recurring.insert(item.p_guid.as_str());
+    }
     p.rows
         .into_iter()
         .map(|row| {
@@ -247,6 +259,11 @@ pub fn decode_events(bytes: &[u8], collections: &[Collection]) -> Result<Vec<Eve
             }
             let first = validate_date(row.start_date)?;
             let last = validate_date(row.end_date)?;
+            let recurrence_unsupported = row.recurrence_master
+                || row.recurrence_exception
+                || row.recurrence_group_id.is_some()
+                || row.recurrence.is_some()
+                || recurring.contains(row.guid.as_str());
             let (start, end, zone) = if row.all_day {
                 if first.time() != Time::MIDNIGHT || last.time() != Time::MIDNIGHT {
                     return Err(DecodeError::Invalid);
@@ -284,11 +301,7 @@ pub fn decode_events(bytes: &[u8], collections: &[Collection]) -> Result<Vec<Eve
                 start,
                 end,
                 zone,
-                recurrence_unsupported: row.recurrence_master
-                    || row.recurrence_exception
-                    || row.recurrence_group_id.is_some()
-                    || row.recurrence.is_some()
-                    || recurrence_present,
+                recurrence_unsupported,
             })
         })
         .collect()
@@ -307,6 +320,38 @@ mod tests {
         assert_eq!(rows.len(), 3);
         assert_eq!((rows[0].start, rows[0].end), (20891, 20893));
         assert_eq!((rows[1].start, rows[1].end), (1805005800, 1805009400));
+        Ok(())
+    }
+
+    #[test]
+    fn limits_and_non_hour_offsets() -> Result<()> {
+        let collections = decode_collections(C)?;
+        let source = std::str::from_utf8(E).map_err(|_| DecodeError::Invalid)?;
+        let half_hour =
+            source
+                .replacen("\"UTC\"", "\"+05:30\"", 1)
+                .replacen("\"+00:00\"", "\"+05:30\"", 1);
+        let rows = decode_events(half_hour.as_bytes(), &collections)?;
+        assert_eq!(rows[1].start, 1805005800 - 19800);
+        let value: serde_json::Value =
+            serde_json::from_slice(E).map_err(|_| DecodeError::Invalid)?;
+        let first = value["Event"][0].clone();
+        let oversized =
+            serde_json::to_vec(&serde_json::json!({"Event": vec![first; MAX_ITEMS + 1]}))
+                .map_err(|_| DecodeError::Invalid)?;
+        assert_eq!(
+            decode_events(&oversized, &collections),
+            Err(DecodeError::Limit)
+        );
+        assert!(
+            decode_events(
+                source
+                    .replacen("\"guid\":", "\"unexpectedAuthority\": true, \"guid\":", 1)
+                    .as_bytes(),
+                &collections
+            )
+            .is_err()
+        );
         Ok(())
     }
 
