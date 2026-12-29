@@ -35,6 +35,7 @@ PY
 mkdir -p stage3-dist
 git rev-parse HEAD > stage3-dist/SOURCE_COMMIT
 git rev-parse 'HEAD^{tree}' > stage3-dist/SOURCE_TREE
+audit_failed=0
 for app in "${apps[@]}"; do
   mkdir -p "stage3-dist/$app" "android-suite/$app/build/reports/stage3"
   for variant in "${variants[@]}"; do
@@ -47,13 +48,18 @@ for app in "${apps[@]}"; do
     merged="${paths[1]}"
     dep="android-suite/$app/build/reports/stage3/$variant-dependencies.txt"
     run_gradle ":$app:dependencies" --configuration "${variant}RuntimeClasspath" > "$dep"
-    python3 scripts/stage3_apk_audit/audit.py \
+    echo "Auditing $app/$variant"
+    if ! python3 scripts/stage3_apk_audit/audit.py \
       --root "$root" --app "$app" --variant "$variant" --apk "$apk" \
       --source "android-suite/$app/src/main/AndroidManifest.xml" \
       --live-source "android-suite/$app/src/live/AndroidManifest.xml" \
       --merged "$merged" --dependencies "$dep" \
       --aapt2 "$buildtools/aapt2" --apksigner "$buildtools/apksigner" --zipalign "$buildtools/zipalign" \
-      > "stage3-dist/$app/$variant-audit.json"
+      > "stage3-dist/$app/$variant-audit.json"; then
+      echo "FAILED APK audit $app/$variant" >&2
+      audit_failed=1
+      continue
+    fi
     if [ "$variant" = offlineDebug ]; then
       install -m 0644 "$apk" "stage3-dist/$app/$app-offline-debug.apk"
       cmp "$apk" "stage3-dist/$app/$app-offline-debug.apk"
@@ -61,6 +67,7 @@ for app in "${apps[@]}"; do
     fi
   done
 done
+test "$audit_failed" -eq 0 || { echo "One or more APK audits failed; no device install or APK upload" >&2; exit 1; }
 python3 scripts/stage3_dependency_inventory.py --root "$root" --gradle-cache "$GRADLE_USER_HOME/caches/modules-2/files-2.1" --output stage3-dist/dependency-inventory.json
 # All six packages installed simultaneously; no personal account and all networking disabled.
 timeout 300 adb wait-for-device

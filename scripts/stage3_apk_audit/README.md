@@ -58,7 +58,7 @@ and sanitized JSON. No release signing or live publication. Include Cargo
 locked dependency provenance/license and Gradle resolved tree summary; existing
 dependency audit checks critical coordinates, not full license SBOM.
 
-Fixture token scan is defense in depth, not a proof of absence of every fixture
+Fixture token scan checks concrete offline-only classes, native synthetic auth/data sentinels, and fixture asset names; the common capability getter isDebugFixtureBackend is not itself a fixture implementation. Diagnostics identify the exact variant/entry/known marker. The scan is defense in depth, not a proof of absence of every fixture
 under R8/native stripping. Source-set/dependency and runtime negative gates
 remain mandatory; use exact offlineDebug-only synthetic source/native feature
 and prove absence by release/live test, not merely string scan.

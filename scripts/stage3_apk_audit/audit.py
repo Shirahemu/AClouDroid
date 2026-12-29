@@ -164,12 +164,30 @@ def graphics_provenance(z, old, dependencies, aar):
             packaged=z.read(f"lib/{abi}/{OPTIONAL_LIB}")
             require(hashlib.sha256(reference).hexdigest()==digest and packaged==reference,"graphics ELF differs from official pinned AAR")
 
-def fixture_scan(z, entries):
-    markers=(b"reminders_fixture",b"SyntheticDebug",b"FixtureBackend",b"synthetic-owner",b"SharedDemo")
+# Concrete offlineDebug-only implementation names from the six source sets.
+# Do not reject the harmless common UI flag/getter isDebugFixtureBackend.
+FIXTURE_IMPLEMENTATIONS = (
+    b"SyntheticDebugPhotosBackend", b"NativePreviewPhotosBackend", b"SyntheticPngEncoder",
+    b"SyntheticDebugDriveBackend", b"ScopedNativeDriveBackend",
+    b"NativeCalendarGateway", b"NativeContactsGateway", b"SharedDemo",
+)
+# These values are exact synthetic auth/data markers in the cfg(stage3-fixture)
+# transport. The common bridge API may exist in production but not these bytes.
+FIXTURE_PAYLOADS = (
+    b"reminders_fixture", b"synthetic-owner", b"fixture-auth", b"fixture-hsa",
+    b"fixture-pcs", b"fixture-scnt", b"fixture-sid", b"fixture-token",
+    b"fixture-trust", b"CAL-STUDIO", b"SYNTH-FOLDER-0001",
+)
+FIXTURE_ASSETS={"assets/contacts.tsv"}
+
+def fixture_scan(z, entries, app="unknown", variant="non-demo"):
     for entry in entries:
+        require(entry.filename not in FIXTURE_ASSETS,
+                f"{app}/{variant}: fixture asset in {entry.filename}")
         if entry.filename.endswith((".dex",".so")) or entry.filename.startswith("assets/"):
             value=z.read(entry)
-            require(not any(m in value for m in markers),"fixture marker in non-demo variant")
+            for marker in FIXTURE_IMPLEMENTATIONS + FIXTURE_PAYLOADS:
+                require(marker not in value,f"{app}/{variant}: fixture marker {marker.decode('ascii')} in {entry.filename}")
 
 def run(a):
     require(a.apk.stat().st_size<512*1024*1024,"APK exceeds audit size bound")
@@ -210,7 +228,7 @@ def run(a):
             import xml.etree.ElementTree as ET
             backup_check(ET.tostring(check,encoding="utf-8"),extraction)
         if not (flavor=="offline" and debug):
-            fixture_scan(z,entries)
+            fixture_scan(z,entries,a.app,a.variant)
     checked_tool([a.zipalign,"-c","-P","16","-v","4",a.apk])
     signature=None
     if debug:
