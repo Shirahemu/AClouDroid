@@ -28,6 +28,9 @@ android {
         buildConfigField("boolean", "SAF_EXPORT_ENABLED", "false")
     }
 
+    // Generated from this checkout by scripts/build_photos_native.sh; never source prebuilts.
+    sourceSets.getByName("main").jniLibs.srcDir(layout.buildDirectory.dir("generated/photos-jni"))
+
     flavorDimensions += "transport"
     productFlavors {
         create("offline") {
@@ -99,6 +102,8 @@ android {
 
 dependencies {
     implementation(project(":design"))
+    implementation(project(":jni-bridge"))
+    implementation(project(":secure-storage"))
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.lifecycle.runtime.ktx)
