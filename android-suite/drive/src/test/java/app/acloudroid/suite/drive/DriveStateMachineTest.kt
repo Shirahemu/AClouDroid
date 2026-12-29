@@ -92,6 +92,29 @@ class DriveStateMachineTest {
     }
 
     @Test
+    fun uncertainCleanupRetryUsesAuthoritativeBackendAndNeverUnblocksPrematurely() {
+        var attempts = 0
+        val backend = FakeDriveBackend(
+            startupState = DriveStartupStorageState.Uncertain,
+            cleanupHandler = { DriveCleanupOutcome.Uncertain },
+            retryCleanupHandler = {
+                attempts += 1
+                if (attempts >= 2) DriveCleanupOutcome.ConfirmedClean else DriveCleanupOutcome.Uncertain
+            },
+        )
+        val controller = DriveAppController(scope, backend, cache)
+        controller.retryLogoutCleanup()
+        assertEquals(1, attempts)
+        assertTrue(controller.uiState.value.session is DriveSessionState.CleanupPending)
+        controller.setConsentGranted(true)
+        controller.startSignIn("fixture", "fixture")
+        assertTrue(controller.uiState.value.session is DriveSessionState.CleanupPending)
+        controller.retryLogoutCleanup()
+        assertEquals(2, attempts)
+        assertEquals(DriveSessionState.Disconnected, controller.uiState.value.session)
+    }
+
+    @Test
     fun consentRequiredAndConsentRevocationTriggersFailClosedTeardown() = runBlocking {
         val backend = FakeDriveBackend(cache = cache)
         val controller = DriveAppController(scope, backend, cache)
@@ -306,6 +329,7 @@ class DriveStateMachineTest {
         private val signInSupported: Boolean = true,
         private val startupState: DriveStartupStorageState = DriveStartupStorageState.Clean,
         private val cleanupHandler: () -> DriveCleanupOutcome = { DriveCleanupOutcome.ConfirmedClean },
+        private val retryCleanupHandler: (() -> DriveCleanupOutcome)? = null,
         private val folderHandler: (suspend (DriveFolderId, DriveCursor?) -> DriveFolderLoadResult)? = null,
     ) : DriveBackendGateway {
         override val isSignInSupported: Boolean = signInSupported
@@ -313,6 +337,7 @@ class DriveStateMachineTest {
         override fun inspectStartupStorageState(): DriveStartupStorageState = startupState
 
         override fun clearPreviousSessionArtifacts(): DriveCleanupOutcome = cleanupHandler()
+        override suspend fun retryPreviousSessionCleanup(): DriveCleanupOutcome = retryCleanupHandler?.invoke() ?: cleanupHandler()
 
         override suspend fun beginSignIn(
             region: DriveRegion,
