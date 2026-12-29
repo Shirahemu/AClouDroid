@@ -1,0 +1,70 @@
+name: Calendar offline preview
+on:
+  pull_request:
+    branches: [rust-suite]
+    paths:
+      - 'android-suite/calendar/**'
+      - 'rust-core/crates/icloud-calendar/**'
+      - '.github/workflows/calendar-preview.yml'
+permissions:
+  contents: read
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407
+        with:
+          cmdline-tools-version: '17093898'
+          packages: platform-tools
+          log-accepted-android-sdk-licenses: false
+      - run: sdkmanager 'platforms;android-37.0' 'build-tools;36.0.0' 'build-tools;37.0.0'
+      - run: cd rust-core && cargo test --locked -p icloud-calendar
+      - name: Compile-check the Rust domain for both Android ABIs
+        working-directory: rust-core
+        run: |
+          rustup target add aarch64-linux-android x86_64-linux-android
+          cargo check --locked -p icloud-calendar --target aarch64-linux-android
+          cargo check --locked -p icloud-calendar --target x86_64-linux-android
+      - run: bash gradlew -p android-suite --max-workers=1 :calendar:testDebugUnitTest :calendar:lintDebug :calendar:assembleDebug :calendar:assembleDebugAndroidTest
+      - name: Inspect APK and signature
+        run: |
+          set -eu
+          apk=android-suite/calendar/build/outputs/apk/debug/calendar-debug.apk
+          tools="$ANDROID_HOME/build-tools/37.0.0"
+          "$tools/apksigner" verify --verbose "$apk"
+          "$tools/aapt" dump permissions "$apk" | tee permissions.txt
+          if grep -E "android.permission.(INTERNET|.*CALENDAR|.*STORAGE|.*MEDIA|.*ACCOUNT|ACCESS_NETWORK_STATE)" permissions.txt; then exit 1; fi
+          apkanalyzer manifest print "$apk" > "$RUNNER_TEMP/calendar-manifest.xml"
+          unzip -Z1 "$apk" | grep '^lib/' || true  # inventory before enforcement below
+          python3 android-suite/calendar/audit_manifest.py "$RUNNER_TEMP/calendar-manifest.xml"
+          "$tools/aapt" dump badging "$apk" | grep "package: name='app.acloudroid.suite.calendar'"
+          "$tools/zipalign" -c -P 16 4 "$apk"
+          python3 android-suite/calendar/audit_native.py "$apk"
+          (cd "$(dirname "$apk")" && sha256sum calendar-debug.apk | tee calendar-debug.apk.sha256)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: calendar-offline-debug
+          path: |
+            android-suite/calendar/build/outputs/apk/debug/calendar-debug.apk
+            android-suite/calendar/build/outputs/apk/debug/calendar-debug.apk.sha256
+      - name: Boot a disposable x86_64 Android device and exercise agenda navigation
+        timeout-minutes: 15
+        run: |
+          set -eu
+          test -e /dev/kvm
+          sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          sdkmanager 'emulator' 'system-images;android-35;google_apis;x86_64'
+          echo no | avdmanager create avd --force -n calendar-ci -k 'system-images;android-35;google_apis;x86_64'
+          "$ANDROID_HOME/emulator/emulator" -avd calendar-ci -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > "$RUNNER_TEMP/calendar-emulator.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          timeout 360 bash -c 'until adb shell getprop sys.boot_completed 2>/dev/null | grep -q 1; do sleep 3; done'
+          adb shell input keyevent 82
+          bash gradlew -p android-suite --max-workers=1 :calendar:connectedDebugAndroidTest
